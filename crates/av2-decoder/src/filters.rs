@@ -421,8 +421,8 @@ pub fn gdf_tables(h: &FrameHeader, gdf: &GdfParams, bit_depth: u32) -> GdfTables
     let diff = h.quant.base_q_idx - base - 24 * (bit_depth as i32 - 8);
     let qp = ((diff - 37) / 25).clamp(0, 2) as usize + usize::from(gdf.pic_qc_idx);
     let reference = h.inter.as_ref().map_or(0, |inter| {
-        let distances = &inter.frame_distance[..inter.num_refs().min(2)];
-        match distances.iter().map(|d| d.abs()).max().unwrap_or(0) {
+        let refs = (0..inter.num_refs().min(2)).filter(|&i| !inter.is_restricted(i));
+        match refs.map(|i| inter.frame_distance[i].abs()).max().unwrap_or(0) {
             1 => 1,
             2 => 2,
             3..=5 => 3,

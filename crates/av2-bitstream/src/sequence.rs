@@ -213,6 +213,19 @@ pub struct SequenceHeader {
 }
 
 impl SequenceHeader {
+    /// The embedded layers that a layer depends on, directly or not, and the layer
+    /// itself: one row of MLayerPresenceMap.
+    pub(crate) fn mlayer_presence(&self, layer: u8) -> u8 {
+        (0..layer).rev().fold(1 << layer, |present, other| {
+            let depends = self.mlayer_dependency[usize::from(layer)] >> other & 1 != 0;
+            if depends {
+                present | self.mlayer_presence(other)
+            } else {
+                present
+            }
+        })
+    }
+
     pub fn parse(obu: &Obu) -> Result<Self> {
         if obu.header.obu_type != ObuType::SequenceHeader {
             return Err(Error::Invalid("not a sequence header OBU"));

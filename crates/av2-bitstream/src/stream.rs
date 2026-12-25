@@ -5,7 +5,7 @@
 //! can run ahead of the reconstruction.
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
-use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES};
+use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES, RESTRICTED};
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
@@ -104,7 +104,7 @@ impl StreamParser {
                 return Err(Error::Unsupported("user defined quantizer matrices"))
             }
             MultiFrameHeader => self.multi_frame_headers.update(obu.payload)?,
-            Switch | RasFrame | BridgeFrame | Msdo => return Err(Error::Unsupported("OBU type")),
+            BridgeFrame | Msdo => return Err(Error::Unsupported("OBU type")),
             LeadingSef | RegularSef => self.show_existing(obu, &mut events)?,
             LeadingTip | RegularTip => {
                 self.start_frame(obu, &mut events)?;
@@ -206,6 +206,9 @@ impl StreamParser {
         // is_first_tile_group
         if obu.payload.first().is_some_and(|byte| byte >> 7 != 0) {
             self.start_frame(obu, events)?;
+            if matches!(obu.header.obu_type, ObuType::Switch | ObuType::RasFrame) {
+                self.restrict_references(obu, events)?;
+            }
         }
         let seq = self.sequence()?;
         let header = self.current.as_ref().map(|c| c.frame.header.clone());
@@ -239,6 +242,32 @@ impl StreamParser {
         }
         if pending.done == pending.frame.header.tiles.count() {
             self.finish_frame(events)?;
+        }
+        Ok(())
+    }
+
+    /// Reads restricted_prediction_switch at the start of a switch frame. If it is set, all
+    /// frames until now are shown, and later frames can only use their samples.
+    fn restrict_references(&mut self, obu: &Obu, events: &mut Vec<Event>) -> Result<()> {
+        let seq = self.sequence()?;
+        let r = &mut BitReader::new(obu.payload);
+        r.flag()?;
+        self.multi_frame_headers.select(r, seq.seq_header_id)?;
+        if !r.flag()? {
+            return Ok(());
+        }
+        for i in 0..NUM_REF_FRAMES {
+            let Some(old) = self.refs[i].clone() else { continue };
+            if seq.mlayer_presence(old.mlayer_id) >> obu.header.mlayer_id & 1 == 0 {
+                continue;
+            }
+            if self.is_hidden(i) {
+                let ordering = self.ordering(frame_ordering(&old));
+                self.show_in_order(old.id, old.header.film_grain.clone(), ordering, events);
+            }
+            let mut restricted = RefFrame::clone(&old);
+            Arc::make_mut(&mut restricted.header).order_hint = RESTRICTED;
+            self.refs[i] = Some(Arc::new(restricted));
         }
         Ok(())
     }
@@ -324,7 +353,9 @@ impl StreamParser {
             segment_ids,
             ccso_blocks: Arc::new(frame.parsed.ccso_blocks.clone()),
         });
-        let (id, refresh, key) = (frame.id, h.refresh_frame_flags, h.frame_type == FrameType::Key);
+        let (id, refresh) = (frame.id, h.refresh_frame_flags);
+        // Only the first slot of such a frame is valid.
+        let once = matches!(h.frame_type, FrameType::Key | FrameType::Switch);
         let immediate = h.immediate_output;
         events.push(Event::Decode(frame));
 
@@ -339,7 +370,7 @@ impl StreamParser {
                     self.show_in_order(old.id, old.header.film_grain.clone(), ordering, events);
                 }
             }
-            self.refs[i] = (first || !key).then(|| reference.clone());
+            self.refs[i] = (first || !once).then(|| reference.clone());
             first = false;
         }
         if immediate {
@@ -357,7 +388,9 @@ impl StreamParser {
 
     /// is_frame_eligible_for_output()
     fn is_hidden(&self, slot: usize) -> bool {
-        self.refs[slot].as_ref().is_some_and(|r| self.hidden.contains(&r.id))
+        let hidden =
+            |r: &Arc<RefFrame>| r.header.order_hint != RESTRICTED && self.hidden.contains(&r.id);
+        self.refs[slot].as_ref().is_some_and(hidden)
     }
 
     fn show(&mut self, id: u64, grain: Option<FilmGrain>, events: &mut Vec<Event>) {

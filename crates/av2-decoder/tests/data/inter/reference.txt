@@ -30,6 +30,11 @@ segments a4aa75991d300be3
 shared_headers 8ab060ee7051fc69
 shared_headers_10bit 8a5216b4c9373cb8
 superblock_256 6be5a3d7de3a604a
+switch_frames 914d8a3f94739020
+switch_frames_reordered 75eea3db1d7a1d04
+switch_random_access_422 d4d911a943b8b905
+switch_restricted ac892ff23d6e55
+switch_restricted_access df74b2ff8ea72e3b
 tiles 03346805b2686ac8
 tip_frames 79926ca1fd53a977
 two_frames ffa6f44d7d7b7df6

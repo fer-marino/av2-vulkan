@@ -272,7 +272,8 @@ impl InterBlock {
     /// baseList of a block with JOINT_NEWMV: the more distant reference.
     pub fn joint_base_list(&self, header: &InterHeader) -> bool {
         let [a, b] = self.ref_frame.map(|r| header.frame_distance[r as usize].abs());
-        a < b
+        let [restricted_a, restricted_b] = self.ref_frame.map(|r| header.is_restricted(r as usize));
+        a < b || !restricted_a && restricted_b
     }
 }
 

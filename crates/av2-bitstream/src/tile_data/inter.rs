@@ -3,7 +3,6 @@
 //! None of these symbols depends on the value of a motion vector, so vectors are
 //! derived later from the values collected here.
 use super::*;
-use crate::frame::FrameType;
 use crate::inter_header::{interp_filter, motion_mode, InterHeader, TipFrameMode};
 use crate::tables::lookup::SIZE_GROUP;
 use crate::OpflRefine;
@@ -224,9 +223,9 @@ impl TileParser<'_> {
         let cx = self.find_mode_context(b, header, compound);
         let distance = |frame: i8| header.frame_distance[frame as usize];
         let same_side = compound && distance(refs[0]).signum() * distance(refs[1]).signum() > 0;
-        let unscaled = compound && refs.iter().all(|&r| !header.is_scaled(r as usize));
+        let adaptive = compound && refs.iter().all(|&r| header.allows_adaptation(r as usize));
         // opfl_allowed_for_refs()
-        let opfl_allowed = unscaled && (distance(refs[0]) <= 0) != (distance(refs[1]) <= 0);
+        let opfl_allowed = adaptive && (distance(refs[0]) <= 0) != (distance(refs[1]) <= 0);
 
         let ctx = cx.new_mv;
         let mut mode = NEARMV;
@@ -239,7 +238,8 @@ impl TileParser<'_> {
                 let same = self.sym.symbol(&mut self.cdf.compound_mode_same_refs[ctx]) as u8;
                 mode = NEAR_NEARMV + same + u8::from(same >= 2);
             } else {
-                let differ = distance(refs[0]).abs() != distance(refs[1]).abs();
+                let [a, b] = refs.map(|r| (distance(r).abs(), header.is_restricted(r as usize)));
+                let differ = a != b;
                 if self.sym.flag(&mut self.cdf.is_joint[usize::from(same_side || differ)]) {
                     mode = JOINT_NEWMV;
                 } else {
@@ -271,7 +271,7 @@ impl TileParser<'_> {
             if header.allow_bawp
                 && large
                 && mode != GLOBALMV
-                && !header.is_scaled(refs[0] as usize)
+                && header.allows_adaptation(refs[0] as usize)
                 && self.sym.flag(&mut self.cdf.use_bawp)
             {
                 let ctx = match mode {
@@ -345,7 +345,7 @@ impl TileParser<'_> {
                 && m.use_optflow
                 && header.opfl_refine == OpflRefine::Switchable);
         if seq.enable_refinemv
-            && unscaled
+            && adaptive
             && w4.max(h4) >= 4
             && large
             && !m.skip_mode
@@ -931,6 +931,6 @@ fn comp_mode_context(header: &InterHeader, near: &[Near]) -> usize {
 
 impl TileParser<'_> {
     pub(super) fn is_inter_frame(&self) -> bool {
-        self.h.frame_type == FrameType::Inter
+        !self.h.frame_type.is_intra()
     }
 }

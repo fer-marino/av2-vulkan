@@ -469,7 +469,7 @@ impl Deriver<'_> {
         if stack.is_full() || !self.tile_rows.contains(&row) || !self.tile_cols.contains(&col) {
             return;
         }
-        let distance = |list: usize| self.header.frame_distance[target.refs[list] as usize];
+        let distance = |list: usize| self.header.signed_distance(target.refs[list] as usize);
         let mv = |list: usize| {
             self.motion.field.mv(target.refs[list] as usize, distance(list), row >> 1, col >> 1)
         };

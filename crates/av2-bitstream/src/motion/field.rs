@@ -1,6 +1,7 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
 use super::{Mv, SavedMotion, MV_LIMIT};
+use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode};
 use av2_dsp::math::round2_signed;
 use rayon::prelude::*;
@@ -212,7 +213,7 @@ impl Estimator<'_> {
     fn is_eligible(&self, reference: usize) -> bool {
         let (h, r) = (&self.frame.header, self.frame.reference(reference));
         r.is_some_and(|r| {
-            matches!(r.header.frame_type, FrameType::Inter)
+            !r.header.frame_type.is_intra()
                 && (r.header.width, r.header.height) == (h.width, h.height)
         })
     }
@@ -228,7 +229,10 @@ impl Estimator<'_> {
             return;
         }
         let hints = &self.header.order_hints[..self.header.num_refs()];
-        for hint in self.hints_of(reference) {
+        let source = self.frame.reference(reference);
+        let expand = source.is_some_and(|r| r.header.frame_type == FrameType::Inter);
+        let theirs = if expand { self.hints_of(reference) } else { &[] };
+        for hint in theirs.iter().filter(|&&hint| hint != RESTRICTED) {
             // is_ref_overlay() excludes references that show the same frame again.
             let same = |&j: &usize| hints[j] == *hint && !self.hints_of(j).contains(&hints[j]);
             if let Some(j) = (0..hints.len()).find(same) {
@@ -243,7 +247,8 @@ impl Estimator<'_> {
         if !self.is_eligible(start) {
             return i32::MAX;
         }
-        let distances = self.hints_of(start).iter().filter_map(|&hint| {
+        let usable = self.hints_of(start).iter().filter(|&&hint| hint != RESTRICTED);
+        let distances = usable.filter_map(|&hint| {
             let from_start = relative_dist(self.header.order_hints[start], hint);
             let from_current = relative_dist(self.order_hint, hint);
             let sign = if forward { 1 } else { -1 };
@@ -257,7 +262,7 @@ impl Estimator<'_> {
         let n = self.header.num_refs();
         let hints = &self.header.order_hints;
         let (mut visited, mut stack) = ([false; 7], Vec::new());
-        for reference in 0..n {
+        for reference in (0..n).filter(|&i| !self.header.is_restricted(i)) {
             self.sort_topologically(reference, &mut visited, &mut stack);
         }
         let mut chosen = Vec::new();
@@ -291,8 +296,12 @@ impl Estimator<'_> {
             let past = current.and_then(|i| i.checked_sub(group)).map(|i| sorted[i]);
             let future = sorted.get(current.map_or(0, |i| i + 1) + group).copied();
             // References that have references on the side of the current frame.
-            let past = past.filter(|&i| self.hints_of(i).iter().any(|&hint| hint > hints[i]));
-            let future = future.filter(|&i| self.hints_of(i).iter().any(|&hint| hint < hints[i]));
+            let between = |i: usize, sign: i32| {
+                let mut theirs = self.hints_of(i).iter().filter(|&&hint| hint != RESTRICTED);
+                !self.header.is_restricted(i) && theirs.any(|&hint| (hint - hints[i]) * sign > 0)
+            };
+            let past = past.filter(|&i| between(i, 1));
+            let future = future.filter(|&i| between(i, -1));
             let past_distance = past.map_or(-1, |i| self.closest_interpolation(i, false));
             let future_distance = future.map_or(-1, |i| self.closest_interpolation(i, true));
             let mut order = [(past, true), (future, false)];
@@ -311,7 +320,7 @@ impl Estimator<'_> {
                 record(sorted[current - 1], false, None, MAX_EARLY_PROJECTIONS);
             }
         }
-        for &reference in stack[1..].iter().rev() {
+        for &reference in stack.iter().skip(1).rev() {
             let backward = hints[reference] < self.order_hint;
             record(reference, backward, None, MAX_PROJECTIONS);
             record(reference, !backward, None, MAX_PROJECTIONS);
@@ -331,6 +340,9 @@ impl Estimator<'_> {
         let saved = (*saved.get(source)?)?;
         let hints = &self.header.order_hints[..self.header.num_refs()];
         let end = |&hint: &i32| {
+            if hint == RESTRICTED {
+                return (None, 0);
+            }
             let same = hints.iter().position(|&h| h == hint && h != hints[source]);
             (same, relative_dist(hints[source], hint))
         };

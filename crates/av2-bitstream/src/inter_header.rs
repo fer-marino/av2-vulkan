@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 pub const REFS_PER_FRAME: usize = 7;
 pub const NUM_REF_FRAMES: usize = 16;
+/// RESTRICTED_OH: the order hint of frames from before a switch frame that must not be
+/// used for more than their samples.
+pub(crate) const RESTRICTED: i32 = -1;
 
 /// 1 << REF_SCALE_SHIFT
 pub const UNSCALED: i32 = 1 << 14;
@@ -22,7 +25,7 @@ pub type WarpParams = [i32; 6];
 pub const DEFAULT_WARP_PARAMS: WarpParams = [0, 0, 1 << 16, 0, 0, 1 << 16];
 
 /// What later frames need from a decoded frame, apart from samples and motion.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RefFrame {
     pub header: Arc<FrameHeader>,
     pub tlayer_id: u8,
@@ -109,11 +112,12 @@ impl<'a> HeaderContext<'a> {
             q: i32,
             layer: u8,
         }
-        let usable = |i: usize| {
-            self.first_slot(i)
-                && self.allowed >> i & 1 != 0
-                && self.refs[i].as_ref().is_some_and(|r| self.depends_on(r))
+        let restricted =
+            |i: usize| self.refs[i].as_ref().is_some_and(|r| r.header.order_hint == RESTRICTED);
+        let allowed = |i: usize| {
+            self.allowed >> i & 1 != 0 && self.refs[i].as_ref().is_some_and(|r| self.depends_on(r))
         };
+        let usable = |i: usize| self.first_slot(i) && !restricted(i) && allowed(i);
         let slots = self.refs.iter().enumerate();
         let slots = slots.filter_map(|(i, r)| Some((i, r.as_deref().filter(|_| usable(i))?)));
         let max_hint = slots.clone().map(|(_, r)| r.header.order_hint).max().unwrap_or(0).max(0);
@@ -169,8 +173,14 @@ impl<'a> HeaderContext<'a> {
             }
         }
         ranked.sort_by_key(|s| s.score);
-        ranked.truncate(REFS_PER_FRAME.min(self.seq.num_ref_frames.into()));
-        ranked.iter().map(|s| s.slot).collect()
+        let max = REFS_PER_FRAME.min(self.seq.num_ref_frames.into());
+        ranked.truncate(max);
+        let mut slots: Vec<u8> = ranked.iter().map(|s| s.slot).collect();
+        if size.is_some() {
+            let others = (0..NUM_REF_FRAMES).filter(|&i| restricted(i) && allowed(i));
+            slots.extend(others.map(|i| i as u8).take(max - slots.len()));
+        }
+        slots
     }
 }
 
@@ -184,7 +194,12 @@ fn valid_reference_size(size: (u32, u32), reference: (u32, u32)) -> bool {
 
 /// get_relative_dist()
 pub fn relative_dist(a: i32, b: i32) -> i32 {
-    (a - b).clamp(-127, 127)
+    match (a == RESTRICTED, b == RESTRICTED) {
+        (false, false) => (a - b).clamp(-127, 127),
+        (true, true) => 0,
+        (true, false) => 127,
+        (false, true) => -127,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -230,6 +245,7 @@ pub mod interp_filter {
 /// Header elements of inter frames.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InterHeader {
+    pub is_switch: bool,
     /// Slot of each reference; the length is NumTotalRefs.
     pub ref_frame_idx: Vec<u8>,
     /// OrderHints; zero for unused entries.
@@ -286,6 +302,27 @@ impl InterHeader {
     pub fn is_scaled(&self, reference: usize) -> bool {
         self.scales[reference] != [UNSCALED; 2]
     }
+
+    /// Whether the reference is from before a switch frame that restricts its use.
+    pub fn is_restricted(&self, reference: usize) -> bool {
+        self.order_hints[reference] == RESTRICTED
+    }
+
+    /// Whether the decoder may adapt motion vectors or samples to this reference.
+    pub fn allows_adaptation(&self, reference: usize) -> bool {
+        !self.is_switch && !self.is_scaled(reference) && !self.is_restricted(reference)
+    }
+
+    /// get_relative_dist( OrderHint, OrderHints[ reference ] ), which has another sign
+    /// than FrameDistance for restricted references.
+    pub fn signed_distance(&self, reference: usize) -> i32 {
+        let distance = self.frame_distance[reference];
+        if self.is_restricted(reference) {
+            -distance
+        } else {
+            distance
+        }
+    }
 }
 
 impl FrameHeader {
@@ -299,7 +336,8 @@ impl FrameHeader {
     ) -> Result<()> {
         let seq = cx.seq;
         let tip_frame = matches!(cx.obu.obu_type, ObuType::LeadingTip | ObuType::RegularTip);
-        let explicit = seq.explicit_ref_frame_map && r.flag()?;
+        let is_switch = self.frame_type == FrameType::Switch;
+        let explicit = is_switch || seq.explicit_ref_frame_map && r.flag()?;
         let mut slots = if explicit {
             let count = r.f(3)? as usize;
             if count > REFS_PER_FRAME.min(seq.num_ref_frames.into()) {
@@ -311,7 +349,7 @@ impl FrameHeader {
             cx.ranked_references(self.order_hint, None)
         };
         let mut size = None;
-        if size_override {
+        if size_override && !is_switch {
             for &slot in &slots {
                 if r.flag()? {
                     let h = &cx.slot(slot.into())?.header;
@@ -330,7 +368,7 @@ impl FrameHeader {
         if slots.is_empty() {
             return Err(Error::Invalid("inter frame without references"));
         }
-        if seq.enable_bru && !tip_frame && r.flag()? {
+        if seq.enable_bru && !tip_frame && !is_switch && r.flag()? {
             return Err(Error::Unsupported("backward reference update"));
         }
         let mut order_hints = [0; REFS_PER_FRAME];
@@ -342,12 +380,16 @@ impl FrameHeader {
                 return Err(Error::Invalid("reference frame size"));
             }
             order_hints[i] = h.order_hint;
-            frame_distance[i] = relative_dist(self.order_hint, h.order_hint);
+            frame_distance[i] = match h.order_hint {
+                RESTRICTED => -relative_dist(self.order_hint, RESTRICTED),
+                hint => relative_dist(self.order_hint, hint),
+            };
             let scale = |theirs: u32, ours: u32| (((theirs << 14) + ours / 2) / ours) as i32;
             scales[i] = [scale(h.width, self.width), scale(h.height, self.height)];
         }
         let num_refs = slots.len();
         let mut inter = InterHeader {
+            is_switch,
             num_same_ref_compound: seq.num_same_ref_compound.min(num_refs as u8),
             ref_frame_idx: slots,
             order_hints,
@@ -382,7 +424,7 @@ impl FrameHeader {
             gm_warped: [false; REFS_PER_FRAME],
         };
         inter.find_past_and_future();
-        inter.use_ref_frame_mvs = seq.enable_ref_frame_mvs && r.flag()?;
+        inter.use_ref_frame_mvs = !is_switch && seq.enable_ref_frame_mvs && r.flag()?;
         if inter.use_ref_frame_mvs
             && num_refs > 1
             && self.superblock_size != SuperblockSize::Sb64
@@ -445,7 +487,11 @@ impl FrameHeader {
             std::array::from_fn(|_| Candidate { index: None, qp_diff: 512, hint: 0, ratio: 0 });
         for (i, &slot) in inter.ref_frame_idx.iter().enumerate() {
             let h = &cx.slot(slot.into())?.header;
-            if h.frame_type != FrameType::Inter || !cx.first_slot(slot.into()) {
+            if inter.is_switch
+                || h.frame_type != FrameType::Inter
+                || h.order_hint == RESTRICTED
+                || !cx.first_slot(slot.into())
+            {
                 continue;
             }
             let new = Candidate {
@@ -538,9 +584,13 @@ impl FrameHeader {
     pub(crate) fn parse_reference_mode(&mut self, r: &mut BitReader) -> Result<()> {
         let Some(inter) = &mut self.inter else { return Ok(()) };
         inter.reference_select = r.flag()?;
+        if inter.is_switch {
+            return Ok(());
+        }
         let mut frames = [0, 0];
         if inter.num_refs() > 1 {
-            let distance = |i: usize| inter.frame_distance[i].abs();
+            let distance =
+                |i: usize| if inter.is_restricted(i) { 0 } else { inter.frame_distance[i].abs() };
             frames[1] = u8::from((distance(0) - distance(1)).abs() <= 1);
         }
         inter.skip_mode = r.flag()?.then_some(frames);
@@ -559,7 +609,7 @@ impl FrameHeader {
         }
         let num_refs = inter.num_refs();
         let (mut base, mut base_distance) = (DEFAULT_WARP_PARAMS, 1);
-        let our_ref = r.ns(num_refs as u32 + 1)? as usize;
+        let our_ref = if inter.is_switch { num_refs } else { r.ns(num_refs as u32 + 1)? as usize };
         if our_ref != num_refs {
             let slot = cx.slot(inter.ref_frame_idx[our_ref].into())?;
             if let Some(theirs) = &slot.header.inter {
@@ -571,7 +621,7 @@ impl FrameHeader {
         }
         for i in 0..num_refs {
             let distance = inter.frame_distance[i];
-            if distance == 0 {
+            if distance == 0 || inter.is_restricted(i) {
                 continue;
             }
             let previous = scale_warp_model(&base, base_distance, distance);
@@ -612,7 +662,9 @@ impl FrameHeader {
         cx: &HeaderContext,
         plane: usize,
     ) -> Result<(Option<CcsoPlane>, bool)> {
-        let Some(inter) = &self.inter else { return Ok((Some(CcsoPlane::default()), true)) };
+        let Some(inter) = self.inter.as_ref().filter(|inter| !inter.is_switch) else {
+            return Ok((Some(CcsoPlane::default()), true));
+        };
         let (reuse, reuse_blocks) = (r.flag()?, r.flag()?);
         if !reuse && !reuse_blocks {
             return Ok((Some(CcsoPlane::default()), true));
@@ -633,6 +685,9 @@ impl InterHeader {
     fn find_past_and_future(&mut self) {
         let mut current = None;
         for i in 0..self.num_refs() {
+            if self.is_restricted(i) {
+                continue;
+            }
             let index = Some(i as u8);
             let hint = self.order_hints[i];
             let hint_of = |i: Option<u8>| i.map(|i| self.order_hints[usize::from(i)]);
@@ -720,12 +775,13 @@ impl InterHeader {
         let hint = |i: u8| self.order_hints[usize::from(i)];
         for i in 0..n {
             for j in i + 1..n {
-                if hint(sorted[j]) < hint(sorted[i]) {
+                if relative_dist(hint(sorted[j]), hint(sorted[i])) < 0 {
                     sorted.swap(i, j);
                 }
             }
         }
-        let before = sorted.iter().take_while(|&&i| hint(i) < order_hint).count();
+        let before = sorted.iter().take_while(|&&i| relative_dist(hint(i), order_hint) < 0);
+        let before = before.count();
         (sorted, before.checked_sub(1))
     }
 }

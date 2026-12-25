@@ -1,5 +1,5 @@
 //! Frame headers and tile groups, sections 5.18 to 5.20.1.
-use crate::inter_header::{motion_mode, HeaderContext, InterHeader, TipFrameMode};
+use crate::inter_header::{motion_mode, HeaderContext, InterHeader, TipFrameMode, RESTRICTED};
 use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
@@ -32,6 +32,15 @@ pub enum FrameType {
     Key,
     Inter,
     IntraOnly,
+    /// An inter frame that depends on nothing but the samples of its references.
+    Switch,
+}
+
+impl FrameType {
+    /// FrameIsIntra
+    pub fn is_intra(self) -> bool {
+        matches!(self, Self::Key | Self::IntraOnly)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,6 +273,8 @@ impl FrameHeader {
         let single = seq.single_picture_header;
         let key = obu_type == ObuType::ClosedLoopKey || obu_type == ObuType::OpenLoopKey;
         let tip_frame = matches!(obu_type, ObuType::LeadingTip | ObuType::RegularTip);
+        let switch = matches!(obu_type, ObuType::Switch | ObuType::RasFrame);
+        let (mut restricted, mut long_term_ids) = (false, Vec::new());
         let mut h = Self::new(seq);
         let max_size = (seq.max_frame_width, seq.max_frame_height);
         let size = shared.and_then(|shared| shared.size).unwrap_or(max_size);
@@ -279,6 +290,15 @@ impl FrameHeader {
                         r.f(seq.long_term_frame_id_bits)?;
                     }
                 }
+            } else if switch {
+                h.frame_type = FrameType::Switch;
+                restricted = r.flag()?;
+                if obu_type == ObuType::RasFrame && seq.long_term_frame_id_bits != 0 {
+                    let count = r.f(3)?;
+                    long_term_ids = (0..count)
+                        .map(|_| r.f(seq.long_term_frame_id_bits))
+                        .collect::<Result<_>>()?;
+                }
             } else if tip_frame {
                 h.frame_type = FrameType::Inter;
             } else if matches!(obu_type, ObuType::RegularTileGroup | ObuType::LeadingTileGroup) {
@@ -289,16 +309,17 @@ impl FrameHeader {
             h.immediate_output = obu_type != ObuType::OpenLoopKey && r.flag()?;
             h.implicit_output = !h.immediate_output && !seq.monotonic_output_order && r.flag()?;
         }
-        let is_inter = h.frame_type == FrameType::Inter;
+        let is_inter = !h.frame_type.is_intra();
         // Intra frames never use superblocks larger than 128x128.
         h.superblock_size = match seq.superblock_size {
             SuperblockSize::Sb256 if !is_inter => SuperblockSize::Sb128,
             other => other,
         };
-        let size_override = !single && r.flag()?;
-        h.order_hint = cx.order_hint(r.f(seq.order_hint_bits)?)?;
+        let size_override = switch || !single && r.flag()?;
+        let hint = r.f(seq.order_hint_bits)?;
+        h.order_hint = if restricted { hint as i32 } else { cx.order_hint(hint)? };
         let (mut signal_primary, mut primary) = (false, (None, false));
-        if is_inter {
+        if is_inter && !switch {
             signal_primary = r.flag()?;
             primary.1 = !tip_frame && r.flag()?;
             if signal_primary {
@@ -309,6 +330,16 @@ impl FrameHeader {
         h.refresh_frame_flags =
             if obu_type == ObuType::ClosedLoopKey && seq.max_mlayer_id == 0 || single {
                 ((1u64 << ref_frames) - 1) as u32
+            } else if obu_type == ObuType::RasFrame && seq.max_mlayer_id == 0 {
+                // All slots but those with the long-term references that are in use.
+                let used = |i: u32| {
+                    let slot = cx.refs[i as usize].as_ref();
+                    let id = slot.and_then(|r| r.header.long_term_id_plus_1.checked_sub(1));
+                    id.is_some_and(|id| long_term_ids.contains(&id))
+                };
+                (0..ref_frames).filter(|&i| !used(i)).fold(0, |slots, i| slots | 1 << i)
+            } else if switch {
+                r.f(ref_frames)?
             } else if seq.enable_short_refresh_frame_flags {
                 if key || r.flag()? {
                     1u32.checked_shl(r.f(ceil_log2(ref_frames))?).unwrap_or(0)
@@ -391,7 +422,8 @@ impl FrameHeader {
         h.allow_parity_hiding =
             !h.coded_lossless && seq.enable_parity_hiding && !h.allow_tcq && r.flag()?;
         if !h.coded_lossless {
-            if let Some(inter) = h.inter.as_mut().filter(|_| seq.enable_df_sub_pu) {
+            let sub_pu = |inter: &&mut InterHeader| seq.enable_df_sub_pu && !inter.is_switch;
+            if let Some(inter) = h.inter.as_mut().filter(sub_pu) {
                 inter.allow_df_sub_pu = r.flag()?;
             }
             h.parse_deblock(r, seq, mono, shared.and_then(|shared| shared.deblock))?;
@@ -562,7 +594,7 @@ impl FrameHeader {
         if r.flag()? {
             // Whether to use only the area near the block, or also the rest of the frame,
             // only limits the motion vectors.
-            if self.frame_type != FrameType::Inter && r.flag()? {
+            if self.frame_type.is_intra() && r.flag()? {
                 r.flag()?;
             }
             let mut max_drl_bits = seq.max_bvp_drl_bits;
@@ -707,7 +739,7 @@ impl FrameHeader {
             if matches!(tools[tool], WienerNonsep | Switchable) && r.flag()? {
                 const CLASSES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
                 let mut filters = Vec::new();
-                if let Some(inter) = &self.inter {
+                if let Some(inter) = self.inter.as_ref().filter(|inter| !inter.is_switch) {
                     temporal[plane] = r.flag()?;
                     if temporal[plane] {
                         let index = r.f(ceil_log2(inter.num_refs() as u32))? as usize;
@@ -783,8 +815,13 @@ impl FrameHeader {
         let classes = self.lr[plane].frame_filters.len();
         let max = if no_pc_wiener { 16 } else { 64 } - classes - pc_wiener;
         let mut filters = Vec::new();
-        for &slot in self.inter.iter().flat_map(|inter| &inter.ref_frame_idx) {
-            let lr = &cx.slot(slot.into())?.header.lr;
+        let inter = self.inter.iter().filter(|inter| !inter.is_switch);
+        for &slot in inter.flat_map(|inter| &inter.ref_frame_idx) {
+            let header = &cx.slot(slot.into())?.header;
+            if header.order_hint == RESTRICTED {
+                continue;
+            }
+            let lr = &header.lr;
             filters.extend(&lr[plane].frame_filters);
             if plane > 0 {
                 filters.extend(&lr[3 - plane].frame_filters);

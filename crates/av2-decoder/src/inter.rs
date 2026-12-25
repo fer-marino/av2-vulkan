@@ -475,7 +475,7 @@ impl<'a> InterPredictor<'a> {
     /// is_refinemv_allowed_reference()
     fn allows_refinement(&self, refs: [i8; 2]) -> bool {
         let [a, b] = refs.map(|r| self.header.frame_distance[r as usize]);
-        !self.is_scaled(refs) && a != 0 && a == -b
+        refs.iter().all(|&r| self.header.allows_adaptation(r as usize)) && a != 0 && a == -b
     }
 
     /// The make inter predictions process, section 7.13.3.13.
