@@ -26,7 +26,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     parsed.coefs.iter().filter(|&&c| c != 0).count()
                 );
             }
-            Event::Show(id) => eprintln!("show {id}"),
+            Event::Show(id, _) => eprintln!("show {id}"),
         }
     }
     Ok(())

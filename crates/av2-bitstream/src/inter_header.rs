@@ -1,9 +1,10 @@
 //! The parts of the frame header that only inter frames have, and the choice of
 //! their reference frames, sections 5.18, 7.7 and 7.8.
+use crate::film_grain::GrainModels;
 use crate::frame::{signed_subexp_with_ref, FrameHeader, FrameType};
 use crate::sequence::ceil_log2;
 use crate::{
-    BitReader, CcsoPlane, Cdfs, Error, Grid, ObuHeader, ObuType, OpflRefine, Result,
+    BitReader, CcsoPlane, Cdfs, Error, FilmGrain, Grid, ObuHeader, ObuType, OpflRefine, Result,
     SequenceHeader, SuperblockSize,
 };
 use av2_dsp::math::{resolve_divisor, round2_signed};
@@ -44,9 +45,19 @@ pub(crate) struct HeaderContext<'a> {
     pub refs: &'a RefSlots,
     /// AllowedFrames
     pub allowed: u32,
+    pub grain_models: &'a GrainModels,
 }
 
 impl<'a> HeaderContext<'a> {
+    /// film_grain_config() of a frame that will be shown
+    pub fn film_grain(&self, r: &mut BitReader) -> Result<Option<FilmGrain>> {
+        let seq = self.seq;
+        if !seq.film_grain_params_present || !seq.single_picture_header && !r.flag()? {
+            return Ok(None);
+        }
+        self.grain_models.config(r, seq.chroma_format).map(Some)
+    }
+
     pub fn slot(&self, index: usize) -> Result<&'a RefFrame> {
         let slot = self.refs.get(index).and_then(Option::as_ref);
         slot.map(Arc::as_ref).ok_or(Error::Invalid("empty reference slot"))

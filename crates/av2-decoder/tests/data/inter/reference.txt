@@ -5,6 +5,13 @@ coarse 4b4c8f97eb171772
 fade 4ff53a535b1a1e19
 fixed_mv_order 5ec36a9437c61648
 global_motion daedcef5f82f1f12
+grain_10bit b5378ca5b03e29ea
+grain_422 ad00e54876d031df
+grain_444 3e97001d37f743ba
+grain_from_luma 6726f513eb22f565
+grain_gray de1c3a7a971498c1
+grain_odd_size f95c945bc56edafc
+grain_points ae8a28580150bfd6
 hd 4f2211dfd89d9cdc
 intrabc 1971597a4ed6bab5
 intrabc_local 700f90de9e16f14b

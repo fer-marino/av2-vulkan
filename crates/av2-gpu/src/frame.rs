@@ -55,6 +55,12 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// A picture of the same format with other samples.
+    pub(crate) fn with_samples(&self, samples: Buffer<u16>) -> Self {
+        let Self { context, layouts, .. } = self;
+        Self { context: context.clone(), samples, layouts: layouts.clone(), ..*self }
+    }
+
     /// Copies the samples to the host.
     pub fn read(&self) -> Result<Vec<Plane>> {
         let count = self.layouts.last().map_or(0, |plane| plane.offset + plane.len);

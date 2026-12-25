@@ -1,6 +1,6 @@
-use crate::{Context, DecodedFrame, Error, FramePass, FrameTimes, Picture, Result};
+use crate::{Context, DecodedFrame, Error, FramePass, FrameTimes, GrainPass, Picture, Result};
 use av2_bitstream::{Obu, ObuHeader, StreamParser};
-use av2_decoder::{FrameStore, ParsedPart, Stage};
+use av2_decoder::{FrameStore, ParsedPart, Shown, Stage};
 use std::{
     sync::{
         mpsc::{channel, sync_channel, Receiver, SyncSender},
@@ -27,6 +27,7 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         let mut pass = FramePass::new(context, FRAMES_IN_FLIGHT)?;
+        let mut grain_pass = GrainPass::new(context, FRAMES_IN_FLIGHT)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let (parsed, parts) = sync_channel(QUEUE_LENGTH);
         let (pictures, output) = channel();
@@ -50,7 +51,13 @@ impl Decoder {
                     store.apply(part, |frame, refs| pass.start(frame, refs, Stage::Restoration))
                 });
                 *shared_times.lock().unwrap_or_else(|e| e.into_inner()) = pass.times();
-                let shown = shown.map(|frames| frames.into_iter().map(|f| f.picture).collect());
+                let shown = shown.and_then(|frames| {
+                    let mut finish = |(frame, grain): Shown<DecodedFrame>| match grain {
+                        Some(grain) => grain_pass.start(&frame.picture, &grain),
+                        None => Ok(frame.picture),
+                    };
+                    frames.into_iter().map(&mut finish).collect()
+                });
                 if pictures.send(shown).is_err() {
                     return;
                 }

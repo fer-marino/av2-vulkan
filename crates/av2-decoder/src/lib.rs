@@ -6,6 +6,7 @@
 
 #[doc(hidden)]
 pub mod filters;
+pub mod grain;
 mod inter;
 pub mod recon;
 
@@ -150,6 +151,9 @@ impl ParsedPart {
     }
 }
 
+/// A frame to show and the grain to add to it.
+pub type Shown<R> = (R, Option<FilmGrain>);
+
 /// Keeps decoded frames as long as they are needed. `R` is what later frames need of a
 /// decoded frame.
 pub struct FrameStore<R> {
@@ -171,19 +175,19 @@ impl<R: Clone> FrameStore<R> {
         &mut self,
         obu: Option<&Obu>,
         decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
-    ) -> std::result::Result<Vec<R>, E> {
+    ) -> std::result::Result<Vec<Shown<R>>, E> {
         let part = ParsedPart::new(&mut self.parser, obu)?;
         self.apply(part, decode)
     }
 
     /// Calls `decode` for each frame with its references in the order of
-    /// `ref_frame_idx`. Returns the frames that can be shown now. The parts of a stream
-    /// must arrive in order.
+    /// `ref_frame_idx`. Returns the frames that can be shown now, with their film grain.
+    /// The parts of a stream must arrive in order.
     pub fn apply<E>(
         &mut self,
         part: ParsedPart,
         mut decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
-    ) -> std::result::Result<Vec<R>, E> {
+    ) -> std::result::Result<Vec<Shown<R>>, E> {
         let mut shown = Vec::new();
         for event in part.events {
             match event {
@@ -195,11 +199,21 @@ impl<R: Clone> FrameStore<R> {
                     let decoded = decode(&frame, &refs)?;
                     self.frames.insert(frame.id, decoded);
                 }
-                Event::Show(id) => shown.extend(self.frames.get(&id).cloned()),
+                Event::Show(id, grain) => {
+                    shown.extend(self.frames.get(&id).cloned().map(|frame| (frame, grain)));
+                }
             }
         }
         self.frames.retain(|id, _| part.referenced.contains(id));
         Ok(shown)
+    }
+}
+
+/// Adds the film grain to a frame.
+fn finished_picture((frame, grain): Shown<Reference>) -> Arc<Frame> {
+    match grain {
+        Some(grain) => Arc::new(grain::add_grain(&frame.picture, &grain)),
+        None => frame.picture,
     }
 }
 
@@ -224,13 +238,13 @@ impl Decoder {
         let shown = self.store.decode(Some(obu), |frame, refs| {
             reconstruct(frame, refs, &mut |stage, planes| inspect(frame, stage, planes))
         })?;
-        Ok(shown.into_iter().map(|frame| frame.picture).collect())
+        Ok(shown.into_iter().map(finished_picture).collect())
     }
 
     /// The remaining frames at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Arc<Frame>>> {
         let decode = |frame: &Arc<_>, refs: &[_]| reconstruct(frame, refs, &mut |_, _| ());
         let shown = self.store.decode(None, decode)?;
-        Ok(shown.into_iter().map(|frame| frame.picture).collect())
+        Ok(shown.into_iter().map(finished_picture).collect())
     }
 }

@@ -19,6 +19,17 @@ pub enum ChromaFormat {
 }
 
 impl ChromaFormat {
+    /// The format for a chroma_format_idc.
+    pub(crate) fn from_idc(idc: u32) -> Result<Self> {
+        match idc {
+            0 => Ok(Self::Yuv420),
+            1 => Ok(Self::Monochrome),
+            2 => Ok(Self::Yuv444),
+            3 => Ok(Self::Yuv422),
+            _ => Err(Error::Unsupported("chroma_format_idc")),
+        }
+    }
+
     /// (SubsamplingX, SubsamplingY)
     pub fn subsampling(self) -> (u32, u32) {
         match self {
@@ -225,13 +236,7 @@ impl SequenceHeader {
         let single = r.flag()?;
         let level_idx = r.f(5)? as u8;
         let tier = level_idx > 3 && !single && r.flag()?;
-        let chroma_format = match r.uvlc()? {
-            0 => ChromaFormat::Yuv420,
-            1 => ChromaFormat::Monochrome,
-            2 => ChromaFormat::Yuv444,
-            3 => ChromaFormat::Yuv422,
-            _ => return Err(Error::Unsupported("chroma_format_idc")),
-        };
+        let chroma_format = ChromaFormat::from_idc(r.uvlc()?)?;
         let mono = chroma_format == ChromaFormat::Monochrome;
         let bit_depth = match r.uvlc()? {
             0 => 10,

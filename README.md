@@ -14,7 +14,7 @@ sample work on the GPU. There is no player yet, and speed is still to be worked 
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
 | Bridge frames, switch and random access frames, headers for several frames, backward reference updates | not started |
-| Film grain | not started |
+| Film grain | bit-exact with AVM, on the CPU and the GPU |
 | Encoder | not started |
 
 "Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.

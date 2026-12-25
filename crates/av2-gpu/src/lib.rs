@@ -7,6 +7,7 @@ mod context;
 mod decoder;
 mod filters;
 mod frame;
+mod grain;
 mod inter;
 mod predict;
 mod program;
@@ -16,6 +17,7 @@ pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::Decoder;
 pub use filters::{FilterPass, FilterTimes};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
+pub use grain::GrainPass;
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 use av2_dsp::plane::Plane;

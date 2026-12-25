@@ -1,5 +1,6 @@
 //! Tables attached to the specification.
 pub mod deblock;
+pub mod grain;
 pub mod inter;
 pub mod intra;
 pub mod kernels;

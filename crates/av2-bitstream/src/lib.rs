@@ -7,6 +7,7 @@
 mod bits;
 mod block;
 mod cdfs;
+mod film_grain;
 mod frame;
 mod inter_header;
 mod motion;
@@ -21,6 +22,7 @@ mod tile_data;
 pub use bits::BitReader;
 pub use block::*;
 pub use cdfs::Cdfs;
+pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
 pub use inter_header::*;
 pub use motion::*;

@@ -4,12 +4,13 @@
 //! Symbols are independent of the samples of other frames, so a [`StreamParser`]
 //! can run ahead of the reconstruction.
 use crate::block::FramePool;
+use crate::film_grain::GrainModels;
 use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES};
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
-    BitReader, Cdfs, Error, FrameHeader, FrameType, Obu, ObuType, ParsedFrame, RefFrame, RefSlots,
-    Result, SequenceHeader, TileGroup,
+    BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, Obu, ObuType, ParsedFrame, RefFrame,
+    RefSlots, Result, SequenceHeader, TileGroup,
 };
 use rayon::prelude::*;
 use std::sync::{
@@ -48,8 +49,8 @@ impl CodedFrame {
 #[derive(Debug)]
 pub enum Event {
     Decode(Box<CodedFrame>),
-    /// The frame with this id is the next one to show.
-    Show(u64),
+    /// The frame with this id is the next one to show, with this film grain.
+    Show(u64, Option<FilmGrain>),
 }
 
 /// A frame whose tiles are arriving.
@@ -80,6 +81,7 @@ pub struct StreamParser {
     open_loop: Option<[u32; 8]>,
     /// OlkTUOrderHint
     open_loop_hint: i32,
+    grain_models: GrainModels,
 }
 
 impl StreamParser {
@@ -95,6 +97,7 @@ impl StreamParser {
         match obu.header.obu_type {
             TemporalDelimiter => self.first_in_unit = true,
             SequenceHeader => self.sequence = Some(Arc::new(crate::SequenceHeader::parse(obu)?)),
+            FilmGrain => self.grain_models.update(obu.payload)?,
             QuantizationMatrix => {
                 return Err(Error::Unsupported("user defined quantizer matrices"))
             }
@@ -134,7 +137,8 @@ impl StreamParser {
             }
             _ => u32::MAX,
         };
-        HeaderContext { seq, obu: obu.header, refs: &self.refs, allowed }
+        let (refs, grain_models) = (&self.refs, &self.grain_models);
+        HeaderContext { seq, obu: obu.header, refs, allowed, grain_models }
     }
 
     /// The start of frame_header_info()
@@ -182,18 +186,19 @@ impl StreamParser {
         let (id, own_hint) = (frame.id, frame.header.order_hint);
         let derived = r.flag()?;
         let hint = if derived { own_hint } else { cx.order_hint(r.f(seq.order_hint_bits)?)? };
+        let grain = cx.film_grain(r)?;
         if is_regular(obu.header.obu_type) && self.open_loop.is_some() && !self.first_in_unit {
             self.open_loop_hint = hint;
         }
         self.first_in_unit = false;
         if derived {
             let ordering = self.ordering(frame_ordering(&frame));
-            self.show_in_order(id, ordering, events);
+            self.show_in_order(id, grain, ordering, events);
         } else {
             let ordering = self.ordering((hint, obu.header.mlayer_id));
             // Showing a frame at another time does not count as its output.
             let hidden = self.hidden.contains(&id);
-            self.show_in_order(id, ordering, events);
+            self.show_in_order(id, grain, ordering, events);
             if hidden && !self.hidden.contains(&id) {
                 self.hidden.push(id);
             }
@@ -335,7 +340,7 @@ impl StreamParser {
             if self.is_hidden(i) {
                 if let Some(old) = self.refs[i].clone() {
                     let ordering = self.ordering(frame_ordering(&old));
-                    self.show_in_order(old.id, ordering, events);
+                    self.show_in_order(old.id, old.header.film_grain.clone(), ordering, events);
                 }
             }
             self.refs[i] = (first || !key).then(|| reference.clone());
@@ -343,7 +348,7 @@ impl StreamParser {
         }
         if immediate {
             let ordering = self.ordering(frame_ordering(&reference));
-            self.show_in_order(id, ordering, events);
+            self.show_in_order(id, reference.header.film_grain.clone(), ordering, events);
         }
         Ok(())
     }
@@ -359,9 +364,9 @@ impl StreamParser {
         self.refs[slot].as_ref().is_some_and(|r| self.hidden.contains(&r.id))
     }
 
-    fn show(&mut self, id: u64, events: &mut Vec<Event>) {
+    fn show(&mut self, id: u64, grain: Option<FilmGrain>, events: &mut Vec<Event>) {
         self.hidden.retain(|&hidden| hidden != id);
-        events.push(Event::Show(id));
+        events.push(Event::Show(id, grain));
     }
 
     /// The hidden frames in the slots.
@@ -372,22 +377,27 @@ impl StreamParser {
 
     /// The output frame buffers process: shows a frame, the hidden ones before it,
     /// and those that follow without a gap.
-    fn show_in_order(&mut self, id: u64, ordering: i64, events: &mut Vec<Event>) {
+    fn show_in_order(
+        &mut self,
+        id: u64,
+        grain: Option<FilmGrain>,
+        ordering: i64,
+        events: &mut Vec<Event>,
+    ) {
         loop {
             let earlier = self.eligible().filter(|(o, _)| *o < ordering).min_by_key(|(o, _)| *o);
             let Some((_, frame)) = earlier else { break };
-            self.show(frame.id, events);
+            self.show(frame.id, frame.header.film_grain.clone(), events);
         }
-        self.show(id, events);
+        self.show(id, grain, events);
         for next in ordering + 1.. {
-            let ids: Vec<_> =
-                self.eligible().filter(|(o, _)| *o == next).map(|(_, r)| r.id).collect();
-            if ids.is_empty() {
+            let frames: Vec<_> = self.eligible().filter(|(o, _)| *o == next).collect();
+            if frames.is_empty() {
                 break;
             }
-            for id in ids {
-                if self.hidden.contains(&id) {
-                    self.show(id, events);
+            for (_, frame) in frames {
+                if self.hidden.contains(&frame.id) {
+                    self.show(frame.id, frame.header.film_grain.clone(), events);
                 }
             }
         }
@@ -399,7 +409,7 @@ impl StreamParser {
             let below = |r: &RefFrame| limit.is_none_or(|limit| r.header.order_hint < limit);
             let next = self.eligible().filter(|(_, r)| below(r)).min_by_key(|(o, _)| *o);
             let Some((_, frame)) = next else { break };
-            self.show(frame.id, events);
+            self.show(frame.id, frame.header.film_grain.clone(), events);
         }
     }
 }

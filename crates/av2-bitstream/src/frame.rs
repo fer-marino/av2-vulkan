@@ -3,8 +3,8 @@ use crate::inter_header::{motion_mode, HeaderContext, InterHeader, TipFrameMode}
 use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
-    BitReader, ChromaFormat, Error, Obu, ObuType, Result, SegmentationParams, SequenceHeader,
-    SuperblockSize, TileInfo,
+    BitReader, ChromaFormat, Error, FilmGrain, Obu, ObuType, Result, SegmentationParams,
+    SequenceHeader, SuperblockSize, TileInfo,
 };
 use av2_dsp::tables::restoration::PC_WIENER_FILTERS;
 use std::sync::Arc;
@@ -164,8 +164,8 @@ pub struct FrameHeader {
     pub ccso_luma_size_log2: u32,
     pub tx_mode_select: bool,
     pub reduced_tx_set: u8,
-    /// Film grain model and seed; the grain itself is applied after decoding.
-    pub film_grain: Option<(u8, u16)>,
+    /// The grain to add when the frame is shown.
+    pub film_grain: Option<FilmGrain>,
     /// Only for inter frames.
     pub inter: Option<InterHeader>,
 }
@@ -404,7 +404,7 @@ impl FrameHeader {
         }
         h.reduced_tx_set = r.f(2)? as u8;
         h.parse_global_motion(r, cx)?;
-        h.parse_film_grain(r, seq)?;
+        h.parse_film_grain(r, cx)?;
         Ok(h)
     }
 
@@ -503,17 +503,14 @@ impl FrameHeader {
         if inter.tip.deblock {
             self.parse_tile_info(r, seq)?;
         }
-        self.parse_film_grain(r, seq)?;
+        self.parse_film_grain(r, cx)?;
         self.coded_lossless = false;
         self.choose_primary_ref_frame(cx, signal_primary)
     }
 
-    fn parse_film_grain(&mut self, r: &mut BitReader, seq: &SequenceHeader) -> Result<()> {
-        if seq.film_grain_params_present
-            && (self.immediate_output || self.implicit_output)
-            && (seq.single_picture_header || r.flag()?)
-        {
-            self.film_grain = Some((r.f(3)? as u8, r.f(16)? as u16));
+    fn parse_film_grain(&mut self, r: &mut BitReader, cx: &HeaderContext) -> Result<()> {
+        if self.immediate_output || self.implicit_output {
+            self.film_grain = cx.film_grain(r)?;
         }
         Ok(())
     }
