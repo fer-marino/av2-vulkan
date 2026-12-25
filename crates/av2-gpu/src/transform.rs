@@ -1,7 +1,14 @@
-use crate::{Buffer, Context, Error, Result};
+use crate::{Buffer, Context, Error, MemoryUse, Result};
 use ash::vk;
 use av2_dsp::transform::{Tx1d, TxKind, TxSize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+// The shader reads two 16-bit samples as one word, the first in the low half.
+const _: () = assert!(cfg!(target_endian = "little"));
 
 /// Mirrors `Block` in shaders/inverse_transform.comp.
 #[repr(C)]
@@ -90,6 +97,23 @@ fn kernel_table() -> Vec<i32> {
 
 const BINDINGS: usize = 4;
 
+/// Where the time of one [`TransformPass::run`] went.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunTimes {
+    /// Creating buffers. Close to zero when those of an earlier run fit.
+    pub allocate: Duration,
+    /// Copying the input to buffers.
+    pub upload: Duration,
+    /// From the submission until the queue is idle.
+    pub submit: Duration,
+    /// Copying the result from the mapped buffer.
+    pub readback: Duration,
+    /// Time of the dispatches on the device, if it supports timestamps.
+    pub gpu: Option<Duration>,
+    /// Time on the device for copying the result to host memory.
+    pub gpu_copy: Option<Duration>,
+}
+
 /// The inverse transform stage: adds residuals to a predicted plane.
 pub struct TransformPass {
     context: Arc<Context>,
@@ -100,6 +124,12 @@ pub struct TransformPass {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     pipelines: BTreeMap<Key, vk::Pipeline>,
+    // Kept between runs, because allocating is slow.
+    blocks: Option<Buffer<Block>>,
+    coefs: Option<Buffer<i32>>,
+    samples: Option<Buffer<u16>>,
+    result: Option<Buffer<u16>>,
+    times: RunTimes,
 }
 
 impl TransformPass {
@@ -120,6 +150,11 @@ impl TransformPass {
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
             pipelines: BTreeMap::new(),
+            blocks: None,
+            coefs: None,
+            samples: None,
+            result: None,
+            times: RunTimes::default(),
         };
         // `pass` destroys whatever was created if a later step fails.
         let device = &context.device;
@@ -185,11 +220,17 @@ impl TransformPass {
         Ok(())
     }
 
+    /// The times of the last run that succeeded.
+    pub fn times(&self) -> RunTimes {
+        self.times
+    }
+
     /// Adds the residuals of `batch` to `plane`, whose rows are `batch.stride`
     /// samples apart, and waits for the result.
     pub fn run(&mut self, batch: &TransformBatch, bit_depth: u32, plane: &mut [u16]) -> Result<()> {
         assert!(matches!(bit_depth, 8 | 10));
-        assert!(plane.len() >= batch.extent.1 * batch.stride && plane.len().is_multiple_of(2));
+        // Rows below the last block stay as they are.
+        let plane = &mut plane[..batch.extent.1 * batch.stride];
         if batch.blocks.is_empty() {
             return Ok(());
         }
@@ -198,16 +239,29 @@ impl TransformPass {
         }
 
         let context = &self.context;
-        let all: Vec<Block> = batch.blocks.values().flatten().copied().collect();
-        let blocks = Buffer::from_slice(context, &all)?;
-        let coefs = Buffer::from_slice(context, &batch.coefs)?;
-        let packed: Vec<u32> = plane
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| u32::from(p[0]) | u32::from(p[1]) << 16)
-            .collect();
-        let samples = Buffer::from_slice(context, &packed)?;
+        let mut times = RunTimes::default();
+        let start = Instant::now();
+        let block_count = batch.blocks.values().map(Vec::len).sum();
+        Buffer::reserve(&mut self.blocks, context, block_count, MemoryUse::Upload)?;
+        Buffer::reserve(&mut self.coefs, context, batch.coefs.len(), MemoryUse::Upload)?;
+        Buffer::reserve(&mut self.samples, context, plane.len(), MemoryUse::Upload)?;
+        Buffer::reserve(&mut self.result, context, plane.len(), MemoryUse::Readback)?;
+        let (Some(blocks), Some(coefs), Some(samples), Some(result)) =
+            (&mut self.blocks, &mut self.coefs, &mut self.samples, &mut self.result)
+        else {
+            unreachable!("reserve fills the slots");
+        };
+        times.allocate = start.elapsed();
+
+        let start = Instant::now();
+        let mut at = 0;
+        for group in batch.blocks.values() {
+            blocks.write(at, group);
+            at += group.len();
+        }
+        coefs.write(0, &batch.coefs);
+        samples.write(0, plane);
+        times.upload = start.elapsed();
 
         let raw = [blocks.raw, coefs.raw, self.kernels.raw, samples.raw];
         let infos =
@@ -223,7 +277,8 @@ impl TransformPass {
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
         let max_groups = context.limits.max_compute_work_group_count[0];
-        context.run(|commands| unsafe {
+        times.submit = context.run(|commands| unsafe {
+            context.write_timestamp(commands, 0);
             let compute = vk::PipelineBindPoint::COMPUTE;
             device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &[self.set], &[]);
             let mut first = 0u32;
@@ -242,22 +297,29 @@ impl TransformPass {
                     first += count;
                 }
             }
-            let barrier = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
+            context.write_timestamp(commands, 1);
+
+            let barrier = |from: (_, _), to: (_, _)| {
+                let access =
+                    [vk::MemoryBarrier::default().src_access_mask(from.1).dst_access_mask(to.1)];
+                let flags = vk::DependencyFlags::empty();
+                device.cmd_pipeline_barrier(commands, from.0, to.0, flags, &access, &[], &[]);
+            };
+            use vk::{AccessFlags as A, PipelineStageFlags as S};
+            barrier((S::COMPUTE_SHADER, A::SHADER_WRITE), (S::TRANSFER, A::TRANSFER_READ));
+            let region = [vk::BufferCopy::default().size(size_of_val(plane) as u64)];
+            device.cmd_copy_buffer(commands, samples.raw, result.raw, &region);
+            barrier((S::TRANSFER, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
+            context.write_timestamp(commands, 2);
         })?;
-        for (out, word) in plane.as_chunks_mut::<2>().0.iter_mut().zip(samples.to_vec()) {
-            *out = [word as u16, (word >> 16) as u16];
+        if let Some([gpu, gpu_copy]) = context.timestamp_deltas()? {
+            (times.gpu, times.gpu_copy) = (Some(gpu), Some(gpu_copy));
         }
+
+        let start = Instant::now();
+        result.read(plane)?;
+        times.readback = start.elapsed();
+        self.times = times;
         Ok(())
     }
 }

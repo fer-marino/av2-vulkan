@@ -11,35 +11,35 @@ use std::time::{Duration, Instant};
 const WIDTH: usize = 3840;
 const HEIGHT: usize = 2176;
 /// The first run of each batch is not counted: it creates the pipeline.
-const GPU_RUNS: usize = 7;
+const GPU_RUNS: usize = 15;
 const CPU_RUNS: usize = 3;
 
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1e3
-}
-
-/// Median, then minimum and maximum.
-fn summary(mut times: Vec<Duration>) -> (f64, String) {
+/// Median in milliseconds.
+fn median(times: impl IntoIterator<Item = Duration>) -> f64 {
+    let mut times: Vec<_> = times.into_iter().collect();
     times.sort();
-    let (min, max) = (ms(times[0]), ms(times[times.len() - 1]));
-    (ms(times[times.len() / 2]), format!("{min:.3}-{max:.3}"))
+    times[times.len() / 2].as_secs_f64() * 1e3
 }
 
 fn main() {
     let bit_depth: u32 = std::env::args().nth(1).map_or(10, |a| a.parse().expect("8 or 10"));
     assert!(matches!(bit_depth, 8 | 10), "the bit depth must be 8 or 10");
     let context = Context::new().expect("this benchmark needs a Vulkan device");
-    let mut pass = TransformPass::new(&context).unwrap();
     println!("{}, {bit_depth} bit, {WIDTH}x{HEIGHT} samples per batch", context.device_name());
-    println!("Times in ms: median (min-max). gpu: timestamp queries around the dispatches.");
-    println!("submit: host time from submission to idle queue. call: all of TransformPass::run,");
-    println!("with buffer allocation, upload and readback. cpu: scalar model, one thread.");
-    println!("size   fill    blocks  gpu                   submit    call      cpu");
+    println!("Median times in ms. Device timestamps: gpu (dispatches), copy (result to host");
+    println!("memory). Host times: allocate, upload, submit (until the queue is idle, so it");
+    println!("includes gpu and copy), readback, call (all of TransformPass::run), first (the");
+    println!("first call, which also allocates and creates the pipeline). cpu: scalar model,");
+    println!("one thread.");
+    println!(
+        "size  fill     blocks    gpu   copy | alloc upload submit readback   call  first |   cpu"
+    );
 
     for n in [8, 16, 32, 64] {
         let size = TxSize::all().find(|s| s.dims() == (n, n)).unwrap();
         let kind = TxKind::from_tx_type(0, size, false).unwrap();
         for fill in [Fill::Dense, Fill::Sparse] {
+            let mut pass = TransformPass::new(&context).unwrap();
             let mut rng = Rng(7);
             let max = (1 << bit_depth) - 1;
             let plane: Vec<u16> =
@@ -65,33 +65,36 @@ fn main() {
                 cpu.push(start.elapsed());
             }
 
-            let (mut gpu, mut submit, mut call) = (Vec::new(), Vec::new(), Vec::new());
-            for run in 0..=GPU_RUNS {
+            let mut calls = Vec::new();
+            let mut times = Vec::new();
+            for _ in 0..=GPU_RUNS {
                 let mut actual = plane.clone();
                 let start = Instant::now();
                 pass.run(&batch, bit_depth, &mut actual).unwrap();
-                let elapsed = start.elapsed();
+                calls.push(start.elapsed());
+                times.push(pass.times());
                 assert!(actual == expected, "{n}x{n} {fill:?}: GPU and scalar model differ");
-                if run > 0 {
-                    call.push(elapsed);
-                    submit.push(context.last_run().submit);
-                    gpu.extend(context.last_run().gpu);
-                }
             }
-            let gpu = if gpu.is_empty() {
-                "no timestamps".into()
-            } else {
-                let (median, range) = summary(gpu);
-                format!("{median:.3} ({range})")
+            let first = median([calls.remove(0)]);
+            times.remove(0);
+            let device = |time: fn(&av2_gpu::RunTimes) -> Option<Duration>| {
+                let times: Option<Vec<_>> = times.iter().map(time).collect();
+                times.map_or("-".into(), |t| format!("{:.3}", median(t)))
             };
             println!(
-                "{:<6} {:<7} {:<7} {gpu:<21} {:<9.3} {:<9.1} {:.1}",
+                "{:<5} {:<6} {:>8} {:>6} {:>6} | {:>5.3} {:>6.3} {:>6.3} {:>8.3} {:>6.3} {:>6.1} | {:>5.1}",
                 format!("{n}x{n}"),
                 format!("{fill:?}"),
                 blocks.len(),
-                summary(submit).0,
-                summary(call).0,
-                summary(cpu).0,
+                device(|t| t.gpu),
+                device(|t| t.gpu_copy),
+                median(times.iter().map(|t| t.allocate)),
+                median(times.iter().map(|t| t.upload)),
+                median(times.iter().map(|t| t.submit)),
+                median(times.iter().map(|t| t.readback)),
+                median(calls),
+                first,
+                median(cpu),
             );
         }
     }

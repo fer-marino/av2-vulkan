@@ -4,7 +4,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -41,15 +41,8 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// How long a submission took.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RunTime {
-    /// Between timestamps at the start and end of the commands, if the queue
-    /// supports them. Excludes submission overhead.
-    pub gpu: Option<Duration>,
-    /// Host time from the submission until the queue is idle.
-    pub submit: Duration,
-}
+/// Timestamps that every submission writes, see [`Context::write_timestamp`].
+pub(crate) const TIMESTAMPS: usize = 3;
 
 /// A Vulkan device with one compute queue.
 ///
@@ -66,10 +59,9 @@ pub struct Context {
     pub(crate) device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
-    /// Two timestamps; null if the queue does not support them.
+    /// `TIMESTAMPS` queries; null if the queue does not support them.
     queries: vk::QueryPool,
     timestamp_bits: u32,
-    last_run: Mutex<RunTime>,
 }
 
 unsafe extern "system" fn on_message(
@@ -137,7 +129,6 @@ impl Context {
             pool: vk::CommandPool::null(),
             queries: vk::QueryPool::null(),
             timestamp_bits: families[family as usize].timestamp_valid_bits,
-            last_run: Mutex::default(),
         };
         // From here on, dropping the context cleans up.
         if validation {
@@ -157,7 +148,7 @@ impl Context {
         if context.timestamp_bits != 0 {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(2);
+                .query_count(TIMESTAMPS as u32);
             context.queries = unsafe { context.device.create_query_pool(&info, None)? };
         }
         Ok(Arc::new(context))
@@ -171,61 +162,65 @@ impl Context {
         self.validation_errors.load(Ordering::Relaxed)
     }
 
-    /// The time of the last submission that succeeded.
-    pub fn last_run(&self) -> RunTime {
-        *self.last_run.lock().unwrap()
+    /// Records the time at which all earlier commands have finished. The commands
+    /// passed to [`Context::run`] must write each of the `TIMESTAMPS` once.
+    pub(crate) fn write_timestamp(&self, commands: vk::CommandBuffer, index: u32) {
+        if self.queries != vk::QueryPool::null() {
+            let stage = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+            unsafe { self.device.cmd_write_timestamp(commands, stage, self.queries, index) };
+        }
     }
 
-    /// Records commands, submits them and waits until they finish.
+    /// The times between the timestamps of the last submission, if the queue
+    /// supports timestamps.
+    pub(crate) fn timestamp_deltas(&self) -> Result<Option<[Duration; TIMESTAMPS - 1]>> {
+        if self.queries == vk::QueryPool::null() {
+            return Ok(None);
+        }
+        let mut ticks = [0u64; TIMESTAMPS];
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        unsafe { self.device.get_query_pool_results(self.queries, 0, &mut ticks, flags)? };
+        // Timestamps wrap at their number of valid bits.
+        let mask = u64::MAX >> (64 - self.timestamp_bits);
+        Ok(Some(std::array::from_fn(|i| {
+            let elapsed = ticks[i + 1].wrapping_sub(ticks[i]) & mask;
+            let nanos = elapsed as f64 * f64::from(self.limits.timestamp_period);
+            Duration::from_nanos(nanos as u64)
+        })))
+    }
+
+    /// Records commands, submits them and waits until they finish. Returns the
+    /// host time from the submission until the queue is idle.
     ///
     /// Not safe for concurrent use of one context; the decoder will replace this
     /// with a ring of in-flight frames.
-    pub(crate) fn run(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+    pub(crate) fn run(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
         let device = &self.device;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
             .command_buffer_count(1);
         let commands = unsafe { device.allocate_command_buffers(&info)? };
-        let timed = self.queries != vk::QueryPool::null();
-        let submit = || -> std::result::Result<RunTime, vk::Result> {
+        let submit = || -> std::result::Result<Duration, vk::Result> {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             unsafe {
                 device.begin_command_buffer(commands[0], &begin)?;
-                if timed {
-                    let stage = vk::PipelineStageFlags::TOP_OF_PIPE;
-                    device.cmd_reset_query_pool(commands[0], self.queries, 0, 2);
-                    device.cmd_write_timestamp(commands[0], stage, self.queries, 0);
+                if self.queries != vk::QueryPool::null() {
+                    let count = TIMESTAMPS as u32;
+                    device.cmd_reset_query_pool(commands[0], self.queries, 0, count);
                 }
                 record(commands[0]);
-                if timed {
-                    let stage = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
-                    device.cmd_write_timestamp(commands[0], stage, self.queries, 1);
-                }
                 device.end_command_buffer(commands[0])?;
                 let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
                 let start = Instant::now();
                 device.queue_submit(self.queue, &submits, vk::Fence::null())?;
                 device.queue_wait_idle(self.queue)?;
-                let submit = start.elapsed();
-                let mut gpu = None;
-                if timed {
-                    let mut ticks = [0u64; 2];
-                    let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
-                    device.get_query_pool_results(self.queries, 0, &mut ticks, flags)?;
-                    // Timestamps wrap at their number of valid bits.
-                    let mask = u64::MAX >> (64 - self.timestamp_bits);
-                    let elapsed = ticks[1].wrapping_sub(ticks[0]) & mask;
-                    let nanos = elapsed as f64 * f64::from(self.limits.timestamp_period);
-                    gpu = Some(Duration::from_nanos(nanos as u64));
-                }
-                Ok(RunTime { gpu, submit })
+                Ok(start.elapsed())
             }
         };
         let result = submit();
         unsafe { device.free_command_buffers(self.pool, &commands) };
-        *self.last_run.lock().unwrap() = result?;
-        Ok(())
+        Ok(result?)
     }
 }
 
@@ -275,25 +270,56 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
     best.map(|(_, physical, family)| (physical, family)).ok_or(Error::NoDevice)
 }
 
-/// A host-visible storage buffer of `T`, in device memory where that is mappable.
+/// What a [`Buffer`] is for, which decides its memory type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryUse {
+    /// Written by the host and used by shaders. Device memory where that is
+    /// mappable. The host must not read it: such memory is usually uncached.
+    Upload,
+    /// Written by the device and read by the host, in cached memory if the
+    /// device has any.
+    Readback,
+}
+
+impl MemoryUse {
+    /// Acceptable memory properties, best first.
+    fn preferences(self) -> &'static [vk::MemoryPropertyFlags] {
+        use vk::MemoryPropertyFlags as P;
+        const COHERENT: P = P::from_raw(P::HOST_VISIBLE.as_raw() | P::HOST_COHERENT.as_raw());
+        const CACHED: P = P::from_raw(P::HOST_VISIBLE.as_raw() | P::HOST_CACHED.as_raw());
+        const MAPPED: P = P::from_raw(COHERENT.as_raw() | P::DEVICE_LOCAL.as_raw());
+        const BOTH: P = P::from_raw(COHERENT.as_raw() | CACHED.as_raw());
+        match self {
+            Self::Upload => &[MAPPED, COHERENT],
+            Self::Readback => &[BOTH, CACHED, COHERENT],
+        }
+    }
+}
+
+/// A mapped storage buffer with room for `capacity` values of `T`.
 pub struct Buffer<T: Copy> {
     context: Arc<Context>,
     pub(crate) raw: vk::Buffer,
     memory: vk::DeviceMemory,
+    coherent: bool,
     data: *mut T,
-    len: usize,
+    capacity: usize,
 }
 
 impl<T: Copy> Buffer<T> {
-    pub fn from_slice(context: &Arc<Context>, data: &[T]) -> Result<Self> {
-        let size = (std::mem::size_of_val(data) as u64).max(4);
+    pub fn new(context: &Arc<Context>, capacity: usize, memory_use: MemoryUse) -> Result<Self> {
+        let size = (capacity as u64 * size_of::<T>() as u64).max(4);
         if size > u64::from(context.limits.max_storage_buffer_range) {
             return Err(Error::Limit("maxStorageBufferRange"));
         }
         let device = &context.device;
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let raw = unsafe { device.create_buffer(&info, None)? };
         // Dropping this on an error path frees what exists; null handles are ignored.
@@ -301,37 +327,86 @@ impl<T: Copy> Buffer<T> {
             context: context.clone(),
             raw,
             memory: vk::DeviceMemory::null(),
+            coherent: true,
             data: std::ptr::null_mut(),
-            len: data.len(),
+            capacity,
         };
         let needs = unsafe { device.get_buffer_memory_requirements(raw) };
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let find = |flags| {
-            context.memory.memory_types_as_slice().iter().enumerate().position(|(i, t)| {
+        let types = context.memory.memory_types_as_slice();
+        let mut result = Err(Error::NoMemoryType);
+        for &flags in memory_use.preferences() {
+            let Some(index) = types.iter().enumerate().position(|(i, t)| {
                 needs.memory_type_bits & 1 << i != 0 && t.property_flags.contains(flags)
-            })
-        };
-        let index = find(host | vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| find(host))
-            .ok_or(Error::NoMemoryType)?;
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(needs.size)
-            .memory_type_index(index as u32);
+            }) else {
+                continue;
+            };
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(index as u32);
+            let allocated = unsafe { device.allocate_memory(&info, None) };
+            // Mappable device memory can be a small heap, so try the next type when it is full.
+            let full = allocated == Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            result = allocated.map_err(Error::from);
+            if !full {
+                let actual = types[index].property_flags;
+                buffer.coherent = actual.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+                break;
+            }
+        }
         unsafe {
-            buffer.memory = device.allocate_memory(&info, None)?;
+            buffer.memory = result?;
             device.bind_buffer_memory(raw, buffer.memory, 0)?;
             buffer.data = device
                 .map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
                 .cast();
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.data, data.len());
         }
         Ok(buffer)
     }
 
-    pub fn to_vec(&self) -> Vec<T> {
-        // The memory is mapped and coherent, holds `len` initialised values, and
-        // no GPU work is pending because Context::run waits.
-        unsafe { std::slice::from_raw_parts(self.data, self.len) }.to_vec()
+    pub fn from_slice(context: &Arc<Context>, data: &[T]) -> Result<Self> {
+        let mut buffer = Self::new(context, data.len(), MemoryUse::Upload)?;
+        buffer.write(0, data);
+        Ok(buffer)
+    }
+
+    /// Makes `slot` hold a buffer with room for `len` values. An existing buffer
+    /// is kept if it is large enough; otherwise its contents are lost.
+    pub fn reserve(
+        slot: &mut Option<Self>,
+        context: &Arc<Context>,
+        len: usize,
+        memory_use: MemoryUse,
+    ) -> Result<()> {
+        if slot.as_ref().is_none_or(|b| b.capacity < len) {
+            // Free the old memory first.
+            *slot = None;
+            // Leave room to grow, so that varying sizes settle on one allocation.
+            let limit = context.limits.max_storage_buffer_range as usize / size_of::<T>();
+            let capacity = len.next_power_of_two().min(limit).max(len);
+            *slot = Some(Self::new(context, capacity, memory_use)?);
+        }
+        Ok(())
+    }
+
+    /// Copies `data` to the buffer, starting at element `at`.
+    pub fn write(&mut self, at: usize, data: &[T]) {
+        assert!(self.coherent, "upload memory is coherent");
+        assert!(at <= self.capacity && data.len() <= self.capacity - at);
+        // The memory is mapped, and no GPU work is pending because Context::run waits.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(at), data.len()) };
+    }
+
+    /// Copies the first values of the buffer to `out`. They must have been written
+    /// by the device or the host, and made available to the host by a barrier.
+    pub fn read(&self, out: &mut [T]) -> Result<()> {
+        assert!(out.len() <= self.capacity);
+        if !self.coherent {
+            let range = [vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)];
+            unsafe { self.context.device.invalidate_mapped_memory_ranges(&range)? };
+        }
+        // The memory is mapped, and no GPU work is pending because Context::run waits.
+        unsafe { std::ptr::copy_nonoverlapping(self.data, out.as_mut_ptr(), out.len()) };
+        Ok(())
     }
 }
 
