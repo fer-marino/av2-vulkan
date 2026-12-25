@@ -587,7 +587,7 @@ impl SequenceHeader {
     }
 }
 
-fn ceil_log2(v: u32) -> u32 {
+pub(crate) fn ceil_log2(v: u32) -> u32 {
     v.next_power_of_two().trailing_zeros()
 }
 
@@ -630,7 +630,7 @@ fn parse_tlayer_dependency(
     Ok(map)
 }
 
-fn parse_segmentation(r: &mut BitReader, segments: usize) -> Result<SegmentationParams> {
+pub(crate) fn parse_segmentation(r: &mut BitReader, segments: usize) -> Result<SegmentationParams> {
     let allow_change = r.flag()?;
     let mut features = vec![[None; SEG_LVL_MAX]; segments];
     for segment in &mut features {

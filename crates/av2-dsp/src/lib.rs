@@ -5,9 +5,7 @@
 //! themselves tested against the reference decoder.
 #![forbid(unsafe_code)]
 
+pub mod ccso;
+pub mod tables;
 pub mod testing;
 pub mod transform;
-
-mod tables {
-    pub mod kernels;
-}

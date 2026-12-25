@@ -14,6 +14,9 @@ dependencies = [
 [[package]]
 name = "av2-bitstream"
 version = "0.1.0"
+dependencies = [
+ "av2-dsp",
+]
 
 [[package]]
 name = "av2-dsp"

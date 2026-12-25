@@ -5,11 +5,14 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+mod frame;
 mod obu;
 mod sequence;
+pub mod tables;
 mod tile;
 
 pub use bits::BitReader;
+pub use frame::*;
 pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
 pub use sequence::{ChromaFormat, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize};
 pub use tile::TileInfo;

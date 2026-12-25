@@ -76,6 +76,25 @@ impl<'a> BitReader<'a> {
         Ok((v << 1) - m + self.f(1)?)
     }
 
+    /// Truncated unary value in `0..=max`.
+    pub fn tu(&mut self, max: u32) -> Result<u32> {
+        let mut v = 0;
+        while v < max && self.flag()? {
+            v += 1;
+        }
+        Ok(v)
+    }
+
+    /// byte_alignment(): zeros up to the next byte boundary.
+    pub fn byte_alignment(&mut self) -> Result<()> {
+        while self.position() % 8 != 0 {
+            if self.flag()? {
+                return Err(Error::Invalid("byte_alignment"));
+            }
+        }
+        Ok(())
+    }
+
     /// trailing_bits(): a one followed by zeros up to the end of the data.
     pub fn trailing_bits(&mut self) -> Result<()> {
         if !self.flag()? {

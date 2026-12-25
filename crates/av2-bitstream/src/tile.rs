@@ -109,14 +109,54 @@ impl TileInfo {
         if col_starts.len() > MAX_TILE_COLS as usize || row_starts.len() > MAX_TILE_ROWS as usize {
             return Err(Error::Invalid("too many tiles"));
         }
-        Ok(Self {
+        Ok(Self::new(uniform_spacing, col_starts, row_starts, sb_shift))
+    }
+
+    fn new(
+        uniform_spacing: bool,
+        col_starts: Vec<u32>,
+        row_starts: Vec<u32>,
+        sb_shift: u32,
+    ) -> Self {
+        Self {
             uniform_spacing,
             cols_log2: tile_log2(1, col_starts.len() as u32),
             rows_log2: tile_log2(1, row_starts.len() as u32),
             col_starts,
             row_starts,
             sb_shift,
-        })
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.col_starts.len() * self.row_starts.len()
+    }
+
+    /// reuse_tile_params() for a frame, or `None` if the layout does not fit it.
+    pub(crate) fn reuse(
+        &self,
+        (mi_cols, mi_rows): (u32, u32),
+        (seq_width, seq_height): (u32, u32),
+        sb: SuperblockSize,
+    ) -> Option<Self> {
+        let shift = sb.mi_log2();
+        let sbs = |mis: u32| (mis + (1 << shift) - 1) >> shift;
+        if self.uniform_spacing {
+            // uniform_eligible(): the last tile is not empty.
+            let fits = |log2: u32, sbs: u32| sbs > ((1 << log2) - 1) * sbs.div_ceil(1 << log2);
+            if !fits(self.cols_log2, sbs(mi_cols)) || !fits(self.rows_log2, sbs(mi_rows)) {
+                return None;
+            }
+            let cols = uniform_starts(self.cols_log2, mi_cols, self.sb_shift);
+            let rows = uniform_starts(self.rows_log2, mi_rows, self.sb_shift);
+            Some(Self::new(true, cols, rows, self.sb_shift))
+        } else {
+            // SeqSbCols and SeqSbRows are counted in sequence superblocks.
+            let seq_sbs =
+                |size: u32| (2 * ((size + 7) >> 3) + (1 << self.sb_shift) - 1) >> self.sb_shift;
+            (seq_sbs(seq_width) == sbs(mi_cols) && seq_sbs(seq_height) == sbs(mi_rows))
+                .then(|| Self::new(false, self.col_starts.clone(), self.row_starts.clone(), shift))
+        }
     }
 }
 
