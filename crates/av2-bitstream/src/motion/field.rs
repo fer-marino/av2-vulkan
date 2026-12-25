@@ -386,13 +386,22 @@ impl Layout {
     #[inline(always)]
     fn sampled_position(&self, from: Position, mv: Mv) -> Option<Position> {
         // Truncated towards zero to units of 8 samples.
-        let [row, col] = [from[0] + mv[0] / 64, from[1] + mv[1] / 64];
+        let row = self.sampled_row(from[0], mv[0])?;
+        Some([row as i32, self.sampled_col(from[1], mv[1] / 64)? as i32])
+    }
+
+    #[inline(always)]
+    fn sampled_row(&self, from: i32, mv: i32) -> Option<usize> {
+        let row = (from + mv / 64) as u32 as usize;
         // Negative values are too large as well.
-        if row as u32 >= self.rows as u32 || col as u32 >= self.cols as u32 {
-            return None;
-        }
-        let mask = -(self.step as i32);
-        Some([row & mask, col & mask])
+        (row < self.rows).then_some(row & self.step.wrapping_neg())
+    }
+
+    /// `blocks` is the motion in units of 8 samples.
+    #[inline(always)]
+    fn sampled_col(&self, from: i32, blocks: i32) -> Option<usize> {
+        let col = (from + blocks) as u32 as usize;
+        (col < self.cols).then_some(col & self.step.wrapping_neg())
     }
 
     /// check_block_position(): the columns that are close to the unit that contains
@@ -558,13 +567,21 @@ impl UnitTrajectories {
         let mut index = 0;
         for row in (0..rows).step_by(step) {
             let entries = &saved.row(top + row)[cols.clone()];
+            // Neighbors often belong to the same block.
+            let mut last = None;
+            let mut motion = None;
             for (col, entry) in entries.iter().enumerate().step_by(step) {
                 let own = index;
                 index += 1;
-                let Ok(reference) = usize::try_from(entry.refs[list]) else { continue };
-                let Some(end) = ends.get(reference) else { continue };
+                let key = (entry.refs[list], entry.mvs[list]);
+                if last != Some(key) {
+                    last = Some(key);
+                    let end = usize::try_from(key.0).ok().and_then(|i| ends.get(i));
+                    let mv = key.1.map(i32::from);
+                    motion = end.map(|end| (end, mv, scale(mv, end.to_current)));
+                }
+                let Some((end, mv, projected)) = motion else { continue };
                 let at = [row as i32, (cols.start + col) as i32];
-                let mv = entry.mvs[list].map(i32::from);
                 let mut end_index = None;
                 if let Some(end) = end.reference {
                     // check_traj_intersect(): extends trajectories that pass through a
@@ -579,7 +596,6 @@ impl UnitTrajectories {
                     }
                 }
                 let Some(offset) = end.offset else { continue };
-                let projected = scale(mv, end.to_current);
                 let Some(to) = self.layout.sampled_position(at, projected) else { continue };
                 if (to[1] - self.left) as u32 >> unit_log2 != 0 {
                     continue;
@@ -604,6 +620,17 @@ impl UnitTrajectories {
     }
 }
 
+/// What the projection does for all blocks of a row with the same motion vector.
+#[derive(Clone, Copy)]
+struct Step {
+    /// The index where the row starts that they move to.
+    row: usize,
+    /// How far they move, in units of 8 samples.
+    cols: i32,
+    to_target: bool,
+    mv: FieldMv,
+}
+
 /// A row of superblocks, or of parts of them. Motion vectors never move to another
 /// band, so that bands can be handled in parallel.
 struct Band<'a> {
@@ -625,20 +652,33 @@ impl Band<'_> {
         let layout = self.layout;
         for row in (0..layout.rows).step_by(layout.step) {
             let entries = saved.row(self.top + row);
+            // Neighbors often belong to the same block.
+            let mut last = None;
+            let mut step = None;
             for (col, entry) in entries.iter().enumerate().step_by(layout.step) {
-                let Ok(reference) = usize::try_from(entry.refs[list]) else { continue };
-                let Some(end) = ends.get(reference) else { continue };
-                let Some(offset) = end.offset else { continue };
-                let at = [row as i32, col as i32];
-                let mv = entry.mvs[list].map(i32::from);
-                let to = layout.sampled_position(at, scale(mv, end.to_current));
-                let Some(to) = to.filter(|to| layout.close_cols(to[1]).contains(&at[1])) else {
+                let key = (entry.refs[list], entry.mvs[list]);
+                if last != Some(key) {
+                    last = Some(key);
+                    step = usize::try_from(key.0).ok().and_then(|i| ends.get(i)).and_then(|end| {
+                        let offset = end.offset?;
+                        let mv = key.1.map(i32::from);
+                        let moved = scale(mv, end.to_current);
+                        Some(Step {
+                            row: layout.sampled_row(row as i32, moved[0])? * layout.cols,
+                            cols: moved[1] / 64,
+                            to_target: target.is_some() && target == end.reference,
+                            mv: FieldMv::new(mv.map(|v| v * sign), offset),
+                        })
+                    });
+                }
+                let Some(step) = step else { continue };
+                let Some(to) = layout.sampled_col(col as i32, step.cols) else { continue };
+                if !layout.close_cols(to as i32).contains(&(col as i32)) {
                     continue;
-                };
-                let to_target = target.is_some() && target == end.reference;
-                let old = &mut self.mvs[to[0] as usize * layout.cols + to[1] as usize];
-                if old.mv == NOTHING || (to_target && i32::from(old.offset) != offset) {
-                    *old = FieldMv::new(mv.map(|v| v * sign), offset);
+                }
+                let old = &mut self.mvs[step.row + to];
+                if old.mv == NOTHING || (step.to_target && old.offset != step.mv.offset) {
+                    *old = step.mv;
                 }
             }
         }

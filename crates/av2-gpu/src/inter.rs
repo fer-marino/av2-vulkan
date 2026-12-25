@@ -221,10 +221,11 @@ impl InterInput {
             }
         };
         let scales = header.inter.as_ref().map_or(&[][..], |inter| &inter.scales);
+        let kinds: Vec<_> = plan.parts.iter().map(|part| Kind::of(part, scales)).collect();
         let mut parts = Vec::with_capacity(plan.parts.len());
         let ends = Kind::ALL.map(|kind| {
-            let is_kind = |part: &&PlannedPart| Kind::of(part, scales) == kind;
-            parts.extend(plan.parts.iter().filter(is_kind).map(Part::new));
+            let own = plan.parts.iter().zip(&kinds).filter(|(_, &own)| own == kind);
+            parts.extend(own.map(|(part, _)| Part::new(part)));
             parts.len()
         });
         let used = plan.parts.iter().flat_map(|part| part.refs);

@@ -197,11 +197,13 @@ impl Drop for Slot {
 
 impl Slot {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
+        let refined = RefinedMotion::default();
         Ok(Self {
             context: context.clone(),
             transform: TransformPass::for_residuals(context)?,
-            inter: Vec::new(),
-            refined: RefinedMotion::default(),
+            // The first one also compiles the shaders.
+            inter: vec![InterPass::new(context, refined.clone())?],
+            refined,
             predict: PredictPass::new(context)?,
             filters: FilterPass::new(context)?,
             residuals: None,
