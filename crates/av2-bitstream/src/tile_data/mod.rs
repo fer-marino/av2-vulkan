@@ -1,8 +1,9 @@
 //! Parsing of tile data, sections 5.20.2 to 5.20.10.
 //!
-//! Names follow the specification. Only intra frames are handled.
+//! Names follow the specification.
 mod coefs;
 mod filters;
+mod inter;
 mod modes;
 mod partition;
 mod residual;
@@ -101,12 +102,17 @@ struct TileParser<'a> {
     /// AboveMiSizes and LeftMiSizes for the luma and chroma trees.
     above_sizes: [Vec<BlockSize>; 2],
     left_sizes: [Vec<BlockSize>; 2],
+    /// AboveSegPredContext and LeftSegPredContext
+    above_seg_pred: Vec<bool>,
+    left_seg_pred: Vec<bool>,
     decoded: [DecodedFlags; 3],
     wiener_banks: [WienerBank; 3],
     current_q_index: i32,
     read_deltas: bool,
 
     tree: Tree,
+    /// RegionType is INTRA_REGION
+    intra_region: bool,
     chroma_row: usize,
     chroma_col: usize,
     chroma_size: BlockSize,
@@ -115,6 +121,8 @@ struct TileParser<'a> {
 
     /// LumaTxSizes, LumaTxMiddle and LumaTxScanOrder.
     luma_tx: Grid<tx_size::LumaTx>,
+    /// TxTypes
+    tx_types: Grid<u8>,
     level: Box<coefs::Levels>,
     /// EobU
     eob_u: usize,
@@ -159,6 +167,8 @@ pub(crate) fn parse_tile(
         left: std::array::from_fn(|_| edge(padded_rows)),
         above_sizes: std::array::from_fn(|_| vec![BlockSize::B256X256; padded_cols]),
         left_sizes: std::array::from_fn(|_| vec![BlockSize::B256X256; padded_rows]),
+        above_seg_pred: vec![false; padded_cols],
+        left_seg_pred: vec![false; padded_rows],
         decoded: std::array::from_fn(|_| DecodedFlags::new()),
         wiener_banks: std::array::from_fn(|plane| WienerBank {
             filters: [std::array::from_fn(|i| {
@@ -171,11 +181,13 @@ pub(crate) fn parse_tile(
         current_q_index: h.quant.base_q_idx,
         read_deltas: false,
         tree: Tree::Shared,
+        intra_region: false,
         chroma_row: 0,
         chroma_col: 0,
         chroma_size: BlockSize::B4X4,
         sdp: Default::default(),
         luma_tx: Grid::new(padded_rows, padded_cols, Default::default()),
+        tx_types: Grid::new(padded_rows, padded_cols, 0),
         level: Default::default(),
         eob_u: 0,
         saved: Default::default(),
@@ -192,6 +204,7 @@ impl TileParser<'_> {
                 edge.level.fill(0);
                 edge.dc.fill(0);
             }
+            self.left_seg_pred.fill(false);
             for sizes in &mut self.left_sizes {
                 sizes.fill(BlockSize::B256X256);
             }
@@ -204,7 +217,8 @@ impl TileParser<'_> {
                     32 => BlockSize::B128X128,
                     _ => BlockSize::B256X256,
                 };
-                self.decode_partition(row, col, size, None, false, true)?;
+                let extended_sdp = self.seq.enable_extended_sdp && self.is_inter_frame();
+                self.decode_partition(row, col, size, None, (false, true), extended_sdp)?;
             }
         }
         Ok(())

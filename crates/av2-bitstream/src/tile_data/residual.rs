@@ -25,7 +25,7 @@ impl TileParser<'_> {
         // A chroma transform can cover the area of several luma chunks.
         let double_w = self.ss.0 > 0 && cols > 1 && !b.lossless;
         let double_h = self.ss.1 > 0 && rows > 1 && !b.lossless;
-        let is_cfl = b.has_chroma && b.uv_mode == mode::UV_CFL;
+        let is_cfl = b.has_chroma && !b.is_inter && b.uv_mode == mode::UV_CFL;
         // Chroma from luma has to wait for all of the luma.
         let late = is_cfl && (double_w || double_h);
         let mut order = Vec::new();
@@ -104,23 +104,27 @@ impl TileParser<'_> {
         let have_left = c > usize::from(b.mi_col) || c > self.col_start;
         let have_above = r > usize::from(b.mi_row) || r > self.row_start;
         let corners = if tx.middle { (0, 0) } else { self.corners(0, (r, c), tx.size) };
-        let residual = self.coeffs(b, 0, (r, c), tx.size)?;
-        self.out.tx_blocks.push(TxBlock {
-            block: index,
-            plane: 0,
-            size: tx.size,
-            x: (c * 4) as u16,
-            y: (r * 4) as u16,
-            have_left,
-            have_above,
-            above_right: corners.0,
-            below_left: corners.1,
-            tx_type: residual.tx_type,
-            sec_tx_type: residual.sec_tx_type,
-            stx_set: residual.stx_set,
-            cctx_type: 0,
-            coefs: [residual.coefs, None],
-        });
+        let residual =
+            if b.skip { Residual::default() } else { self.coeffs(b, 0, (r, c), tx.size)? };
+        // Inter blocks are predicted as a whole.
+        if !b.is_inter || residual.coefs.is_some() {
+            self.out.tx_blocks.push(TxBlock {
+                block: index,
+                plane: 0,
+                size: tx.size,
+                x: (c * 4) as u16,
+                y: (r * 4) as u16,
+                have_left,
+                have_above,
+                above_right: corners.0,
+                below_left: corners.1,
+                tx_type: residual.tx_type,
+                sec_tx_type: residual.sec_tx_type,
+                stx_set: residual.stx_set,
+                cctx_type: 0,
+                coefs: [residual.coefs, None],
+            });
+        }
         self.store_tx_info(0, (r, c), tx.size, residual.coefs.is_none());
         self.mark_decoded(0, (r, c), tx.size);
         Ok(())
@@ -170,7 +174,7 @@ impl TileParser<'_> {
             for at in positions {
                 if steps.parse {
                     for plane in 1..=2 {
-                        self.saved.planes[plane - 1] = self.coeffs(b, plane, at, size)?;
+                        self.saved.planes[plane - 1] = self.chroma_coeffs(b, plane, at, size)?;
                         self.store_tx_info(plane, at, size, false);
                     }
                 }
@@ -184,7 +188,7 @@ impl TileParser<'_> {
             for plane in 1..=2 {
                 for &at in &positions {
                     if steps.parse {
-                        self.saved.planes[plane - 1] = self.coeffs(b, plane, at, size)?;
+                        self.saved.planes[plane - 1] = self.chroma_coeffs(b, plane, at, size)?;
                         self.store_tx_info(plane, at, size, false);
                     }
                     if steps.reconstruct {
@@ -194,6 +198,20 @@ impl TileParser<'_> {
             }
         }
         Ok(())
+    }
+
+    fn chroma_coeffs(
+        &mut self,
+        b: &Block,
+        plane: usize,
+        at: (usize, usize),
+        size: TxSize,
+    ) -> Result<Residual> {
+        if b.skip {
+            self.saved.cctx_type = 0;
+            return Ok(Residual::default());
+        }
+        self.coeffs(b, plane, at, size)
     }
 
     fn push_chroma(
@@ -210,6 +228,10 @@ impl TileParser<'_> {
         let own = self.saved.planes[plane - 1];
         let cctx_type = self.saved.cctx_type;
         debug_assert_eq!(index as usize + 1, self.out.blocks.len());
+        let coefs = if cctx_type == 0 { [own.coefs, None] } else { [u.coefs, v.coefs] };
+        if b.is_inter && coefs == [None; 2] {
+            return self.mark_decoded(plane, (r, c), size);
+        }
         self.out.tx_blocks.push(TxBlock {
             block: index,
             plane: plane as u8,
@@ -225,7 +247,7 @@ impl TileParser<'_> {
             sec_tx_type: 0,
             stx_set: 0,
             cctx_type,
-            coefs: if cctx_type == 0 { [own.coefs, None] } else { [u.coefs, v.coefs] },
+            coefs,
         });
         self.mark_decoded(plane, (r, c), size);
     }

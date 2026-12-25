@@ -69,16 +69,20 @@ impl TileParser<'_> {
         c: usize,
         size: B,
         parent: Option<B>,
-        mut chroma_offset: bool,
-        has_chroma: bool,
+        (mut chroma_offset, has_chroma): (bool, bool),
+        mut extended_sdp: bool,
     ) -> Result<()> {
         if r >= self.mi_rows || c >= self.mi_cols {
             return Ok(());
         }
-        if self.seq.enable_sdp && self.tree == Tree::Shared && size == B::B64X64 {
+        if self.seq.enable_sdp
+            && self.tree == Tree::Shared
+            && size == B::B64X64
+            && !self.is_inter_frame()
+        {
             for tree in [Tree::Luma, Tree::Chroma] {
                 self.tree = tree;
-                self.decode_partition(r, c, size, parent, false, true)?;
+                self.decode_partition(r, c, size, parent, (false, true), extended_sdp)?;
             }
             self.tree = Tree::Shared;
             return Ok(());
@@ -89,9 +93,39 @@ impl TileParser<'_> {
         let partition = self.read_partition(r, c, size, chroma_offset, has_chroma)?;
         let sub = partition.subsize(size).ok_or(Error::Invalid("partition"))?;
 
+        // A region of an inter frame can be intra only, with a single chroma block.
+        let mut intra_region = false;
+        let (w, h) = (size.width(), size.height());
+        if extended_sdp
+            && self.tree == Tree::Shared
+            && size.w4().min(size.h4()) < self.sb4
+            && w.max(h) <= 64
+            && w.min(h) >= 8
+            && matches!(partition, Horz | Vert | Horz3 | Vert3)
+        {
+            let ctx = match w * h {
+                ..=128 => 0,
+                ..=512 => 1,
+                ..=1024 => 2,
+                _ => 3,
+            };
+            intra_region = !self.sym.flag(&mut self.cdf.region_type[ctx]);
+            if intra_region {
+                self.tree = Tree::Luma;
+                self.intra_region = true;
+            }
+        }
+        let splits_further = |s: B| s.w4() > 1 && s.h4() > 1;
+        extended_sdp &= splits_further(sub);
+        if matches!(partition, Horz3 | Vert3) {
+            extended_sdp &= splits_further(midsize(size)?);
+        }
+
         let top = self.sdp.top_luma;
         let top_is = |list: [Partition; 2]| top.is_some_and(|t| list.contains(&t));
-        if self.tree == Tree::Luma && size == B::B64X64 {
+        if self.is_inter_frame() {
+            self.sdp.cfl_allowed = true;
+        } else if self.tree == Tree::Luma && size == B::B64X64 {
             self.sdp.top_luma = Some(partition);
             self.sdp.chroma_follows_luma = matches!(partition, None | Horz | Horz3 | Vert | Vert3);
         } else if self.tree == Tree::Luma
@@ -122,36 +156,64 @@ impl TileParser<'_> {
                 self.decode_block(r, c, sub, has_chroma)?;
             }
             Horz => {
-                self.decode_partition(r, c, sub, me, chroma_offset, early)?;
-                self.decode_partition(r + h4 / 2, c, sub, me, chroma_offset, has_chroma)?;
+                self.decode_partition(r, c, sub, me, (chroma_offset, early), extended_sdp)?;
+                self.decode_partition(
+                    r + h4 / 2,
+                    c,
+                    sub,
+                    me,
+                    (chroma_offset, has_chroma),
+                    extended_sdp,
+                )?;
             }
             Vert => {
-                self.decode_partition(r, c, sub, me, chroma_offset, early)?;
-                self.decode_partition(r, c + w4 / 2, sub, me, chroma_offset, has_chroma)?;
+                self.decode_partition(r, c, sub, me, (chroma_offset, early), extended_sdp)?;
+                self.decode_partition(
+                    r,
+                    c + w4 / 2,
+                    sub,
+                    me,
+                    (chroma_offset, has_chroma),
+                    extended_sdp,
+                )?;
             }
             Horz3 => {
-                self.decode_partition(r, c, sub, me, chroma_offset, early)?;
+                self.decode_partition(r, c, sub, me, (chroma_offset, early), extended_sdp)?;
                 let middle = size == B::B8X32 && has_chroma && self.ss.0 > 0;
                 if middle {
                     let pair = Horz.subsize(size).ok_or(Error::Invalid("partition"))?;
                     self.set_chroma(r + h4 / 4, c, pair);
                 }
                 let (mid, row, offset) = (midsize(size)?, r + h4 / 4, chroma_offset || middle);
-                self.decode_partition(row, c, mid, me, offset, early && !middle)?;
-                self.decode_partition(row, c + w4 / 2, mid, me, offset, early)?;
-                self.decode_partition(r + 3 * (h4 / 4), c, sub, me, chroma_offset, has_chroma)?;
+                self.decode_partition(row, c, mid, me, (offset, early && !middle), extended_sdp)?;
+                self.decode_partition(row, c + w4 / 2, mid, me, (offset, early), extended_sdp)?;
+                self.decode_partition(
+                    r + 3 * (h4 / 4),
+                    c,
+                    sub,
+                    me,
+                    (chroma_offset, has_chroma),
+                    extended_sdp,
+                )?;
             }
             Vert3 => {
-                self.decode_partition(r, c, sub, me, chroma_offset, early)?;
+                self.decode_partition(r, c, sub, me, (chroma_offset, early), extended_sdp)?;
                 let middle = size == B::B32X8 && has_chroma && self.ss.1 > 0;
                 if middle {
                     let pair = Vert.subsize(size).ok_or(Error::Invalid("partition"))?;
                     self.set_chroma(r, c + w4 / 4, pair);
                 }
                 let (mid, col, offset) = (midsize(size)?, c + w4 / 4, chroma_offset || middle);
-                self.decode_partition(r, col, mid, me, offset, early && !middle)?;
-                self.decode_partition(r + h4 / 2, col, mid, me, offset, early)?;
-                self.decode_partition(r, c + 3 * (w4 / 4), sub, me, chroma_offset, has_chroma)?;
+                self.decode_partition(r, col, mid, me, (offset, early && !middle), extended_sdp)?;
+                self.decode_partition(r + h4 / 2, col, mid, me, (offset, early), extended_sdp)?;
+                self.decode_partition(
+                    r,
+                    c + 3 * (w4 / 4),
+                    sub,
+                    me,
+                    (chroma_offset, has_chroma),
+                    extended_sdp,
+                )?;
             }
             Horz4A | Horz4B | Vert4A | Vert4B => {
                 let half = if partition.is_horz() { Horz } else { Vert };
@@ -170,14 +232,21 @@ impl TileParser<'_> {
                         (r, c + start * (w4 / 8))
                     };
                     let chroma = if start == 7 { has_chroma } else { early };
-                    self.decode_partition(r, c, part, me, chroma_offset, chroma)?;
+                    self.decode_partition(r, c, part, me, (chroma_offset, chroma), extended_sdp)?;
                 }
             }
             Split => {
                 for (r, c) in [(r, c), (r, c + w4 / 2), (r + h4 / 2, c), (r + h4 / 2, c + w4 / 2)] {
-                    self.decode_partition(r, c, sub, me, false, has_chroma)?;
+                    self.decode_partition(r, c, sub, me, (false, has_chroma), extended_sdp)?;
                 }
             }
+        }
+        if intra_region {
+            self.tree = Tree::Chroma;
+            self.set_chroma(r, c, size);
+            self.decode_block(r, c, size, true)?;
+            self.tree = Tree::Shared;
+            self.intra_region = false;
         }
         Ok(())
     }
@@ -222,6 +291,9 @@ impl TileParser<'_> {
             Some(false) if p.is_horz() => return false,
             Some(true) if p.is_vert() => return false,
             _ => {}
+        }
+        if sub == B::B4X4 && self.is_inter_frame() && !self.intra_region {
+            return false;
         }
         let (w, h) = (sub.width(), sub.height());
         let ratio = (w / h).max(h / w);

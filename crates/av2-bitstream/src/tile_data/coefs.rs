@@ -10,6 +10,8 @@ use av2_dsp::transform::TxSize;
 const DCT_DCT: u8 = 0;
 const ADST_ADST: u8 = 3;
 const IDTX: u8 = 9;
+const V_DCT: u8 = 10;
+const H_DCT: u8 = 11;
 
 const NUM_BASE_LEVELS: u8 = 2;
 const LF_NUM_BASE_LEVELS: u8 = 4;
@@ -30,7 +32,14 @@ const TX_TYPE_INV_LONG: [[[u8; 4]; 2]; 2] =
 /// Tx_Type_In_Set_Intra, one bit per transform type.
 const TX_TYPES_IN_SET: [u16; 7] = [0x0001, 0x0813, 0x0425, 0x5e13, 0xae25, 0xffff, 0xffff];
 
-/// Result of get_tx_set() for intra blocks, with the values of the specification.
+/// Tx_Type_In_Set_Inter
+const INTER_TX_TYPES_IN_SET: [u16; 9] =
+    [0x0001, 0x0813, 0x0425, 0x5e13, 0xae25, 0xffff, 0x0fff, 0x0201, 0x0e01];
+/// Tx_Type_Inter_Inv_Set1 and Tx_Type_Inter_Inv_Set2
+const INTER_TX_TYPES: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+const INTER_TX_TYPES_16X16: [u8; 12] = [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+
+/// Result of get_tx_set(), with the values of the specification.
 const TX_SET_DCTONLY: usize = 0;
 const TX_SET_WIDE_64: usize = 1;
 const TX_SET_HIGH_64: usize = 2;
@@ -38,6 +47,10 @@ const TX_SET_WIDE_32: usize = 3;
 const TX_SET_HIGH_32: usize = 4;
 const TX_SET_INTRA_1: usize = 5;
 const TX_SET_INTRA_2: usize = 6;
+const TX_SET_INTER_1: usize = 5;
+const TX_SET_INTER_2: usize = 6;
+const TX_SET_DCT_IDTX: usize = 7;
+const TX_SET_DCT_IDTX_IDDCT: usize = 8;
 
 /// A parsed transform block.
 #[derive(Clone, Copy, Default)]
@@ -95,17 +108,25 @@ impl Levels {
     }
 }
 
-/// get_tx_set() for intra blocks.
-fn tx_set(size: TxSize, reduced: bool) -> usize {
+/// get_tx_set(). `reduced` is reducedTxSet.
+fn tx_set(size: TxSize, is_inter: bool, reduced: u8) -> usize {
     let (sqr, sqr_up) = (TX_SIZE_SQR[size.index()], TX_SIZE_SQR_UP[size.index()]);
     let (w, h) = size.dims();
     match (sqr, sqr_up) {
+        (3, 3) if is_inter => TX_SET_DCT_IDTX,
         (3.., 3..) => TX_SET_DCTONLY,
         (_, 4..) if w > h => TX_SET_WIDE_64,
         (_, 4..) => TX_SET_HIGH_64,
         (_, 3) if w > h => TX_SET_WIDE_32,
         (_, 3) => TX_SET_HIGH_32,
-        _ if reduced => TX_SET_INTRA_2,
+        _ if is_inter => match reduced {
+            1 | 2 => TX_SET_DCT_IDTX,
+            3 => TX_SET_DCT_IDTX_IDDCT,
+            _ if sqr == 2 => TX_SET_INTER_2,
+            _ => TX_SET_INTER_1,
+        },
+        // Nothing is read for intra blocks if reduced_tx_set is 2.
+        _ if reduced != 0 => TX_SET_INTRA_2,
         _ => TX_SET_INTRA_1,
     }
 }
@@ -163,14 +184,16 @@ impl TileParser<'_> {
             } else {
                 usize::from(above_level.min(4) + left_level.min(4) + 3) >> 1
             };
-            self.sym.flag(&mut self.coef_cdf.txb_skip[usize::from(b.fsc_mode)][size_ctx][ctx])
+            self.sym.flag(
+                &mut self.coef_cdf.txb_skip[usize::from(b.is_inter || b.fsc_mode)][size_ctx][ctx],
+            )
         } else {
             let above = above_level | any(&self.above[plane].dc[above.clone()]);
             let left = left_level | any(&self.left[plane].dc[left.clone()]);
             let ctx = usize::from(above != 0) + usize::from(left != 0);
             if plane == 1 {
-                let fsc = usize::from(b.fsc_mode);
-                self.sym.flag(&mut self.coef_cdf.txb_skip[fsc][size_ctx][ctx + 6])
+                let kind = usize::from(b.is_inter || b.fsc_mode);
+                self.sym.flag(&mut self.coef_cdf.txb_skip[kind][size_ctx][ctx + 6])
             } else {
                 let block = b.chroma_mi_size.subsampled(self.ss);
                 let larger = block.is_some_and(|s| s.width() * s.height() > w * h);
@@ -182,6 +205,8 @@ impl TileParser<'_> {
             if plane == 1 {
                 self.eob_u = 0;
                 self.saved.cctx_type = 0;
+            } else if plane == 0 {
+                self.tx_types.fill((y4, x4), (h / 4, w / 4), DCT_DCT);
             }
             self.above[plane].level[above_all.clone()].fill(0);
             self.above[plane].dc[above_all].fill(0);
@@ -190,16 +215,17 @@ impl TileParser<'_> {
             return Ok(Residual::default());
         }
 
-        let mut eob = self.read_eob(plane, size);
+        let mut eob = self.read_eob(plane, b.is_inter, size);
         let mut residual = Residual::default();
         if plane == 0 {
             self.transform_type(b, size, eob, &mut residual);
+            self.tx_types.fill((y4, x4), (h / 4, w / 4), residual.tx_type);
         } else {
-            residual.tx_type = self.chroma_tx_type(b, size);
+            residual.tx_type = self.chroma_tx_type(b, (y4, x4), size);
         }
         if plane == 1 {
             let chroma = b.chroma_mi_size.subsampled(self.ss).unwrap_or(BlockSize::B4X4);
-            self.saved.cctx_type = if eob != 1 && self.is_cctx_allowed(b, chroma) {
+            self.saved.cctx_type = if (b.is_inter || eob != 1) && self.is_cctx_allowed(b, chroma) {
                 self.sym.symbol(&mut self.cdf.cctx_type) as u8
             } else {
                 0
@@ -211,7 +237,8 @@ impl TileParser<'_> {
         let class = TxClass::new(tx_type);
         let (tw, th) = size.coded_dims();
         let scan = scan(tw.ilog2(), th.ilog2(), class);
-        let use_fsc = self.seq.enable_fsc && tx_type == IDTX && plane == 0 && b.fsc_mode;
+        let use_fsc =
+            self.seq.enable_fsc && tx_type == IDTX && plane == 0 && (b.fsc_mode || b.is_inter);
         let use_tcq =
             self.h.allow_tcq && plane == 0 && !b.lossless && class == TxClass::TwoD && !use_fsc;
         let start = self.out.coefs.len();
@@ -244,8 +271,8 @@ impl TileParser<'_> {
         Ok(residual)
     }
 
-    fn read_eob(&mut self, plane: usize, size: TxSize) -> usize {
-        let ctx = if plane > 0 { 2 } else { 0 };
+    fn read_eob(&mut self, plane: usize, is_inter: bool, size: TxSize) -> usize {
+        let ctx = if plane > 0 { 2 } else { usize::from(is_inter) };
         let (w, h) = size.coded_dims();
         let (sym, cdf) = (&mut self.sym, &mut self.coef_cdf);
         // The last symbol of the large sizes covers several classes.
@@ -287,10 +314,11 @@ impl TileParser<'_> {
     fn transform_type(&mut self, b: &Block, size: TxSize, eob: usize, out: &mut Residual) {
         let (w, h) = size.dims();
         let sqr = usize::from(TX_SIZE_SQR[size.index()]);
-        let set = tx_set(size, self.h.reduced_tx_set != 0);
-        let cdf = &mut self.cdf;
+        let set = tx_set(size, b.is_inter, self.h.reduced_tx_set);
         out.tx_type = if b.fsc_mode {
             IDTX
+        } else if b.is_inter {
+            self.inter_tx_type(b, size, set, eob)
         } else if eob == 1 || b.lossless || self.h.reduced_tx_set == 2 {
             DCT_DCT
         } else {
@@ -298,15 +326,15 @@ impl TileParser<'_> {
                 TX_SET_DCTONLY => DCT_DCT,
                 TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32 => {
                     let short = matches!(set, TX_SET_WIDE_32 | TX_SET_HIGH_32);
-                    let long_side_dct = !short || self.sym.flag(&mut cdf.is_long_side_dct[0]);
-                    let index = self.sym.symbol(&mut cdf.intra_tx_type_long[sqr]);
+                    let long_side_dct = !short || self.sym.flag(&mut self.cdf.is_long_side_dct[0]);
+                    let index = self.sym.symbol(&mut self.cdf.intra_tx_type_long[sqr]);
                     TX_TYPE_INV_LONG[usize::from(long_side_dct)][usize::from(h > w)][index]
                 }
                 _ => {
                     let index = if set == TX_SET_INTRA_1 {
-                        self.sym.symbol(&mut cdf.intra_tx_type_set1[sqr])
+                        self.sym.symbol(&mut self.cdf.intra_tx_type_set1[sqr])
                     } else {
-                        self.sym.symbol(&mut cdf.intra_tx_type_set2[sqr])
+                        self.sym.symbol(&mut self.cdf.intra_tx_type_set2[sqr])
                     };
                     let delta = [0, 1, -1, 0][usize::from(b.mrl_index)];
                     let dir = mode::angle(b.y_mode, b.angle_delta_y).map_or(b.y_mode, |angle| {
@@ -316,21 +344,27 @@ impl TileParser<'_> {
                 }
             }
         };
+        let cdf = &mut self.cdf;
         let large = w >= 8 && h >= 8;
         let max_eob = match (large, w * h, out.tx_type) {
             (false, ..) => 8,
             (true, 64, _) | (true, _, ADST_ADST) => 20,
             _ => 32,
         };
-        if self.seq.enable_intra_ist
-            && eob != 1
+        let allowed = if b.is_inter {
+            self.seq.enable_inter_ist && eob > 3 && out.tx_type == DCT_DCT && w >= 16 && h >= 16
+        } else {
+            self.seq.enable_intra_ist && eob != 1
+        };
+        if allowed
             && eob <= max_eob
             && !b.lossless
             && matches!(out.tx_type, ADST_ADST | DCT_DCT)
             && b.y_mode != mode::PAETH
         {
-            out.sec_tx_type = self.sym.symbol(&mut cdf.sec_tx_type[0][sqr]) as u8;
-            if out.sec_tx_type != 0 {
+            out.sec_tx_type =
+                self.sym.symbol(&mut cdf.sec_tx_type[usize::from(b.is_inter)][sqr]) as u8;
+            if out.sec_tx_type != 0 && !b.is_inter {
                 out.stx_set = if out.tx_type == ADST_ADST && large {
                     self.sym.symbol(&mut cdf.most_probable_stx_set_adst) as u8
                 } else {
@@ -340,8 +374,76 @@ impl TileParser<'_> {
         }
     }
 
-    /// compute_tx_type() for chroma planes.
-    fn chroma_tx_type(&self, b: &Block, size: TxSize) -> u8 {
+    /// The part of transform_type() for inter blocks.
+    fn inter_tx_type(&mut self, b: &Block, size: TxSize, set: usize, eob: usize) -> u8 {
+        let (w, h) = size.dims();
+        let (sym, cdf) = (&mut self.sym, &mut *self.cdf);
+        if b.lossless {
+            let identity = size != TxSize::TX_4X4 || sym.flag(&mut cdf.lossless_inter_tx_type);
+            return if identity { IDTX } else { DCT_DCT };
+        }
+        let sqr = usize::from(TX_SIZE_SQR[size.index()]);
+        let (row, col) = ((eob - 1) / w.min(32), (eob - 1) % w.min(32));
+        let ctx = match row + col {
+            0 | 1 => 1,
+            diagonal if diagonal > w.min(32) + h.min(32) - 4 => 2,
+            _ => 0,
+        };
+        match set {
+            TX_SET_DCTONLY => DCT_DCT,
+            TX_SET_INTER_1 => {
+                let index = if sym.flag(&mut cdf.inter_tx_type_set1[ctx][sqr]) {
+                    8 + sym.symbol(&mut cdf.inter_tx_type_offset_set1[ctx])
+                } else {
+                    sym.symbol(&mut cdf.inter_tx_type_index_set1[ctx])
+                };
+                INTER_TX_TYPES[index]
+            }
+            TX_SET_INTER_2 => {
+                let index = if sym.flag(&mut cdf.inter_tx_type_set2[ctx]) {
+                    8 + sym.symbol(&mut cdf.inter_tx_type_offset_set2[ctx])
+                } else {
+                    sym.symbol(&mut cdf.inter_tx_type_index_set2[ctx])
+                };
+                INTER_TX_TYPES_16X16[index]
+            }
+            TX_SET_DCT_IDTX => {
+                [IDTX, DCT_DCT][usize::from(sym.flag(&mut cdf.inter_tx_type_set3[ctx][sqr]))]
+            }
+            TX_SET_DCT_IDTX_IDDCT => {
+                [DCT_DCT, V_DCT, H_DCT, IDTX][sym.symbol(&mut cdf.inter_tx_type_set4[ctx][sqr])]
+            }
+            _ => {
+                let short = matches!(set, TX_SET_WIDE_32 | TX_SET_HIGH_32);
+                let long_side_dct = !short || sym.flag(&mut cdf.is_long_side_dct[1]);
+                let index = sym.symbol(&mut cdf.inter_tx_type_long[ctx][sqr]);
+                TX_TYPE_INV_LONG[usize::from(long_side_dct)][usize::from(h > w)][index]
+            }
+        }
+    }
+
+    /// compute_tx_type() for the chroma transform block at (`y4`, `x4`).
+    fn chroma_tx_type(&self, b: &Block, (y4, x4): (usize, usize), size: TxSize) -> u8 {
+        if b.is_inter {
+            let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
+            let at = (row.max(y4 << self.ss.1), col.max(x4 << self.ss.0));
+            let luma = self.tx_types.at(at.0, at.1);
+            if b.lossless {
+                let one_block = (self.chroma_row, self.chroma_col) == (row, col);
+                return if size != TxSize::TX_4X4
+                    || self.luma_tx.at(at.0, at.1).size != TxSize::TX_4X4
+                {
+                    IDTX
+                } else if one_block {
+                    luma
+                } else {
+                    self.tx_types.at(row, col)
+                };
+            }
+            let set = tx_set(size, true, u8::from(self.seq.enable_chroma_dctonly));
+            let allowed = INTER_TX_TYPES_IN_SET[set] >> luma & 1 != 0;
+            return if allowed && !self.seq.enable_chroma_dctonly { luma } else { DCT_DCT };
+        }
         if b.lossless {
             let fsc = if b.has_luma {
                 b.fsc_mode
@@ -356,7 +458,7 @@ impl TileParser<'_> {
         let dir = mode::angle(b.uv_mode, b.angle_delta_uv)
             .map_or(b.uv_mode, |angle| mode::wide_angle(b.uv_mode, size.dims(), angle).0);
         let tx_type = MODE_TO_TXFM[usize::from(dir)];
-        let allowed = TX_TYPES_IN_SET[tx_set(size, false)] >> tx_type & 1 != 0;
+        let allowed = TX_TYPES_IN_SET[tx_set(size, false, 0)] >> tx_type & 1 != 0;
         if allowed {
             tx_type
         } else {

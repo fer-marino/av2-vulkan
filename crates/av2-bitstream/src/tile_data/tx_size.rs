@@ -25,14 +25,14 @@ pub(super) fn find_tx_size(w: usize, h: usize) -> Option<TxSize> {
 }
 
 impl TileParser<'_> {
-    /// read_block_tx_size() of an intra block.
+    /// read_block_tx_size()
     pub(super) fn read_block_tx_size(&mut self, b: &Block) {
         let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
         let mut tx = TxSize::TX_4X4;
         if b.lossless {
-            if size != BlockSize::B4X4 && b.fsc_mode {
+            if size != BlockSize::B4X4 && (b.fsc_mode || b.is_inter) && !b.skip {
                 let ctx = usize::from(SIZE_GROUP[size.index()]);
-                if self.sym.flag(&mut self.cdf.lossless_tx_size[ctx][0]) {
+                if self.sym.flag(&mut self.cdf.lossless_tx_size[ctx][usize::from(b.is_inter)]) {
                     let (w, h) = (size.width().min(32), size.height().min(32));
                     tx = find_tx_size(w, h).unwrap_or(tx);
                 }
@@ -40,7 +40,7 @@ impl TileParser<'_> {
         } else {
             tx = size.max_tx_size();
             let small = size.width() <= 64 && size.height() <= 64;
-            if small && size != BlockSize::B4X4 && self.h.tx_mode_select {
+            if !b.skip && small && size != BlockSize::B4X4 && self.h.tx_mode_select {
                 return self.read_tx_partition(b, tx);
             }
         }
@@ -54,18 +54,19 @@ impl TileParser<'_> {
         let horz = find_tx_size(w, h / 2).is_some();
         let vert = find_tx_size(w / 2, h).is_some();
         let (size, fsc) = (b.size.index(), usize::from(b.fsc_mode));
+        let inter = usize::from(b.is_inter);
         let group = usize::from(SIZE_TO_TX_PART_GROUP_LOOKUP[size]);
         // Partition types in the order of the specification.
         let mut partition = 0;
-        if self.sym.flag(&mut self.cdf.tx_do_partition[fsc][0][group]) {
+        if self.sym.flag(&mut self.cdf.tx_do_partition[fsc][inter][group]) {
             let one_way = usize::from(SIZE_TO_TX_TYPE_GROUP_VERT_OR_HORZ[size]);
             partition = if horz && vert {
                 let group = usize::from(SIZE_TO_TX_TYPE_GROUP_VERT_AND_HORZ[size]);
-                1 + self.sym.symbol(&mut self.cdf.tx_partition_type[fsc][0][group])
+                1 + self.sym.symbol(&mut self.cdf.tx_partition_type[fsc][inter][group])
             } else {
                 let four = one_way > 0
                     && !self.seq.reduced_tx_part_set
-                    && self.sym.flag(&mut self.cdf.tx_2or3_partition_type[fsc][0][one_way - 1]);
+                    && self.sym.flag(&mut self.cdf.tx_2or3_partition_type[fsc][inter][one_way - 1]);
                 2 + usize::from(!horz) + 2 * usize::from(four)
             };
         }

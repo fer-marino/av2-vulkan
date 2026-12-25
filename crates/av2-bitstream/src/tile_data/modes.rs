@@ -1,4 +1,4 @@
-//! Mode information of intra blocks, sections 5.20.4, 5.20.5 and 5.20.8.
+//! Blocks, and the mode information of intra blocks, sections 5.20.4, 5.20.5 and 5.20.8.
 use super::*;
 use crate::tables::lookup::*;
 
@@ -87,13 +87,24 @@ impl TileParser<'_> {
             mrl_sec_index: false,
             dip: None,
             palette: Palette::default(),
+            is_inter: false,
+            skip: false,
+            inter: InterBlock::intra(self.h.inter.as_ref().map_or(3, |i| i.mv_precision)),
+            first_tx: 0,
         };
-        self.mode_info(&mut b)?;
+        if self.is_inter_frame() {
+            self.inter_frame_mode_info(&mut b)?;
+        } else {
+            self.intra_frame_mode_info(&mut b)?;
+        }
         if b.palette.size > 0 {
             self.palette_tokens(&mut b)?;
         }
         if has_luma {
             self.read_block_tx_size(&b);
+        }
+        if b.skip {
+            self.reset_block_context(&b);
         }
 
         let index = to_index(self.out.blocks.len())?;
@@ -108,18 +119,37 @@ impl TileParser<'_> {
             set_sizes(&mut self.above_sizes[1], c, size.w4(), size);
             set_sizes(&mut self.left_sizes[1], r, size.h4(), size);
         }
+        b.first_tx = to_index(self.out.tx_blocks.len())?;
         self.out.blocks.push(b.clone());
         self.residual(&b, index)
     }
 
+    fn reset_block_context(&mut self, b: &Block) {
+        for plane in 0..if b.has_chroma { self.planes } else { 1 } {
+            let (ss_x, ss_y) = self.subsampling(plane);
+            let (row, col, size) = if plane > 0 {
+                (self.chroma_row, self.chroma_col, self.chroma_size)
+            } else {
+                (b.mi_row.into(), b.mi_col.into(), b.size)
+            };
+            let clear = |edge: &mut EdgeContext, start: usize, end: usize| {
+                let end = end.min(edge.level.len());
+                edge.level[start..end].fill(0);
+                edge.dc[start..end].fill(0);
+            };
+            clear(&mut self.above[plane], col >> ss_x, (col + size.w4()) >> ss_x);
+            clear(&mut self.left[plane], row >> ss_y, (row + size.h4()) >> ss_y);
+        }
+    }
+
     /// intra_frame_mode_info()
-    fn mode_info(&mut self, b: &mut Block) -> Result<()> {
+    fn intra_frame_mode_info(&mut self, b: &mut Block) -> Result<()> {
         let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
         let small = size.width() <= 64 && size.height() <= 64;
         if !b.has_luma {
             b.segment_id = self.luma_block(r, c).segment_id;
         } else if self.h.segmentation.is_some() && self.segment_id_pre_skip() {
-            b.segment_id = self.read_segment_id(r, c)?;
+            b.segment_id = self.read_segment_id(r, c, false)?;
         }
         if self.h.allow_intrabc && b.has_luma && small && size != BlockSize::B64X64 {
             // No neighbor uses intra block copy, so the context is always zero.
@@ -128,7 +158,7 @@ impl TileParser<'_> {
             }
         }
         if b.has_luma && self.h.segmentation.is_some() && !self.segment_id_pre_skip() {
-            b.segment_id = self.read_segment_id(r, c)?;
+            b.segment_id = self.read_segment_id(r, c, false)?;
         }
         b.lossless = self.h.lossless[usize::from(b.segment_id)];
         if b.has_luma {
@@ -139,8 +169,17 @@ impl TileParser<'_> {
         }
         self.read_deltas = false;
         b.q_index = self.current_q_index as u16;
+        self.intra_block_mode_info(b)
+    }
 
-        let near = self.neighbors(r, c, size);
+    /// intra_block_mode_info()
+    pub(super) fn intra_block_mode_info(&mut self, b: &mut Block) -> Result<()> {
+        let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
+        let small = size.width() <= 64 && size.height() <= 64;
+        let mut near = self.neighbors(r, c, size);
+        if self.is_inter_frame() && !self.intra_region {
+            near.fsc = 3;
+        }
         if b.has_luma {
             self.read_y_mode(b, &near)?;
         } else {
@@ -199,7 +238,7 @@ impl TileParser<'_> {
     }
 
     /// SegIdPreSkip
-    fn segment_id_pre_skip(&self) -> bool {
+    pub(super) fn segment_id_pre_skip(&self) -> bool {
         self.h
             .segmentation
             .iter()
@@ -207,7 +246,7 @@ impl TileParser<'_> {
             .any(|f| f[1].is_some() || f[2].is_some())
     }
 
-    fn read_segment_id(&mut self, r: usize, c: usize) -> Result<u8> {
+    pub(super) fn read_segment_id(&mut self, r: usize, c: usize, skip: bool) -> Result<u8> {
         let (row, col) = (r as isize, c as isize);
         let id = |row, col| self.neighbor(row, col).map(|b| i32::from(b.segment_id));
         let (up, left) = (id(row - 1, col), id(row, col - 1));
@@ -223,6 +262,9 @@ impl TileParser<'_> {
                 }
             }
         };
+        if skip && !self.h.lossless.contains(&true) {
+            return Ok(predicted as u8);
+        }
         let ctx = if up_left.is_none() {
             0
         } else if up_left == up && up_left == left {
@@ -252,7 +294,7 @@ impl TileParser<'_> {
         Ok(id as u8)
     }
 
-    fn read_delta_qindex(&mut self) {
+    pub(super) fn read_delta_qindex(&mut self) {
         let max_q = self.h.quant.max_q;
         if self.read_deltas {
             let mut delta = self.sym.symbol(&mut self.cdf.delta_q) as i32;

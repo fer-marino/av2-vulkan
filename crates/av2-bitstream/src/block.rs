@@ -1,7 +1,7 @@
 //! Block sizes, prediction modes and the parsed form of a frame.
 use crate::frame::WienerNs;
 use crate::tables::lookup::*;
-use crate::{FrameHeader, SequenceHeader};
+use crate::{FrameHeader, InterHeader, SequenceHeader};
 pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
 
@@ -102,6 +102,135 @@ pub struct Palette {
     pub map: u32,
 }
 
+/// Values of RefFrame; the others are indices in `ref_frame_idx`.
+pub mod ref_frame {
+    pub const NONE: i8 = -1;
+    pub const TIP: i8 = 7;
+    pub const INTRA: i8 = 8;
+}
+
+/// Values of YMode for inter blocks.
+pub mod inter_mode {
+    pub const NEARMV: u8 = 14;
+    pub const GLOBALMV: u8 = 15;
+    pub const NEWMV: u8 = 16;
+    pub const WARPMV: u8 = 17;
+    pub const WARP_NEWMV: u8 = 18;
+    pub const NEAR_NEARMV: u8 = 19;
+    pub const NEAR_NEWMV: u8 = 20;
+    pub const NEW_NEARMV: u8 = 21;
+    pub const GLOBAL_GLOBALMV: u8 = 22;
+    pub const NEW_NEWMV: u8 = 23;
+    pub const JOINT_NEWMV: u8 = 24;
+
+    pub fn has_nearmv(mode: u8) -> bool {
+        matches!(mode, NEARMV | NEAR_NEARMV | NEAR_NEWMV | NEW_NEARMV)
+    }
+
+    pub fn has_newmv(mode: u8) -> bool {
+        matches!(mode, NEWMV | NEW_NEWMV | NEAR_NEWMV | NEW_NEARMV | WARP_NEWMV | JOINT_NEWMV)
+    }
+}
+
+/// How two predictions are combined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompoundType {
+    #[default]
+    Average,
+    /// WedgeIndex and wedge_sign
+    Wedge { index: u8, sign: bool },
+    /// COMPOUND_DIFFWTD with mask_type
+    DiffWeighted { inverse: bool },
+    /// A smooth transition from an intra prediction.
+    Intra,
+}
+
+/// use_bawp with its parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bawp {
+    /// explicit_bawp_scale
+    pub scale: Option<u8>,
+    pub chroma: bool,
+}
+
+/// Modes of an inter block as they are coded. Motion vectors are derived later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterBlock {
+    pub skip_mode: bool,
+    /// RefFrame, see [`ref_frame`]
+    pub ref_frame: [i8; 2],
+    pub motion_mode: u8,
+    pub use_optflow: bool,
+    pub use_refinemv: bool,
+    /// IsAdaptiveMvd
+    pub use_amvd: bool,
+    pub most_probable_precision: bool,
+    pub mv_precision: u8,
+    pub interp_filter: u8,
+    /// RefWarpIdx
+    pub warp_idx: u8,
+    pub warpmv_with_mvd: bool,
+    pub jmvd_scale_mode: u8,
+    /// CwpIdx; blocks in skip mode take it from the motion vector candidate.
+    pub cwp: i8,
+    /// RefMvIdx, or RefMvIdx0 and RefMvIdx1
+    pub drl: [u8; 2],
+    /// diffMvs in units of 1/8 sample: row, column
+    pub mvd: [[i32; 2]; 2],
+    /// What read_warp_delta() adds to the parameters 2 to 5.
+    pub warp_delta: Option<[i32; 4]>,
+    pub bawp: Option<Bawp>,
+    pub interintra_mode: Option<u8>,
+    pub compound_type: CompoundType,
+}
+
+impl InterBlock {
+    pub const CWP_EQUAL: i8 = 8;
+
+    /// The values that an intra block stores for its neighbors.
+    pub fn intra(mv_precision: u8) -> Self {
+        Self {
+            skip_mode: false,
+            ref_frame: [ref_frame::INTRA, ref_frame::NONE],
+            motion_mode: 0,
+            use_optflow: false,
+            use_refinemv: false,
+            use_amvd: false,
+            most_probable_precision: false,
+            mv_precision,
+            interp_filter: 0,
+            warp_idx: 0,
+            warpmv_with_mvd: false,
+            jmvd_scale_mode: 0,
+            cwp: Self::CWP_EQUAL,
+            drl: [0; 2],
+            mvd: [[0; 2]; 2],
+            warp_delta: None,
+            bawp: None,
+            interintra_mode: None,
+            compound_type: CompoundType::Average,
+        }
+    }
+
+    /// has_second_drl()
+    pub fn has_second_drl(&self, mode: u8) -> bool {
+        matches!(mode, inter_mode::NEAR_NEARMV | inter_mode::NEAR_NEWMV)
+            && !self.skip_mode
+            && !self.use_optflow
+    }
+
+    /// comp_group_idx of a compound block
+    pub(crate) fn masked_compound(&self) -> bool {
+        self.compound_type != CompoundType::Average
+    }
+
+    /// baseList of a block with JOINT_NEWMV: the more distant reference.
+    pub fn joint_base_list(&self, header: &InterHeader) -> bool {
+        let [a, b] = self.ref_frame.map(|r| header.frame_distance[r as usize].abs());
+        a < b
+    }
+}
+
 /// Modes of one coding block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
@@ -132,6 +261,12 @@ pub struct Block {
     pub mrl_sec_index: bool,
     pub dip: Option<Dip>,
     pub palette: Palette,
+    pub is_inter: bool,
+    /// skip_flag
+    pub skip: bool,
+    pub inter: InterBlock,
+    /// Index of its first transform block in [`ParsedFrame::tx_blocks`].
+    pub first_tx: u32,
 }
 
 /// How a transform block combines the two chroma planes.

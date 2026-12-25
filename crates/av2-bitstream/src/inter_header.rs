@@ -12,6 +12,9 @@ use std::sync::Arc;
 pub const REFS_PER_FRAME: usize = 7;
 pub const NUM_REF_FRAMES: usize = 16;
 
+/// 1 << REF_SCALE_SHIFT
+pub const UNSCALED: i32 = 1 << 14;
+
 /// Parameters of a warp: gm_params, LocalWarpParams and similar arrays.
 pub type WarpParams = [i32; 6];
 pub const DEFAULT_WARP_PARAMS: WarpParams = [0, 0, 1 << 16, 0, 0, 1 << 16];
@@ -218,6 +221,10 @@ pub struct InterHeader {
     pub ref_frame_idx: Vec<u8>,
     /// OrderHints; zero for unused entries.
     pub order_hints: [i32; REFS_PER_FRAME],
+    /// FrameDistance
+    pub frame_distance: [i32; REFS_PER_FRAME],
+    /// Width and height of each reference relative to this frame, times `1 << 14`.
+    pub scales: [[i32; 2]; REFS_PER_FRAME],
     pub num_same_ref_compound: u8,
     pub num_past_refs: u8,
     pub num_future_refs: u8,
@@ -262,9 +269,9 @@ impl InterHeader {
         self.ref_frame_idx.len()
     }
 
-    /// FrameDistance
-    pub fn distance(&self, order_hint: i32, reference: usize) -> i32 {
-        relative_dist(order_hint, self.order_hints[reference])
+    /// is_scaled()
+    pub fn is_scaled(&self, reference: usize) -> bool {
+        self.scales[reference] != [UNSCALED; 2]
     }
 }
 
@@ -314,18 +321,25 @@ impl FrameHeader {
             return Err(Error::Unsupported("backward reference update"));
         }
         let mut order_hints = [0; REFS_PER_FRAME];
-        for (hint, &slot) in order_hints.iter_mut().zip(&slots) {
+        let mut frame_distance = [0; REFS_PER_FRAME];
+        let mut scales = [[UNSCALED; 2]; REFS_PER_FRAME];
+        for (i, &slot) in slots.iter().enumerate() {
             let h = &cx.slot(slot.into())?.header;
             if !valid_reference_size((self.width, self.height), (h.width, h.height)) {
                 return Err(Error::Invalid("reference frame size"));
             }
-            *hint = h.order_hint;
+            order_hints[i] = h.order_hint;
+            frame_distance[i] = relative_dist(self.order_hint, h.order_hint);
+            let scale = |theirs: u32, ours: u32| (((theirs << 14) + ours / 2) / ours) as i32;
+            scales[i] = [scale(h.width, self.width), scale(h.height, self.height)];
         }
         let num_refs = slots.len();
         let mut inter = InterHeader {
             num_same_ref_compound: seq.num_same_ref_compound.min(num_refs as u8),
             ref_frame_idx: slots,
             order_hints,
+            frame_distance,
+            scales,
             num_past_refs: 0,
             num_future_refs: 0,
             orig_closest: [None; 2],
@@ -354,7 +368,7 @@ impl FrameHeader {
             gm_params: [DEFAULT_WARP_PARAMS; REFS_PER_FRAME],
             gm_warped: [false; REFS_PER_FRAME],
         };
-        inter.find_past_and_future(self.order_hint);
+        inter.find_past_and_future();
         inter.use_ref_frame_mvs = seq.enable_ref_frame_mvs && r.flag()?;
         if inter.use_ref_frame_mvs
             && num_refs > 1
@@ -508,12 +522,11 @@ impl FrameHeader {
 
     /// frame_reference_mode() and skip_mode_params()
     pub(crate) fn parse_reference_mode(&mut self, r: &mut BitReader) -> Result<()> {
-        let order_hint = self.order_hint;
         let Some(inter) = &mut self.inter else { return Ok(()) };
         inter.reference_select = r.flag()?;
         let mut frames = [0, 0];
         if inter.num_refs() > 1 {
-            let distance = |i| inter.distance(order_hint, i).abs();
+            let distance = |i: usize| inter.frame_distance[i].abs();
             frames[1] = u8::from((distance(0) - distance(1)).abs() <= 1);
         }
         inter.skip_mode = r.flag()?.then_some(frames);
@@ -526,7 +539,6 @@ impl FrameHeader {
         r: &mut BitReader,
         cx: &HeaderContext,
     ) -> Result<()> {
-        let order_hint = self.order_hint;
         let Some(inter) = &mut self.inter else { return Ok(()) };
         if !cx.seq.enable_global_motion || !r.flag()? {
             return Ok(());
@@ -544,7 +556,7 @@ impl FrameHeader {
             }
         }
         for i in 0..num_refs {
-            let distance = inter.distance(order_hint, i);
+            let distance = inter.frame_distance[i];
             if distance == 0 {
                 continue;
             }
@@ -604,16 +616,16 @@ impl FrameHeader {
 
 impl InterHeader {
     /// get_past_future_cur_ref_lists()
-    fn find_past_and_future(&mut self, order_hint: i32) {
+    fn find_past_and_future(&mut self) {
         let mut current = None;
         for i in 0..self.num_refs() {
             let index = Some(i as u8);
             let hint = self.order_hints[i];
             let hint_of = |i: Option<u8>| i.map(|i| self.order_hints[usize::from(i)]);
-            let distance = self.distance(order_hint, i);
+            let distance = self.frame_distance[i];
             if distance > 0 {
                 self.num_past_refs += 1;
-                let best = self.orig_closest[0].map(|j| self.distance(order_hint, j.into()));
+                let best = self.orig_closest[0].map(|j| self.frame_distance[usize::from(j)]);
                 if best.is_none_or(|best| distance < best) {
                     self.orig_closest[0] = index;
                 }
