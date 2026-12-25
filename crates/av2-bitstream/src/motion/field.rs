@@ -2,7 +2,7 @@
 //! 7.9 and 7.10.
 use super::{Mv, SavedMotion, MV_LIMIT};
 use crate::inter_header::RESTRICTED;
-use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode};
+use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
 use rayon::prelude::*;
 
@@ -14,15 +14,47 @@ const MAX_PROJECTIONS: usize = 4;
 const MAX_EARLY_PROJECTIONS: usize = 3;
 
 /// A motion vector or position, or [`NOTHING`].
-type Packed = [i16; 2];
-const NOTHING: Packed = [i16::MIN; 2];
+/// One integer, because reading a pair right after writing its halves is slow.
+type Packed = u32;
+const NOTHING: Packed = 0x8000_8000;
 
+#[inline(always)]
 fn pack(v: [i32; 2]) -> Packed {
-    v.map(|v| v as i16)
+    v[0] as u32 & 0xffff | (v[1] as u32) << 16
+}
+
+#[inline(always)]
+fn halves(v: Packed) -> [i32; 2] {
+    [v as i16 as i32, v as i32 >> 16]
 }
 
 fn unpack(v: Packed) -> Option<[i32; 2]> {
-    (v != NOTHING).then(|| v.map(i32::from))
+    (v != NOTHING).then(|| halves(v))
+}
+
+/// TrajMv of all references at a position.
+type Trajectories = [Packed; REFS_PER_FRAME];
+
+/// TrajPos of all references and phases at a position.
+#[derive(Clone, Copy, Debug, Default)]
+struct Positions {
+    /// A bit for each reference and phase that has a value.
+    valid: u32,
+    values: [[Packed; 3]; REFS_PER_FRAME],
+}
+
+impl Positions {
+    /// Bits for the phases of a reference that have a value, and the values.
+    #[inline(always)]
+    fn of(&self, reference: usize) -> (u32, [Packed; 3]) {
+        (self.valid >> (3 * reference) & 7, self.values[reference])
+    }
+
+    #[inline]
+    fn set(&mut self, reference: usize, phase: usize, value: Position) {
+        self.valid |= 1 << (3 * reference + phase);
+        self.values[reference][phase] = pack(value);
+    }
 }
 
 /// An entry of MotionFieldMvs with its MotionFieldOffset.
@@ -56,7 +88,7 @@ pub struct MotionField {
     mvs: Vec<FieldMv>,
     /// TrajMv: for each position that is a multiple of the step the values of all
     /// references.
-    trajectories: Vec<Packed>,
+    trajectories: Vec<Trajectories>,
     /// log2 of ProjStep
     step_log2: u32,
     unit_log2: u32,
@@ -93,7 +125,7 @@ impl MotionField {
         let (row, col) = (row8 >> shift, col8 >> shift);
         let get = |down: usize, across: usize| {
             let at = (row + down) * cols + col + across;
-            unpack(self.trajectories[at * self.references + reference])
+            unpack(self.trajectories[at][reference])
         };
         let first = get(0, 0)?;
         let is_gap = |at: usize| shift > 0 && at & 1 > 0;
@@ -171,25 +203,27 @@ pub(super) fn estimate<'s>(
     let step_log2 = header.proj_step.ilog2();
     let sampled_cols = cols.div_ceil(header.proj_step);
     let sampled = rows.div_ceil(header.proj_step) * sampled_cols;
-    let mut trajectories = vec![NOTHING; sampled * references];
+    let mut trajectories =
+        vec![[NOTHING; REFS_PER_FRAME]; if references > 0 { sampled } else { 0 }];
     let size = cols << unit_log2;
     let sampled_size = sampled_cols << (unit_log2 - step_log2);
     // Without trajectories there are still as many chunks.
-    let mut bands: Vec<_> = trajectories.chunks_mut((sampled_size * references).max(1)).collect();
+    let mut bands: Vec<_> = trajectories.chunks_mut(sampled_size).collect();
     bands.resize_with(mvs.len().div_ceil(size), Default::default);
     let bands = mvs.par_chunks_mut(size).zip(bands).enumerate();
     bands.for_each_init(
         <(Vec<_>, Vec<_>)>::default,
         |(positions, smoothed), (index, (mvs, trajectories))| {
             positions.clear();
-            positions.resize(trajectories.len() * 3, NOTHING);
+            positions.resize(trajectories.len(), Positions::default());
             let mut band = Band {
                 header,
-                order_hint: frame.header.order_hint,
                 top: index << unit_log2,
                 rows: mvs.len() / cols,
                 cols,
                 step: header.proj_step,
+                step_log2,
+                sampled_cols,
                 unit_log2,
                 references,
                 mvs,
@@ -224,9 +258,20 @@ struct PreparedProjection<'a> {
     backward: bool,
     target: Option<usize>,
     saved: &'a SavedMotion,
-    /// For each reference of the reference: the same frame among the references of the
-    /// current frame (startRefMap), and the distance.
-    ends: Vec<(Option<usize>, i32)>,
+    /// For each reference of the reference
+    ends: Vec<End>,
+}
+
+/// The frame that a projected motion vector refers to.
+struct End {
+    /// The same frame among the references of the current frame (startRefMap)
+    reference: Option<usize>,
+    /// The distance, if the motion vectors matter for the motion field.
+    offset: Option<i32>,
+    /// Factors of [`scale`] for the parts of the motion vector from the source to the
+    /// current frame and from there to the end.
+    to_current: i32,
+    rest: i32,
 }
 
 struct Estimator<'a> {
@@ -375,12 +420,22 @@ impl Estimator<'_> {
         let Projection { reference: source, backward, target } = projection;
         let saved = saved(source)?;
         let hints = &self.header.order_hints[..self.header.num_refs()];
+        let sign = if backward { -1 } else { 1 };
+        let to_current = relative_dist(hints[source], self.order_hint) * sign;
         let end = |&hint: &i32| {
-            if hint == RESTRICTED {
-                return (None, 0);
+            let (reference, offset) = if hint == RESTRICTED {
+                (None, 0)
+            } else {
+                let same = hints.iter().position(|&h| h == hint && h != hints[source]);
+                (same, relative_dist(hints[source], hint))
+            };
+            let distance = offset.abs();
+            End {
+                reference,
+                offset: (distance <= MAX_FRAME_DISTANCE && offset * sign >= 0).then_some(distance),
+                to_current: scale_factor(to_current, distance),
+                rest: scale_factor(distance - to_current, distance),
             }
-            let same = hints.iter().position(|&h| h == hint && h != hints[source]);
-            (same, relative_dist(hints[source], hint))
         };
         let ends = self.hints_of(source).iter().map(end).collect();
         Some(PreparedProjection { source, backward, target, saved, ends })
@@ -391,21 +446,22 @@ impl Estimator<'_> {
 /// band, so that bands can be handled in parallel.
 struct Band<'a> {
     header: &'a InterHeader,
-    order_hint: i32,
-    /// The first row, and the size in 8x8 units.
     top: usize,
     rows: usize,
     cols: usize,
     /// ProjStep
     step: usize,
+    step_log2: u32,
+    /// Number of positions in a row that are a multiple of `step`.
+    sampled_cols: usize,
     /// get_tmvp_shift(): log2 of the number of rows, except at the end of the frame.
     unit_log2: u32,
     references: usize,
     mvs: &'a mut [FieldMv],
     /// Only for positions that are a multiple of `step`, as in [`MotionField`].
-    trajectories: &'a mut [Packed],
-    /// TrajPos for each reference and phase.
-    positions: &'a mut Vec<Packed>,
+    trajectories: &'a mut [Trajectories],
+    /// For the same positions
+    positions: &'a mut Vec<Positions>,
     smoothed: &'a mut Vec<FieldMv>,
 }
 
@@ -437,53 +493,58 @@ impl Band<'_> {
     }
 
     /// The index among the positions that are a multiple of `step`.
+    #[inline]
     fn sampled_index(&self, at: Position) -> usize {
-        let [row, col] = at.map(|v| v as usize >> self.step.ilog2());
-        row * self.cols.div_ceil(self.step) + col
+        let [row, col] = at.map(|v| v as usize >> self.step_log2);
+        row * self.sampled_cols + col
     }
 
-    fn position(&self, reference: usize, phase: usize, at: Position) -> Option<Position> {
-        unpack(self.positions[(self.sampled_index(at) * self.references + reference) * 3 + phase])
-    }
-
+    #[inline]
     fn set_position(&mut self, reference: usize, phase: usize, at: Position, value: Position) {
-        let index = (self.sampled_index(at) * self.references + reference) * 3 + phase;
-        self.positions[index] = pack(value);
-    }
-
-    fn trajectory(&self, reference: usize, at: Position) -> Option<Mv> {
-        unpack(self.trajectories[self.sampled_index(at) * self.references + reference])
-    }
-
-    fn set_trajectory(&mut self, reference: usize, at: Position, mv: Mv) {
-        let index = self.sampled_index(at) * self.references + reference;
-        self.trajectories[index] = pack(clamp_stored(mv));
+        let index = self.sampled_index(at);
+        self.positions[index].set(reference, phase, value);
     }
 
     /// check_traj_intersect(): extends trajectories that pass through a block with a
     /// motion vector `mv` between two references.
-    fn extend_trajectories(&mut self, start: usize, at: Position, end: usize, mv: Mv) {
-        for phase in 0..3 {
-            let Some(trajectory) = self.position(start, phase, at) else { continue };
-            self.extend(start, end, phase, trajectory, mv, 1);
+    #[inline(always)]
+    fn extend_trajectories(
+        &mut self,
+        start: usize,
+        at: Position,
+        end: usize,
+        mv: Mv,
+        to: Option<Position>,
+    ) {
+        let (mut valid, values) = self.positions[self.sampled_index(at)].of(start);
+        while valid != 0 {
+            let phase = valid.trailing_zeros() as usize;
+            valid &= valid - 1;
+            self.extend(start, end, phase, halves(values[phase]), mv);
         }
-        let Some(to) = self.sampled_position(at, mv) else { return };
-        for phase in 0..3 {
-            let Some(trajectory) = self.position(end, phase, to) else { continue };
+        let Some(to) = to else { return };
+        let (mut valid, values) = self.positions[self.sampled_index(to)].of(end);
+        while valid != 0 {
+            let phase = valid.trailing_zeros() as usize;
+            valid &= valid - 1;
+            let trajectory = halves(values[phase]);
             if self.is_close(at, trajectory) {
-                self.extend(end, start, phase, trajectory, mv, -1);
+                self.extend(end, start, phase, trajectory, mv.map(|v| -v));
             }
         }
     }
 
     /// Continues the trajectory that starts at `at` from one reference to another.
-    fn extend(&mut self, from: usize, to: usize, phase: usize, at: Position, mv: Mv, sign: i32) {
-        if self.trajectory(to, at).is_some() {
+    #[inline(always)]
+    fn extend(&mut self, from: usize, to: usize, phase: usize, at: Position, mv: Mv) {
+        let index = self.sampled_index(at);
+        let trajectories = &mut self.trajectories[index];
+        if trajectories[to] != NOTHING {
             return;
         }
-        let known = self.trajectory(from, at).unwrap_or_default();
-        let mv = clamp_stored([known[0] + sign * mv[0], known[1] + sign * mv[1]]);
-        self.set_trajectory(to, at, mv);
+        let known = unpack(trajectories[from]).unwrap_or_default();
+        let mv = clamp_stored([known[0] + mv[0], known[1] + mv[1]]);
+        trajectories[to] = pack(mv);
         if let Some(position) = self.sampled_position(at, mv) {
             if self.is_close(position, at) {
                 self.set_position(to, phase, position, at);
@@ -495,48 +556,45 @@ impl Band<'_> {
     fn project_frame(&mut self, projection: &PreparedProjection) {
         let &PreparedProjection { source, backward, target, saved, ref ends } = projection;
         let sign = if backward { -1 } else { 1 };
-        let to_current = relative_dist(self.header.order_hints[source], self.order_hint);
         let list = usize::from(backward);
         for row in (0..self.rows).step_by(self.step) {
             let entries = saved.row(self.top + row);
-            for col in (0..self.cols).step_by(self.step) {
-                let entry = &entries[col];
+            for (col, entry) in entries.iter().enumerate().step_by(self.step) {
                 let Ok(reference) = usize::try_from(entry.refs[list]) else { continue };
+                let Some(end) = ends.get(reference) else { continue };
                 let at = [row as i32, col as i32];
                 let mv = entry.mvs[list].map(i32::from);
-                let Some(&(end, offset)) = ends.get(reference) else { continue };
-                if let (true, Some(end)) = (self.references > 0, end) {
-                    self.extend_trajectories(source, at, end, mv);
+                let has_trajectory = self.references > 0 && end.reference.is_some();
+                let end_position =
+                    if has_trajectory { self.sampled_position(at, mv) } else { None };
+                if let (true, Some(end)) = (has_trajectory, end.reference) {
+                    self.extend_trajectories(source, at, end, mv, end_position);
                 }
-                if offset.abs() > MAX_FRAME_DISTANCE || offset * sign < 0 {
-                    continue;
-                }
-                let offset = offset.abs();
-                let projected = project(mv, to_current * sign, offset);
+                let Some(offset) = end.offset else { continue };
+                let projected = scale(mv, end.to_current);
                 let Some(to) = self.sampled_position(at, projected) else { continue };
                 if !self.is_close(at, to) {
                     continue;
                 }
-                let to_target = target.is_some() && target == end;
+                let to_target = target.is_some() && target == end.reference;
                 let field = self.index(to);
-                if self.mvs[field].get().is_some_and(|(_, old)| !to_target || old == offset) {
+                let old = self.mvs[field];
+                if old.mv != NOTHING && (!to_target || i32::from(old.offset) == offset) {
                     continue;
                 }
-                if self.references > 0 {
-                    let phase = ((to[1] >> self.unit_log2) % 3) as usize;
-                    self.set_position(source, phase, at, to);
-                    self.set_trajectory(source, to, projected.map(|v| -v));
-                    if let Some(end) = end {
-                        let rest = project(mv, offset - to_current * sign, offset);
-                        self.set_trajectory(end, to, rest);
-                        if let Some(end_position) = self.sampled_position(at, mv) {
-                            if self.is_close(end_position, to) {
-                                self.set_position(end, phase, end_position, to);
-                            }
-                        }
-                    }
-                }
                 self.mvs[field] = FieldMv::new(mv.map(|v| v * sign), offset);
+                if self.references == 0 {
+                    continue;
+                }
+                let phase = ((to[1] >> self.unit_log2) % 3) as usize;
+                self.set_position(source, phase, at, to);
+                let index = self.sampled_index(to);
+                self.trajectories[index][source] = pack(clamp_stored(projected.map(|v| -v)));
+                let Some(reference) = end.reference else { continue };
+                self.trajectories[index][reference] = pack(clamp_stored(scale(mv, end.rest)));
+                if let Some(end_position) = end_position.filter(|&end| self.is_close(end, to)) {
+                    self.set_position(reference, phase, end_position, to);
+                }
             }
         }
     }
@@ -674,14 +732,30 @@ fn average(mvs: impl Iterator<Item = Mv>) -> Mv {
     sum.map(|sum: i32| round2_signed(i64::from(sum * factor), shift) as i32)
 }
 
-/// get_mv_projection()
-pub(super) fn project(mv: Mv, numerator: i32, denominator: i32) -> Mv {
+/// The factor for [`scale`], which has 14 fractional bits.
+fn scale_factor(numerator: i32, denominator: i32) -> i32 {
     const DIV_MULT: [i32; 32] = [
         0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
         1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
     ];
     let numerator = numerator.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-    let factor = i64::from(numerator * DIV_MULT[denominator.min(MAX_FRAME_DISTANCE) as usize]);
+    numerator * DIV_MULT[denominator.min(MAX_FRAME_DISTANCE) as usize]
+}
+
+/// get_mv_projection() for a stored motion vector.
+#[inline(always)]
+fn scale(mv: Mv, factor: i32) -> Mv {
+    // At most 2047 * 31 * 16384, so this fits.
+    mv.map(|v| {
+        let scaled = v * factor;
+        // round2_signed()
+        ((scaled + (1 << 13) + (scaled >> 31)) >> 14).clamp(-MV_LIMIT, MV_LIMIT)
+    })
+}
+
+/// get_mv_projection()
+pub(super) fn project(mv: Mv, numerator: i32, denominator: i32) -> Mv {
+    let factor = i64::from(scale_factor(numerator, denominator));
     mv.map(|v| round2_signed(i64::from(v) * factor, 14) as i32)
         .map(|v| v.clamp(-MV_LIMIT, MV_LIMIT))
 }
