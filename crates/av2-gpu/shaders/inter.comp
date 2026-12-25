@@ -68,19 +68,28 @@ const uint WARP = 1u << 12;  // and the next one for the second reference
 const uint WEDGE = 1u << 14, DIFFERENCE = 1u << 15, INVERSE = 1u << 16;
 const uint STORE = 1u << 17;
 
+// Whether all parts are simple, see Part::is_simple() in src/inter.rs. Without the code and
+// memory for the others, more workgroups run at the same time.
+layout(constant_id = 0) const bool SIMPLE = false;
+const uint NOT_SIMPLE =
+    WARP | WARP << 1 | WEDGE | DIFFERENCE | SEARCH | FLOW | BUILD_TIP | STORE;
+const uint POSSIBLE = SIMPLE ? ~NOT_SIMPLE : ~0u;
+
 const int SHARP = 2;
 const int UNSCALED = 1 << 14;
 
 Part part;
-bool has(uint flag) { return (part.flags & flag) != 0u; }
+bool has(uint flag) { return (part.flags & flag & POSSIBLE) != 0u; }
 
 // Samples after the horizontal filter, in rows of 16, for each reference.
-const int MAX_ROWS = 52;
+const int MAX_ROWS = SIMPLE ? 23 : 52;
 shared int filtered[2][MAX_ROWS * 16];
 // Predictions with the bilinear filter, for the search and for optical flow.
 const int WIDE = 24;
-shared int rough[2][WIDE * WIDE];
-shared int mask[256];
+const int ROUGH_SIZE = SIMPLE ? 1 : WIDE * WIDE;
+const int MASK_SIZE = SIMPLE ? 1 : 256;
+shared int rough[2][ROUGH_SIZE];
+shared int mask[MASK_SIZE];
 shared int sads[25];
 shared ivec4 refinedMvs;    // like Part.mvs
 shared ivec4 flowMvs[16];   // for each 4x4 block, in units of 1/16 sample
@@ -591,7 +600,7 @@ int plainVertical(int list, ivec2 at) {
 }
 
 int predicted(int list, ivec2 at) {
-    return plain[list] ? plainVertical(list, at) : vertical(list, at);
+    return SIMPLE || plain[list] ? plainVertical(list, at) : vertical(list, at);
 }
 
 // Whether the sample at `at` moves to a position inside the reference frame.
@@ -672,7 +681,7 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
         plain[list] = false;
         if (list >= listCount) continue;
         ivec2 scale = references[referenceIndex(list)].scale;
-        bool scaled = scale != ivec2(UNSCALED);
+        bool scaled = !SIMPLE && scale != ivec2(UNSCALED);
         if (isWarped(list)) {
             bool shear = !scaled && all(greaterThanEqual(originSize, ivec2(8)))
                 && warps[part.warp + uint(list)].hasShear != 0;
@@ -693,7 +702,7 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
     }
 
     for (int list = 0; list < listCount; list++) {
-        if (plain[list]) {
+        if (SIMPLE || plain[list]) {
             // Without a vertical filter, only the rows of the part itself.
             bool only = plains[list].phase.y == 0;
             int first = only ? 3 : 0, count = (only ? size.y : size.y + 7) * size.x;

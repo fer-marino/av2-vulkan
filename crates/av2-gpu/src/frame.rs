@@ -163,7 +163,7 @@ impl PreparedFrame {
         times.motion = start.elapsed() - waited;
         let start = Instant::now();
         let plan = InterPlan::new(&frame, &motion);
-        let inter = InterInput::new(&plan);
+        let inter = InterInput::new(header, &plan);
         times.prepare += start.elapsed();
         if !plan.stores_mvs {
             let start = Instant::now();
