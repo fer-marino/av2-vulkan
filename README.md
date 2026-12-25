@@ -42,6 +42,10 @@ SPIR-V. After a shader change, update that file too:
       crates/av2-gpu/shaders/inverse_transform.comp \
       -o crates/av2-gpu/shaders/inverse_transform.spv
 
+## License
+
+BSD 2-Clause, see `LICENSE`, except for the third-party material below.
+
 ## Third-party material
 
 The transform kernels come from the tables attached to the AV2 specification.

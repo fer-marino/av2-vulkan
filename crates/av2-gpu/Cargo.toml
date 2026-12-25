@@ -4,6 +4,7 @@ description = "Vulkan compute reconstruction for AV2"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 ash = "0.38"
