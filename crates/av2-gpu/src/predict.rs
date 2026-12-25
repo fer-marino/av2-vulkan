@@ -164,14 +164,18 @@ impl Block {
     }
 }
 
-/// Finds the blocks that each block reads. Its level is one more than the highest
-/// level among these.
-struct Dependencies {
-    /// One more than the index of the last block that wrote each 4x4 unit of each
-    /// plane; zero for none.
+/// One more than the index of the last block that wrote each 4x4 unit of each plane;
+/// zero for none.
+struct Writers {
     units: [Vec<u32>; 3],
     stride: [usize; 3],
     ss: (u32, u32),
+}
+
+/// Finds the blocks that each block reads. Its level is one more than the highest
+/// level among these.
+struct Dependencies {
+    writers: Writers,
     /// Level of each block, from zero on.
     levels: Vec<u32>,
     /// The end of the list of each block in `lists`.
@@ -180,38 +184,13 @@ struct Dependencies {
     lists: Vec<u32>,
     /// What the next blocks read around them.
     around: Vec<u32>,
-    /// Whether several blocks can write the same area.
-    rewrites: bool,
 }
 
-/// Adds the blocks that wrote a rectangle of `units` to those in `list` from `start` on.
-fn find_writers(
-    list: &mut Vec<u32>,
-    start: usize,
-    units: &[u32],
-    stride: usize,
-    (x, y): (usize, usize),
-    (w, h): (usize, usize),
-) {
-    let end = (x + w).min(stride);
-    for row in (y..y + h).filter(|row| row * stride + end <= units.len()) {
-        let mut previous = 0;
-        for &writer in &units[row * stride + x..row * stride + end] {
-            if writer != previous {
-                previous = writer;
-                if writer != 0 && !list[start..].contains(&(writer - 1)) {
-                    list.push(writer - 1);
-                }
-            }
-        }
-    }
-}
-
-impl Dependencies {
+impl Writers {
     /// Room for blocks that end outside the frame, in units.
     const PADDING: usize = 32;
 
-    fn new(layouts: &[PlaneLayout], ss: (u32, u32), rewrites: bool) -> Self {
+    fn new(layouts: &[PlaneLayout], ss: (u32, u32)) -> Self {
         let size = |i: usize| {
             layouts.get(i).map_or((0, 0), |plane| {
                 (plane.width / 4 + Self::PADDING, plane.height / 4 + Self::PADDING)
@@ -221,37 +200,86 @@ impl Dependencies {
             units: std::array::from_fn(|i| vec![0; size(i).0 * size(i).1]),
             stride: std::array::from_fn(|i| size(i).0),
             ss,
-            levels: Vec::new(),
-            ends: Vec::new(),
-            lists: Vec::new(),
-            around: Vec::new(),
-            rewrites,
         }
     }
 
-    /// Lets the next blocks read around a block, and for steps that use luma also in
-    /// the luma block at the same position.
-    fn read_around(&mut self, plane: usize, site: &Site, uses_luma: bool) {
+    /// Adds the blocks before the block `limit` that wrote a rectangle of units to those
+    /// in `list` from `start` on.
+    fn find(
+        &self,
+        (list, start, limit): (&mut Vec<u32>, usize, u32),
+        plane: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+    ) {
+        let (units, stride) = (&self.units[plane], self.stride[plane]);
+        let end = (x + w).min(stride);
+        for row in (y..y + h).filter(|row| row * stride + end <= units.len()) {
+            let mut previous = 0;
+            for &writer in &units[row * stride + x..row * stride + end] {
+                if writer != previous {
+                    previous = writer;
+                    if writer != 0 && writer <= limit && !list[start..].contains(&(writer - 1)) {
+                        list.push(writer - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the blocks that a block reads around it to `list`, as in [`Writers::find`].
+    /// For steps that use luma, also those in the luma block at the same position.
+    fn find_around(
+        &self,
+        (list, start, limit): (&mut Vec<u32>, usize, u32),
+        plane: usize,
+        site: &Site,
+        uses_luma: bool,
+    ) {
         let (x, y, w, h) = (site.x / 4, site.y / 4, site.w / 4, site.h / 4);
         let (right, below) = (site.above_right / 4, site.below_left / 4);
         let (above, left) = (usize::from(site.have_above), usize::from(site.have_left));
-        self.around.clear();
-        let mut read = |plane: usize, at, size| {
-            let (units, stride) = (&self.units[plane], self.stride[plane]);
-            find_writers(&mut self.around, 0, units, stride, at, size);
+        let mut find = |plane: usize, at, size| {
+            self.find((&mut *list, start, limit), plane, at, size);
         };
         // The row above with both corners, then the column to the left.
-        read(plane, (x - left, y - above), (left + w + right, above));
-        read(plane, (x - left, y), (left, h + below));
+        find(plane, (x - left, y - above), (left + w + right, above));
+        find(plane, (x - left, y), (left, h + below));
         if uses_luma {
             // The same area of luma with the block itself. The filters reach one
             // sample further than two chroma samples, so up to two units.
             let (sx, sy) = (|v: usize| v << self.ss.0, |v: usize| v << self.ss.1);
             let (x0, y0) = (sx(x) - 2 * left, sy(y) - 2 * above);
-            read(0, (x0, y0), (2 * left + sx(w + right) + 1, 2 * above));
-            read(0, (x0, sy(y)), (2 * left, sy(h + below) + 1));
-            read(0, (sx(x), sy(y)), (sx(w), sy(h)));
+            find(0, (x0, y0), (2 * left + sx(w + right) + 1, 2 * above));
+            find(0, (x0, sy(y)), (2 * left, sy(h + below) + 1));
+            find(0, (sx(x), sy(y)), (sx(w), sy(h)));
         }
+    }
+
+    /// Notes that the block with this index writes a rectangle of samples.
+    fn write(&mut self, index: u32, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
+        for row in y / 4..(y + h) / 4 {
+            let start = row * self.stride[plane] + x / 4;
+            self.units[plane][start..start + w / 4].fill(index + 1);
+        }
+    }
+}
+
+impl Dependencies {
+    fn new(writers: Writers) -> Self {
+        Self {
+            writers,
+            levels: Vec::new(),
+            ends: Vec::new(),
+            lists: Vec::new(),
+            around: Vec::new(),
+        }
+    }
+
+    /// Lets the next blocks read around a block, see [`Writers::find_around`].
+    fn read_around(&mut self, plane: usize, site: &Site, uses_luma: bool) {
+        self.around.clear();
+        self.writers.find_around((&mut self.around, 0, u32::MAX), plane, site, uses_luma);
     }
 
     /// Lets the next blocks read nothing outside their own area.
@@ -260,22 +288,65 @@ impl Dependencies {
     }
 
     /// Adds a block, which also reads its own area.
-    fn add(&mut self, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
-        let (at, size) = ((x / 4, y / 4), (w / 4, h / 4));
-        let (units, stride) = (&mut self.units[plane], self.stride[plane]);
+    fn add(&mut self, plane: usize, at: (usize, usize), size: (usize, usize)) {
         let start = self.lists.len();
         self.lists.extend(&self.around);
-        if self.rewrites {
-            find_writers(&mut self.lists, start, units, stride, at, size);
-        }
+        let units = |(x, y): (usize, usize)| (x / 4, y / 4);
+        let list = (&mut self.lists, start, u32::MAX);
+        self.writers.find(list, plane, units(at), units(size));
+        self.writers.write(self.levels.len() as u32, plane, at, size);
+        self.end_list(start);
+    }
+
+    /// Completes a block whose list starts at `start`.
+    fn end_list(&mut self, start: usize) {
         let level = |&i: &u32| self.levels[i as usize] + 1;
         let level = self.lists[start..].iter().map(level).max().unwrap_or(0);
         self.levels.push(level);
         self.ends.push(self.lists.len() as u32);
-        let writer = self.levels.len() as u32;
-        for row in at.1..at.1 + size.1 {
-            let start = row * stride + at.0;
-            units[start..start + size.0].fill(writer);
+    }
+
+    /// Adds the blocks of a frame in which no two blocks write the same samples. This
+    /// allows to find the lists on all cores.
+    fn add_all(&mut self, reconstruction: &Reconstruction, pieces: &[Piece], txs: &[TxBlock]) {
+        let txs = || pieces.iter().zip(txs.chunks(Piece::BLOCKS));
+        let mut starts = Vec::with_capacity(pieces.len());
+        let mut index = 0;
+        for (piece, txs) in txs() {
+            starts.push(index);
+            for (tx, _) in txs.iter().zip(&piece.blocks).filter(|(_, block)| block.is_some()) {
+                let (at, size) = ((tx.x.into(), tx.y.into()), tx.size.dims());
+                self.writers.write(index, tx.plane.into(), at, size);
+                index += 1;
+            }
+        }
+        let writers = &self.writers;
+        let find = |((piece, txs), &first): ((&Piece, &[TxBlock]), &u32)| {
+            let (mut list, mut ends) = (Vec::new(), Vec::new());
+            for (tx, block) in txs.iter().zip(&piece.blocks) {
+                let Some((_, reads)) = block else { continue };
+                let start = ends.last().map_or(0, |&end| end);
+                let to = (&mut list, start, first + ends.len() as u32);
+                let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
+                match reads {
+                    Reads::Nothing => {}
+                    Reads::Plane => writers.find_around(to, plane, &site, false),
+                    Reads::PlaneAndLuma => writers.find_around(to, plane, &site, true),
+                }
+                ends.push(list.len());
+            }
+            (list, ends)
+        };
+        let work: Vec<_> = txs().zip(&starts).collect();
+        let found: Vec<_> = work.into_par_iter().map(find).collect();
+        for (list, ends) in found {
+            let mut start = 0;
+            for end in ends {
+                let first = self.lists.len();
+                self.lists.extend_from_slice(&list[start..end]);
+                self.end_list(first);
+                start = end;
+            }
         }
     }
 
@@ -406,6 +477,9 @@ struct Piece {
 }
 
 impl Piece {
+    /// Number of transform blocks in each but the last one.
+    const BLOCKS: usize = 512;
+
     fn new(reconstruction: &Reconstruction, layouts: &[PlaneLayout], txs: &[TxBlock]) -> Self {
         let blocks = Vec::with_capacity(txs.len());
         let mut piece = Self { blocks, transforms: TransformBatch::default(), raw: Vec::new() };
@@ -511,7 +585,7 @@ impl PredictPass {
         // Everything that needs no other block, on all cores.
         let mut pieces: Vec<Piece> = parsed
             .tx_blocks
-            .par_chunks(512)
+            .par_chunks(Piece::BLOCKS)
             .map(|txs| Piece::new(&reconstruction, layouts, txs))
             .collect();
 
@@ -528,25 +602,32 @@ impl PredictPass {
         let mut blocks = Blocks {
             blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
             bawps: Vec::new(),
-            dependencies: Dependencies::new(layouts, ss, !blends.is_empty()),
+            dependencies: Dependencies::new(Writers::new(layouts, ss)),
         };
-        let mut blends = blends.iter().peekable();
-        let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
-        for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
-            while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+        if blends.is_empty() {
+            blocks
+                .blocks
+                .extend(pieces.iter().flat_map(|p| p.blocks.iter().flatten()).map(|b| b.0));
+            blocks.dependencies.add_all(&reconstruction, &pieces, &parsed.tx_blocks);
+        } else {
+            let mut blends = blends.iter().peekable();
+            let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
+            for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
+                while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+                    blocks.push_blend(step, &layouts[usize::from(step.plane)]);
+                }
+                let Some((block, reads)) = prepared else { continue };
+                let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
+                match reads {
+                    Reads::Nothing => blocks.dependencies.read_nothing(),
+                    Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
+                    Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
+                }
+                blocks.push(plane, (site.x, site.y), (site.w, site.h), *block);
+            }
+            for step in blends {
                 blocks.push_blend(step, &layouts[usize::from(step.plane)]);
             }
-            let Some((block, reads)) = prepared else { continue };
-            let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
-            match reads {
-                Reads::Nothing => blocks.dependencies.read_nothing(),
-                Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
-                Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
-            }
-            blocks.push(plane, (site.x, site.y), (site.w, site.h), *block);
-        }
-        for step in blends {
-            blocks.push_blend(step, &layouts[usize::from(step.plane)]);
         }
         self.levels = blocks.dependencies.level_sizes();
         let bawps = std::mem::take(&mut blocks.bawps);
