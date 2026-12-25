@@ -1,8 +1,9 @@
 //! Decodes whole frames on the GPU and compares them with the CPU decoder, which
 //! is itself tested against the reference decoder on the same streams.
-use av2_decoder::{reconstruct, Stage};
-use av2_gpu::{Context, FramePass};
-use common::{differences, frames};
+use av2_bitstream::ObuIter;
+use av2_decoder::{FrameStore, Stage};
+use av2_gpu::{Context, Error, FramePass};
+use common::{differences, frames, streams};
 
 mod common;
 
@@ -11,20 +12,30 @@ fn frames_match_the_cpu_decoder() {
     let context = Context::new().expect("this test needs a Vulkan device");
     let mut pass = FramePass::new(&context).unwrap();
     let mut wrong = Vec::new();
-    let frames = frames();
-    for (name, coded) in &frames {
-        let mut stages = Vec::new();
-        reconstruct(coded, &[], &mut |stage, planes| stages.push((stage, planes.to_vec())))
-            .unwrap();
-        for (stage, expected) in &stages {
-            if matches!(stage, Stage::Reconstruction | Stage::Restoration) {
-                let planes = pass.run(coded, *stage).unwrap();
-                let found = differences(&planes, expected);
-                wrong.extend(found.iter().map(|d| format!("{name}: {stage:?} {d}")));
-            }
+    let mut count = 0;
+    for path in streams() {
+        let mut frames = frames(&path).into_iter();
+        let mut store = FrameStore::default();
+        for obu in ObuIter::new(&std::fs::read(&path).unwrap()) {
+            let decode = |coded: &_, refs: &[_]| {
+                let expected = frames.next().unwrap();
+                count += 1;
+                let mut result = None;
+                for (stage, planes) in &expected.stages {
+                    if matches!(stage, Stage::Reconstruction | Stage::Restoration) {
+                        let decoded = pass.run(coded, refs, *stage)?;
+                        let found = differences(&decoded.picture.read()?, planes);
+                        let name = &expected.name;
+                        wrong.extend(found.iter().map(|d| format!("{name}: {stage:?} {d}")));
+                        result = Some(decoded);
+                    }
+                }
+                Ok::<_, Error>(result.unwrap())
+            };
+            store.decode(Some(&obu.unwrap()), decode).unwrap();
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(context.validation_errors(), 0);
-    println!("{} frames match on {}", frames.len(), context.device_name());
+    println!("{count} frames match on {}", context.device_name());
 }

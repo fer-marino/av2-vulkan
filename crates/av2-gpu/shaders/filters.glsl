@@ -37,7 +37,8 @@ layout(std430, binding = 0) readonly buffer Frame {
     int cdefDamping;
     int lumaFilter;       // cfl_ds_filter_index
     int pcWienerSet;
-    int gdf;              // index of the parameter set, or -1
+    int gdf;              // index of the quantizer range, or -1
+    int gdfReference;     // index of the distance to the references, 0 for intra frames
     int gdfPixScale;
     Plane planes[3];
 };
@@ -59,6 +60,9 @@ const uint TOP_EDGE = 2u;
 const uint TILE_EDGE = 4u;
 const uint LOSSLESS = 1u << 9;
 const uint SKIP = 1u << 10;
+// The edge is only between parts that were predicted on their own.
+const uint LEFT_WEAK = 1u << 11;
+const uint TOP_WEAK = 1u << 12;
 
 // Entries of a cell, which is a 64x64 luma area.
 const int CELL_SIZE = 10;

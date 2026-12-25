@@ -10,9 +10,10 @@ const int PC_WIENER_FILTERS = 0;
 const int PC_WIENER_LUT_TO_CLASS = PC_WIENER_FILTERS + 4 * 64 * 13;
 const int PC_WIENER_SUB_CLASSIFY = PC_WIENER_LUT_TO_CLASS + 4096;
 const int GDF_ALPHA = PC_WIENER_SUB_CLASSIFY + 4 * 256;
-const int GDF_BIAS = GDF_ALPHA + 6 * 22 * 4;
-const int GDF_INTRA_ERROR = GDF_BIAS + 6 * 3;
-const int GDF_WEIGHT = GDF_INTRA_ERROR + 6 * 4096;
+const int GDF_BIAS = GDF_ALPHA + 6 * 6 * 22 * 4;
+const int GDF_INTRA_ERROR = GDF_BIAS + 6 * 6 * 3;
+const int GDF_INTER_ERROR = GDF_INTRA_ERROR + 6 * 4096;
+const int GDF_WEIGHT = GDF_INTER_ERROR + 5 * 6 * 1000;
 
 const int NONE = 0, PC_WIENER = 1, WIENER_NONSEP = 2;
 
@@ -142,11 +143,11 @@ void gdfGradients(ivec2 at, out ivec4 sums, out int category) {
 }
 
 int gdfError(ivec2 at, ivec4 sums, int category) {
-    const int SCALE = 8;
+    int scale = gdfReference == 0 ? 8 : 5, set = gdfReference * 6 + gdf;
     int center = source(at);
     ivec3 index = ivec3(0);
     for (int k = 0; k < 22; k++) {
-        int alpha = tables[GDF_ALPHA + (gdf * 22 + k) * 4 + category];
+        int alpha = tables[GDF_ALPHA + (set * 22 + k) * 4 + category];
         int value;
         if (k < 18) {
             ivec2 pair = ivec2(source(at - GDF_TAPS[k]), source(at + GDF_TAPS[k])) - center;
@@ -156,14 +157,16 @@ int gdfError(ivec2 at, ivec4 sums, int category) {
             value = min(sums[k - 18] >> (bitDepth == 8 ? 2 : 4), alpha);
         }
         for (int i = 0; i < 3; i++)
-            index[i] += value * tables[GDF_WEIGHT + ((gdf * 3 + i) * 22 + k) * 4 + category];
+            index[i] += value * tables[GDF_WEIGHT + ((set * 3 + i) * 22 + k) * 4 + category];
     }
     int position = 0;
     for (int i = 0; i < 3; i++) {
-        int v = round2Signed((index[i] + tables[GDF_BIAS + gdf * 3 + i]) * SCALE, 15);
-        position = position * SCALE * 2 + clamp(v, -SCALE, SCALE - 1) + SCALE;
+        int v = round2Signed((index[i] + tables[GDF_BIAS + set * 3 + i]) * scale, 15);
+        position = position * scale * 2 + clamp(v, -scale, scale - 1) + scale;
     }
-    int error = tables[GDF_INTRA_ERROR + gdf * 4096 + position] * gdfPixScale;
+    int errors = gdfReference == 0 ? GDF_INTRA_ERROR + gdf * 4096
+                                   : GDF_INTER_ERROR + ((gdfReference - 1) * 6 + gdf) * 1000;
+    int error = tables[errors + position] * gdfPixScale;
     return round2Signed(error, 12 - bitDepth);
 }
 

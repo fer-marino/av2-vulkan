@@ -32,13 +32,13 @@ So motion vectors are not derived while parsing. The stages of a frame are:
 | Stage | Where | Waits for |
 | --- | --- | --- |
 | 1. Parse symbols into block records and coefficients | CPU, one thread per tile | end-of-frame probabilities of the reference frame |
-| 2. Derive motion vectors | open, see below | refined motion vectors of the reference frames |
+| 2. Derive motion vectors | CPU | refined motion vectors of the reference frames |
 | 3. Predict, inverse transform, reconstruct | GPU | reference samples |
 | 4. Deblock, CDEF, CCSO, loop restoration | GPU | stage 3 |
 
 Stage 2 on the CPU means reading refined vectors back from the GPU for each
-reference frame, which costs a round trip. On the GPU it avoids that, but its
-candidate scan depends on neighbouring blocks. Decide with measurements.
+reference frame, which costs a round trip. On the GPU it would avoid that, but its
+candidate scan depends on neighbouring blocks.
 
 Intra blocks need reconstructed neighbours, so stage 3 runs them as a wavefront.
 Inter blocks can run all at once. Key frames are the hard case for the GPU.
@@ -85,6 +85,18 @@ detected at run time and must have a fallback.
   mode is an option if the branches cost too much.
 - The CPU makes all decisions that do not depend on samples, with the same code as
   the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`).
+
+## Inter prediction
+
+- The CPU lists independent parts of up to 16x16 luma samples with their chroma
+  (`av2_decoder::plan`). A workgroup handles one part: it refines the motion vectors,
+  then predicts luma and chroma. Nothing passes between workgroups, so all parts of a
+  frame run in one dispatch.
+- Reference pictures stay in device memory. Shaders read them through buffer device
+  addresses, which every Vulkan 1.3 device has.
+- Blocks that adapt their prediction to their neighbours (BAWP, interintra) and
+  residuals follow in the dispatches of the prediction stage above. Most residuals of
+  inter blocks have level 1.
 
 `Context::run` waits for the queue after each frame. Playback needs several frames
 in flight.

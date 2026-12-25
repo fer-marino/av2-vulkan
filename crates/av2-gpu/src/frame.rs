@@ -168,9 +168,9 @@ impl FramePass {
             Vec::new()
         };
         let motion = save_motion(frame, &motion, |row, col| {
-            refined.get(row / 2 * cols + col / 2).map_or([[0; 2]; 2], |mvs| {
-                mvs.map(|mv| mv.map(i32::from))
-            })
+            refined
+                .get(row / 2 * cols + col / 2)
+                .map_or([[0; 2]; 2], |mvs| mvs.map(|mv| mv.map(i32::from)))
         });
         times.save = start.elapsed();
         self.times = times;

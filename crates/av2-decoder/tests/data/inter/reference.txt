@@ -5,12 +5,14 @@ coarse 4b4c8f97eb171772
 fade 4ff53a535b1a1e19
 fixed_mv_order 5ec36a9437c61648
 global_motion daedcef5f82f1f12
+hd 4f2211dfd89d9cdc
 lossless_444 9b288775bd8a623d
 low_delay afcc51fa138b829d
 odd_size 29021b8d6719b4b5
 optical_flow_all 9fd36ee81d3354a6
 pyramid 0c90554fdf85c056
 quantizer_matrices ef513b438b2e94e1
+reordered_mvs e78ab65ecf10da46
 resized 88c194f2ec8fbcf7
 resized_references d44c620482ff467c
 scene_cut 5798befe0a77ac0d

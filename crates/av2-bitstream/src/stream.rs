@@ -13,7 +13,7 @@ use crate::{
 use std::sync::Arc;
 
 /// A frame whose symbols are decoded.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CodedFrame {
     /// Different for each frame of a stream.
     pub id: u64,

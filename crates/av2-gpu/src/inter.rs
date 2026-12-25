@@ -192,14 +192,8 @@ impl InterPass {
         else {
             panic!("prepare() comes first");
         };
-        let buffers = [
-            parts.raw,
-            samples,
-            warps.raw,
-            self.references.raw,
-            self.tables.raw,
-            refined.raw,
-        ];
+        let buffers =
+            [parts.raw, samples, warps.raw, self.references.raw, self.tables.raw, refined.raw];
         self.program.set_buffers(&buffers);
         self.program.bind(commands, 0);
         self.program.push(commands, 0, &self.push);

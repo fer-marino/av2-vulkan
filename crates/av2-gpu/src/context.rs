@@ -392,6 +392,10 @@ pub struct Buffer<T: Copy> {
     capacity: usize,
 }
 
+// The mapped memory belongs to the buffer. Writing to it needs a mutable reference.
+unsafe impl<T: Copy + Send> Send for Buffer<T> {}
+unsafe impl<T: Copy + Sync> Sync for Buffer<T> {}
+
 impl<T: Copy> Buffer<T> {
     pub fn new(context: &Arc<Context>, capacity: usize, memory_use: MemoryUse) -> Result<Self> {
         let size = (capacity as u64 * size_of::<T>() as u64).max(4);

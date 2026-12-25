@@ -435,7 +435,7 @@ pub fn gdf_tables(h: &FrameHeader, gdf: &GdfParams, bit_depth: u32) -> GdfTables
 
 /// filt_max_size(): the transform length to use at the edge of a part of a block that
 /// was predicted on its own, and whether it counts as an edge.
-fn sub_pu_length(tx: usize, sub_pu: usize, tx_edge: bool) -> (usize, bool) {
+pub fn sub_pu_length(tx: usize, sub_pu: usize, tx_edge: bool) -> (usize, bool) {
     if tx < sub_pu {
         (tx, false)
     } else if !tx_edge && tx == 8 {

@@ -65,7 +65,7 @@ layout(push_constant) uniform Push {
 const int DERIVATIVES = 0;
 const int INTERPOLATION = DERIVATIVES + 90;
 const int DIP_WEIGHTS = INTERPOLATION + 32 * 4;
-const int INTERINTRA_WEIGHTS = DIP_WEIGHTS + DIP_MODES * 64 * 11;
+const int INTERINTRA_WEIGHTS = DIP_WEIGHTS + 6 * 64 * 11;
 
 // Kinds of prediction.
 const uint DC = 0, PAETH = 1, SMOOTH = 2, SMOOTH_V = 3, SMOOTH_H = 4, DIRECTIONAL = 5, DIP = 6,
@@ -588,8 +588,6 @@ int blendIntra(int intra, int x, int y) {
     if ((mode & WEDGE) != 0u) {
         ivec2 size = ivec2(block.mapStride & 0xffffu, block.mapStride >> 16);
         ivec2 ss = planeIndex > 0 ? ivec2(ssX, ssY) : ivec2(0);
-        // The weight of the sample is not the mean of rounded weights, so do not
-        // invert it for the other sign before that.
         weight = wedgeWeight(findWedge(int(mode & 0xffu), size), ivec2(x, y), ss);
         if ((mode >> 17 & 1u) != 0u) weight = 64 - weight;
     } else if (mode != 0u) {
@@ -720,7 +718,6 @@ void main() {
         bawpAlpha = bawp.scale;
         bawpModel(bawp, 0, bawpAlpha, bawpBeta);
         if (planeIndex > 0) bawpModel(bawp, 1, bawpAlpha, bawpBeta);
-        // The samples around the block do not change, but those in it do.
     }
 
     // 3. Samples, in pairs

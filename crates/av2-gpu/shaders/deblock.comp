@@ -79,8 +79,12 @@ void main() {
     int qThr = combine(side[qp], side[qq]);
     int sideThr = combine(side[qp + 1], side[qq + 1]);
 
-    int sizeShift = vertical ? 3 : 6;
-    int size = 4 << min(p >> sizeShift & 7u, q >> sizeShift & 7u);
+    if ((q & (vertical ? LEFT_WEAK : TOP_WEAK)) != 0u) {
+        qThr >>= 3;
+        sideThr >>= 3;
+    }
+
+    int size = 4 << (q >> (vertical ? 3 : 6) & 7u);
     int left = vertical ? plane.width - unit.x * 4 : plane.height - unit.y * 4;
     int reach = planeIndex == 0 ? 16 : 8;
     if (left < reach) size = min(size, reach);

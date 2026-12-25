@@ -1,32 +1,48 @@
 //! Streams for the tests, and comparison of planes.
-use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
+use av2_bitstream::{CodedFrame, ObuIter, Result};
+use av2_decoder::{reconstruct, Frame, FrameStore, Reference, Stage};
 use av2_dsp::plane::Plane;
 use std::path::PathBuf;
 
 /// Streams of `AV2_STREAMS`, a directory, or else those of the CPU decoder.
-fn streams() -> Vec<PathBuf> {
+pub fn streams() -> Vec<PathBuf> {
     let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
-    let dir = std::env::var("AV2_STREAMS").unwrap_or(default.into());
-    let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+    let dirs = match std::env::var("AV2_STREAMS") {
+        Ok(dir) => vec![PathBuf::from(dir)],
+        Err(_) => vec![default.into(), PathBuf::from(default).join("inter")],
+    };
+    let files = dirs.iter().flat_map(|dir| std::fs::read_dir(dir).unwrap());
+    let files = files.map(|entry| entry.unwrap().path());
     let mut files: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "obu")).collect();
     files.sort();
     files
 }
 
-/// The coded frames of all streams, with the stream names.
-pub fn frames() -> Vec<(String, CodedFrame)> {
+/// A frame that the CPU decoded.
+#[allow(dead_code)]
+pub struct TestFrame {
+    pub name: String,
+    pub coded: CodedFrame,
+    pub refs: Vec<Option<Reference<Frame>>>,
+    pub stages: Vec<(Stage, Vec<Plane>)>,
+}
+
+/// The frames of a stream in decoding order.
+pub fn frames(path: &PathBuf) -> Vec<TestFrame> {
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let data = std::fs::read(path).unwrap();
+    let mut store = FrameStore::default();
     let mut frames = Vec::new();
-    for path in streams() {
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let data = std::fs::read(&path).unwrap();
-        let mut parser = StreamParser::default();
-        for obu in ObuIter::new(&data) {
-            for event in parser.parse(&obu.unwrap()).unwrap() {
-                if let Event::Decode(frame) = event {
-                    frames.push((name.clone(), *frame));
-                }
-            }
-        }
+    for obu in ObuIter::new(&data) {
+        let decode = |coded: &CodedFrame, refs: &[Option<Reference<Frame>>]| -> Result<_> {
+            let mut stages = Vec::new();
+            let mut keep = |stage, planes: &[Plane]| stages.push((stage, planes.to_vec()));
+            let decoded = reconstruct(coded, refs, &mut keep);
+            let name = format!("{stem} frame {}", frames.len());
+            frames.push(TestFrame { name, coded: coded.clone(), refs: refs.to_vec(), stages });
+            decoded
+        };
+        store.decode(Some(&obu.unwrap()), decode).unwrap();
     }
     frames
 }

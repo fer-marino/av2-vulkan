@@ -4,6 +4,7 @@
 //! are the bit-exact model for the GPU decoder.
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
 pub mod filters;
 mod inter;
 pub mod recon;

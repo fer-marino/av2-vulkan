@@ -18,6 +18,12 @@ with `avmenc --obu --limit=1 --end-usage=q --qp=<0..255> --enable-intrabc=0` and
 `--cpu-used=1`; faster settings leave out many coding tools. `reference.txt` has
 the 64-bit FNV-1a hash of each output of `avmdec --rawvideo`.
 
+Inter frames (`crates/av2-decoder/tests/data/inter/*.obu`) are short synthetic clips
+that move, zoom or change scene, encoded with `--cpu-used=1` to `--cpu-used=4`. Each
+stream turns on tools that others leave out, such as `--sb-size=256`,
+`--resize-mode=3`, `--enable-opfl-refine=2` or `--qp=200` for frames that are only
+interpolated. Check the line coverage of the decoder to see what is missing.
+
 To find the first difference in a stream, compare the samples after each stage,
 then the decoded symbols:
 

@@ -357,7 +357,7 @@ impl<T: Copy> Grid<T> {
 }
 
 /// Everything that reconstruction and filtering need from the tile data.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParsedFrame {
     pub blocks: Vec<Block>,
     /// In reconstruction order within each tile.
