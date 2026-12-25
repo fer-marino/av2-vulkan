@@ -69,6 +69,8 @@ pub struct MotionField {
     cols: usize,
     /// The result of get_tip_offsets()
     tip_offsets: [i32; 3],
+    /// The factors for [`scale`] that lead to ClosestPast and ClosestFuture.
+    tip_scales: [i32; 2],
 }
 
 impl MotionField {
@@ -79,9 +81,8 @@ impl MotionField {
 
     /// The motion vectors to ClosestPast and ClosestFuture at a position.
     pub fn tip_mvs(&self, row8: usize, col8: usize) -> [Mv; 2] {
-        let [offset, past, future] = self.tip_offsets;
-        self.at(row8, col8)
-            .map_or([[0; 2]; 2], |(mv, _)| [project(mv, past, offset), project(mv, future, offset)])
+        let mv = self.at(row8, col8).map_or([0; 2], |(mv, _)| mv);
+        self.tip_scales.map(|factor| scale(mv, factor))
     }
 
     /// get_tip_offsets(): the distances between the references, and from the
@@ -144,7 +145,9 @@ pub(super) fn estimate<'s>(
         layout: Layout::new(header.proj_step, unit_log2, rows, cols),
         units: vec![OnceCell::new(); rows.div_ceil(1 << unit_log2) * cols.div_ceil(1 << unit_log2)],
     };
-    (MotionField { mvs, cols, tip_offsets }, trajectories)
+    let [offset, past, future] = tip_offsets;
+    let tip_scales = [past, future].map(|to| scale_factor(to, offset));
+    (MotionField { mvs, cols, tip_offsets, tip_scales }, trajectories)
 }
 
 /// A recorded projection of the motion vectors of one list of a reference.

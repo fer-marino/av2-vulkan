@@ -289,9 +289,9 @@ impl InterPlan {
                 (part.area_x, part.area_y) = (ax as u16, ay as u16);
                 (part.area_w, part.area_h) = (aw as u16, ah as u16);
                 self.parts.push(part);
-                predictor.plan_sub_pus(unit, &part);
             }
         }
+        predictor.plan_sub_pus(unit, planes, (size.min(unit.size.0), size.min(unit.size.1)));
     }
 
     /// The parts of a frame that the motion field alone predicts.
@@ -343,33 +343,39 @@ impl InterPredictor<'_> {
         WarpPlan { params: *params, shear, limits: [rows.0, rows.1, cols.0, cols.1] }
     }
 
-    /// The parts for which predict_subblock() is called, see `predict_part`.
-    fn plan_sub_pus(&mut self, unit: &Unit, part: &Part) {
-        if !self.header.allow_df_sub_pu {
+    /// Stores the sizes of the parts for which predict_subblock() is called, see
+    /// `predict_part`. The parts of the plan have `size`.
+    fn plan_sub_pus(&mut self, unit: &Unit, planes: u32, size: (usize, usize)) {
+        if !self.header.allow_df_sub_pu || !(unit.flow || unit.tip || unit.refine) {
             return;
         }
+        let b = &self.frame.parsed.blocks[unit.block];
+        let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
+        let (rows, cols) = self.size;
+        let end = (cols - col).min(unit.size.0 / 4);
         for (plane, flag) in [(0, LUMA), (1, CHROMA)] {
-            if part.flags & flag == 0 {
+            if planes & flag == 0 {
                 continue;
             }
             let (ss_x, ss_y) = self.subsampling(plane);
-            let (x, y) = (usize::from(part.x) >> ss_x, usize::from(part.y) >> ss_y);
-            let (w, h) = (usize::from(part.w) >> ss_x, usize::from(part.h) >> ss_y);
-            let whole = unit.tip && plane > 0;
-            let (mut step_x, mut step_y) = (w, h);
-            if unit.flow && !whole {
+            let (mut w, mut h) = (size.0 >> ss_x, size.1 >> ss_y);
+            if unit.flow && !(unit.tip && plane > 0) {
                 let small = !unit.tip && unit.size.0 <= 8 && unit.size.1 <= 8;
                 let n = if small { 4 } else { 8 };
-                (step_x, step_y) = ((n >> ss_x).max(4), (n >> ss_y).max(4));
-            } else if !unit.tip && !unit.refine {
+                (w, h) = ((n >> ss_x).max(4), (n >> ss_y).max(4));
+            }
+            if (w << ss_x, h << ss_y) == unit.size {
                 continue;
             }
-            for i in (0..h).step_by(step_y) {
-                for j in (0..w).step_by(step_x) {
-                    self.store_sub_pu(
-                        unit,
-                        &Rect { plane, x: x + j, y: y + i, w: step_x, h: step_y },
-                    );
+            let (step_rows, step_cols) = (h << ss_y >> 2, w << ss_x >> 2);
+            let new = || std::array::from_fn(|_| Grid::new(rows, cols, SubPu::default()));
+            let sub_pus = &mut self.sub_pus.get_or_insert_with(new)[plane];
+            for top in (row..rows.min(row + unit.size.1 / 4)).step_by(step_rows) {
+                for r in top..rows.min(top + step_rows) {
+                    let parts = sub_pus.row_mut(r)[col..][..end].chunks_mut(step_cols);
+                    for (left, part) in (col..).step_by(step_cols).zip(parts) {
+                        part.fill(SubPu::new((top, left), (w, h)));
+                    }
                 }
             }
         }

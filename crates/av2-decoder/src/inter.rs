@@ -13,20 +13,37 @@ use std::sync::Arc;
 type Mvs = [Mv; 2];
 
 /// The size of a part of a block that is predicted on its own, for the deblocking
-/// filter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SubPu {
-    /// SubPuRowBase and SubPuColBase, in 4x4 luma units.
-    pub row: u16,
-    pub col: u16,
-    /// Size in samples of the plane.
-    pub w: u8,
-    pub h: u8,
+/// filter, with the place of the part. The default is no part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct SubPu(u32);
+
+impl SubPu {
+    /// SubPuRowBase and SubPuColBase in 4x4 luma units, and the size in samples of the
+    /// plane.
+    pub fn new((row, col): (usize, usize), (w, h): (usize, usize)) -> Self {
+        let position = (row as u32 & 0xff) << 8 | (col as u32 & 0xff) << 16;
+        Self(w.ilog2() | h.ilog2() << 3 | position | 1 << 31)
+    }
+
+    pub fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// log2 of the width and height.
+    pub fn log2_dims(self) -> (u32, u32) {
+        (self.0 & 7, self.0 >> 3 & 7)
+    }
+
+    /// The low bits of the position, which differ between parts that touch.
+    pub fn position(self) -> u32 {
+        self.0 >> 8 & 0xffff
+    }
 }
 
 /// SubPuSize of luma and chroma for each 4x4 luma block, where it differs from the
 /// size of the block. `None` if it does so nowhere.
-pub type SubPus = Option<[Grid<Option<SubPu>>; 2]>;
+pub type SubPus = Option<[Grid<SubPu>; 2]>;
 
 /// Predicts the inter blocks of a frame.
 pub(crate) struct InterPredictor<'a> {
@@ -79,7 +96,8 @@ struct Unit {
     /// Size of the prediction unit in luma samples.
     size: (usize, usize),
     mask: Vec<u8>,
-    /// RefineMvs and OpflMvs for each 4x4 block, and MvDeltas.
+    /// RefineMvs and OpflMvs for each 4x4 block, and MvDeltas. Empty before the
+    /// prediction starts.
     refine_mvs: Grid<Mvs>,
     flow_mvs: Grid<Mvs>,
     deltas: Grid<FlowDelta>,
@@ -87,8 +105,6 @@ struct Unit {
 
 impl Unit {
     fn new(block: usize, refs: [i8; 2], size: (usize, usize)) -> Self {
-        // TIP blocks that are 4 samples wide or high use larger parts.
-        let (rows, cols) = (size.1.max(8) / 4, size.0.max(8) / 4);
         Self {
             block,
             refs,
@@ -106,9 +122,19 @@ impl Unit {
             allow_center: true,
             size,
             mask: Vec::new(),
-            refine_mvs: Grid::new(rows, cols, [[0; 2]; 2]),
-            flow_mvs: Grid::new(rows, cols, [[0; 2]; 2]),
-            deltas: Grid::new(rows, cols, [[0; 2]; 2]),
+            refine_mvs: Grid::default(),
+            flow_mvs: Grid::default(),
+            deltas: Grid::default(),
+        }
+    }
+
+    fn start_prediction(&mut self) {
+        if self.deltas.rows == 0 {
+            // TIP blocks that are 4 samples wide or high use larger parts.
+            let (rows, cols) = (self.size.1.max(8) / 4, self.size.0.max(8) / 4);
+            self.refine_mvs = Grid::new(rows, cols, [[0; 2]; 2]);
+            self.flow_mvs = self.refine_mvs.clone();
+            self.deltas = Grid::new(rows, cols, [[0; 2]; 2]);
         }
     }
 }
@@ -155,7 +181,11 @@ impl<'a> InterPredictor<'a> {
             refs,
             ss: frame.sequence.chroma_format.subsampling(),
             bit_depth: frame.sequence.bit_depth.into(),
-            refined: Grid::new(rows / 2, cols / 2, [[0; 2]; 2]),
+            // Without references there is no prediction, only a plan for it.
+            refined: match refs {
+                [] => Grid::default(),
+                _ => Grid::new(rows / 2, cols / 2, [[0; 2]; 2]),
+            },
             size: (rows, cols),
             sub_pus: None,
         }
@@ -202,11 +232,11 @@ impl<'a> InterPredictor<'a> {
         let Some(sub_pus) = &mut self.sub_pus else { return };
         if b.has_luma {
             let at = (b.mi_row.into(), b.mi_col.into());
-            sub_pus[0].fill(at, (b.size.h4(), b.size.w4()), None);
+            sub_pus[0].fill(at, (b.size.h4(), b.size.w4()), SubPu::default());
         }
         if b.has_chroma {
             let at = (b.chroma_mi_row.into(), b.chroma_mi_col.into());
-            sub_pus[1].fill(at, (b.chroma_mi_size.h4(), b.chroma_mi_size.w4()), None);
+            sub_pus[1].fill(at, (b.chroma_mi_size.h4(), b.chroma_mi_size.w4()), SubPu::default());
         }
     }
 
@@ -413,6 +443,7 @@ impl<'a> InterPredictor<'a> {
 
     /// The parts of a block that have their own motion vectors, from section 7.13.3.1.
     fn predict_unit(&mut self, planes: &mut [Plane], unit: &mut Unit, r: Rect) {
+        unit.start_prediction();
         let (ss_x, ss_y) = self.subsampling(r.plane);
         let b = &self.frame.parsed.blocks[unit.block];
         let part = match unit {
@@ -732,12 +763,12 @@ impl<'a> InterPredictor<'a> {
             return;
         }
         let (row, col) = (r.y << ss_y >> 2, r.x << ss_x >> 2);
-        let sub_pu = SubPu { row: row as u16, col: col as u16, w: r.w as u8, h: r.h as u8 };
+        let sub_pu = SubPu::new((row, col), (r.w, r.h));
         let (rows, cols) = (r.h << ss_y >> 2, r.w << ss_x >> 2);
         let (frame_rows, frame_cols) = self.size;
-        let new = || std::array::from_fn(|_| Grid::new(frame_rows, frame_cols, None));
+        let new = || std::array::from_fn(|_| Grid::new(frame_rows, frame_cols, SubPu::default()));
         let sub_pus = self.sub_pus.get_or_insert_with(new);
-        sub_pus[usize::from(r.plane > 0)].fill((row, col), (rows, cols), Some(sub_pu));
+        sub_pus[usize::from(r.plane > 0)].fill((row, col), (rows, cols), sub_pu);
     }
 
     /// The motion vectors that motion_field_motion_vector_storage() reads with a
@@ -867,6 +898,7 @@ impl<'a> InterPredictor<'a> {
             for col in (0..cols).step_by(size / 4) {
                 let mvs = self.tip_frame_mvs(row, col);
                 let mut unit = self.tip_unit(size);
+                unit.start_prediction();
                 let refs = unit.refs;
                 for plane in 0..planes.len() {
                     let (ss_x, ss_y) = self.subsampling(plane);

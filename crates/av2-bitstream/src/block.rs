@@ -362,12 +362,13 @@ impl TxInfo {
     /// `at` is TxRowBase and TxColBase, in luma 4x4 units.
     pub fn new(size: TxSize, at: (usize, usize), skip: bool) -> Self {
         let position = (at.0 as u32 & 0xff) << 8 | (at.1 as u32 & 0xff) << 16;
-        Self(size.index() as u32 | position | u32::from(skip) << 24)
+        let (w, h) = size.log2_dims();
+        Self(w | h << 3 | position | u32::from(skip) << 24)
     }
 
-    /// Index of the [`TxSize`].
-    pub fn size(self) -> usize {
-        (self.0 & 0xff) as usize
+    /// log2 of the width and height in samples.
+    pub fn log2_dims(self) -> (u32, u32) {
+        (self.0 & 7, self.0 >> 3 & 7)
     }
 
     /// The low bits of the position, which differ between blocks that touch.
@@ -425,6 +426,10 @@ impl<T: Copy> Grid<T> {
 
     pub fn row(&self, row: usize) -> &[T] {
         &self.data[row * self.cols..][..self.cols]
+    }
+
+    pub fn row_mut(&mut self, row: usize) -> &mut [T] {
+        &mut self.data[row * self.cols..][..self.cols]
     }
 
     pub fn set(&mut self, row: usize, col: usize, value: T) {

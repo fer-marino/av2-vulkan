@@ -3,7 +3,6 @@ use crate::inter::{SubPu, SubPus};
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;
 use av2_dsp::restoration::{self, Classifier, GdfTables, Padded};
-use av2_dsp::transform::TxSize;
 use av2_dsp::{ccso, cdef, deblock};
 use std::ops::Range;
 
@@ -158,16 +157,16 @@ impl Filters<'_> {
         let (block_q, block_p) =
             (self.block(plane, row, col), self.block(plane, previous_row, previous_col));
         let length = |(w, h)| if vertical { w } else { h };
-        let tx_length = |info: TxInfo| length(TxSize::from_index(info.size()).unwrap().dims());
+        let tx_length = |info: TxInfo| 1 << length(info.log2_dims());
         let (mut size_q, mut size_p) = (tx_length(q), tx_length(p));
         let mut sub_pu_edge = false;
         if sub_pus {
             let sub_q = self.sub_pu(plane, block_q, row, col);
             let sub_p = self.sub_pu(plane, block_p, previous_row, previous_col);
-            if (sub_q.row, sub_q.col) != (sub_p.row, sub_p.col) {
-                let length = |s: &SubPu| usize::from(if vertical { s.w } else { s.h });
-                (size_q, sub_pu_edge) = sub_pu_length(size_q, length(&sub_q), tx_edge);
-                (size_p, _) = sub_pu_length(size_p, length(&sub_p), tx_edge);
+            if sub_q.position() != sub_p.position() {
+                let length = |s: SubPu| 1 << length(s.log2_dims());
+                (size_q, sub_pu_edge) = sub_pu_length(size_q, length(sub_q), tx_edge);
+                (size_p, _) = sub_pu_length(size_p, length(sub_p), tx_edge);
             }
         }
         let start = match (plane > 0, vertical) {
@@ -221,16 +220,17 @@ impl Filters<'_> {
 
     /// SubPuSize with its position, by default the whole block.
     fn sub_pu(&self, plane: usize, b: &Block, row: usize, col: usize) -> SubPu {
-        let own = |grids: &[Grid<Option<SubPu>>; 2]| grids[usize::from(plane > 0)].at(row, col);
-        self.sub_pus.as_ref().and_then(own).unwrap_or_else(|| {
+        let own = |grids: &[Grid<SubPu>; 2]| grids[usize::from(plane > 0)].at(row, col);
+        let own = self.sub_pus.as_ref().map(own).filter(|own| !own.is_none());
+        own.unwrap_or_else(|| {
             let (row, col, size) = if plane > 0 {
                 (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
             } else {
                 (b.mi_row, b.mi_col, b.size)
             };
             // Max_Tx_Size_Rect
-            let limit = |n: usize| n.min(64) as u8;
-            SubPu { row, col, w: limit(size.width()), h: limit(size.height()) }
+            let size = (size.width().min(64), size.height().min(64));
+            SubPu::new((row.into(), col.into()), size)
         })
     }
 
@@ -436,7 +436,7 @@ pub fn gdf_tables(h: &FrameHeader, gdf: &GdfParams, bit_depth: u32) -> GdfTables
 
 /// filt_max_size(): the transform length to use at the edge of a part of a block that
 /// was predicted on its own, and whether it counts as an edge.
-pub fn sub_pu_length(tx: usize, sub_pu: usize, tx_edge: bool) -> (usize, bool) {
+fn sub_pu_length(tx: usize, sub_pu: usize, tx_edge: bool) -> (usize, bool) {
     if tx < sub_pu {
         (tx, false)
     } else if !tx_edge && tx == 8 {

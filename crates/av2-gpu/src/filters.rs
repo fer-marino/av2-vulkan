@@ -6,16 +6,10 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::{
-    filters::{gdf_tables, sub_pu_length},
-    Stage, SubPu, SubPus,
-};
-use av2_dsp::{
-    ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*, transform::TxSize,
-};
+use av2_decoder::{filters::gdf_tables, Stage, SubPu, SubPus};
+use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
 use rayon::prelude::*;
 use std::{
-    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -297,17 +291,76 @@ fn tip_units(
 /// What the deblocking filter needs to know about a block.
 #[derive(Clone, Copy, Default)]
 struct BlockEdges {
-    /// The bits of the block in each word.
+    /// The bits of the block in each word, and those below.
     word: u32,
-    /// Position and size for the plane, in 4x4 luma units and samples.
-    row: u16,
-    col: u16,
-    w: u8,
-    h: u8,
-    /// Whether only the edges of the block itself are filtered.
+    /// The whole block
+    size: SubPu,
+}
+
+impl BlockEdges {
+    /// Only the edges of the block itself are filtered.
+    const SKIP: u32 = 1 << 30;
+    /// The left and top edges are not filtered at all: in copies of a reference.
+    const INACTIVE: u32 = 1 << 31;
+}
+
+/// A row of units of one plane. The first entry repeats the first unit, so that it has no
+/// left edge.
+#[derive(Default)]
+struct UnitRow {
+    transforms: Vec<TxInfo>,
+    /// The part of a block, or the whole block.
+    sub_pus: Vec<SubPu>,
+    blocks: Vec<u32>,
+    /// Copied from the blocks
+    words: Vec<u32>,
+    sizes: Vec<SubPu>,
+}
+
+/// Reads one value for each unit from a row with one for each 4x4 luma unit.
+fn read_units<T: Copy>(row: &[T], ss_x: u32, cols: usize, to: &mut Vec<T>) {
+    to.clear();
+    to.push(row[0]);
+    if ss_x == 0 {
+        to.extend_from_slice(&row[..cols]);
+    } else {
+        to.extend(row.chunks_exact(2).take(cols).map(|pair| pair[0]));
+    }
+}
+
+/// A unit with the one on the other side of its edge.
+struct UnitPair {
+    transforms: [TxInfo; 2],
+    sub_pus: [SubPu; 2],
+    /// Whether these are different blocks.
+    block_edge: bool,
     skip: bool,
-    /// Whether the left and top edges are filtered at all: not in copies of a reference.
-    active: bool,
+}
+
+impl UnitPair {
+    /// The bits for the edge between two units, without the shifts for the direction:
+    /// whether there is one, log2 of the size minus 2, whether it is weak. `length`
+    /// selects the width or the height.
+    ///
+    /// There are no branches, so that the compiler can do this for several units at once.
+    #[inline(always)]
+    fn edge(&self, length: impl Fn((u32, u32)) -> u32) -> [u32; 3] {
+        let Self { transforms: [tx_q, tx_p], sub_pus: [sub_q, sub_p], block_edge, skip } = *self;
+        let tx_edge = tx_q.position() != tx_p.position();
+        let sub_edge = sub_q.position() != sub_p.position();
+        // filt_max_size(): the part of a block limits the size of the transform.
+        let limit = |tx: u32, sub_pu: u32| {
+            let inside = !tx_edge & ((tx == 3) | ((tx == 4) & (sub_pu == 4)));
+            let limited = if inside { tx.wrapping_sub(1) } else { sub_pu };
+            let is_inside = tx < sub_pu;
+            (if is_inside | !sub_edge { tx } else { limited }, sub_edge & !is_inside)
+        };
+        let (size_q, is_edge) = limit(length(tx_q.log2_dims()), length(sub_q.log2_dims()));
+        let (size_p, _) = limit(length(tx_p.log2_dims()), length(sub_p.log2_dims()));
+        let on = (tx_edge & (block_edge | !skip)) | (is_edge & !block_edge);
+        let on = u32::from(on);
+        [on, on * size_q.min(size_p).wrapping_sub(2), on & u32::from(!tx_edge)]
+    }
 }
 
 /// Appends one word for each 4x4 unit of a plane. The bits are those of the constants
@@ -336,124 +389,108 @@ fn plane_units(
             } else {
                 (b.mi_row, b.mi_col, b.size)
             };
-            BlockEdges {
-                word: u32::from(b.lossless) << 9 | (qindex as u32) << 16,
-                row,
-                col,
-                // Max_Tx_Size_Rect
-                w: size.width().min(64) as u8,
-                h: size.height().min(64) as u8,
-                skip: b.skip && b.is_inter && b.has_luma,
-                active: parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16),
+            let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
+            if b.skip && b.is_inter && b.has_luma {
+                word |= BlockEdges::SKIP;
             }
+            if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
+                word |= BlockEdges::INACTIVE;
+            }
+            // Max_Tx_Size_Rect
+            let size = (size.width().min(64), size.height().min(64));
+            BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
         })
         .collect();
-    let sizes: Vec<_> = TxSize::all().map(|size| size.log2_dims()).collect();
     let across_tiles = !seq.disable_loopfilters_across_tiles;
     let is_start =
         |starts: &[u32], at: usize| starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at);
     let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
-    let tile_cols: Vec<bool> =
-        (0..cols).map(|col| is_start(&h.tiles.col_starts, col << ss_x)).collect();
+    // The bits that depend on the column, and those that stay.
+    let columns: Vec<[u32; 2]> = (0..cols)
+        .map(|col| {
+            let tile_edge = is_start(&h.tiles.col_starts, col << ss_x);
+            let filtered = across_tiles || !tile_edge;
+            [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
+        })
+        .collect();
 
-    // The bits for the edge between two units, without the shifts for the direction:
-    // whether there is one, log2 of the size, whether it is weak.
-    let at = |row: usize, col: usize| {
-        let block = &blocks[block_map.at(row << ss_y, col << ss_x) as usize];
-        let sub_pu = sub_pus.and_then(|sub_pus| sub_pus.at(row << ss_y, col << ss_x));
-        (tx_map.at(row, col), block, sub_pu)
-    };
-    type Unit<'a> = (TxInfo, &'a BlockEdges, Option<SubPu>);
-    let edge = |q: &Unit, p: &Unit, (row, col): (usize, usize), vertical: bool| {
-        let ((tx_q, block_q, sub_q), (tx_p, block_p, sub_p)) = (q, p);
-        let tx_edge = tx_q.position() != tx_p.position();
-        if !tx_edge && sub_q == sub_p {
-            return (0, 0, 0);
-        }
-        let length = |tx: &TxInfo| {
-            let (w, h) = sizes[tx.size()];
-            if vertical {
-                w
-            } else {
-                h
-            }
-        };
-        let (mut size_q, mut size_p) = (length(tx_q), length(tx_p));
-        let mut sub_pu_edge = false;
-        if filters_sub_pus {
-            let sub_pu = |block: &BlockEdges, own: &Option<SubPu>| {
-                let &BlockEdges { row, col, w, h, .. } = block;
-                own.unwrap_or(SubPu { row, col, w, h })
-            };
-            let (sub_q, sub_p) = (sub_pu(block_q, sub_q), sub_pu(block_p, sub_p));
-            if (sub_q.row, sub_q.col) != (sub_p.row, sub_p.col) {
-                let limit = |size: &mut u32, sub_pu: &SubPu| {
-                    let length = usize::from(if vertical { sub_pu.w } else { sub_pu.h });
-                    let (limited, is_edge) = sub_pu_length(1 << *size, length, tx_edge);
-                    *size = limited.ilog2();
-                    is_edge
-                };
-                sub_pu_edge = limit(&mut size_q, &sub_q);
-                limit(&mut size_p, &sub_p);
-            }
-        }
-        let block_edge = if vertical {
-            usize::from(block_q.col) == col << ss_x
+    let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
+        to.transforms.clear();
+        to.transforms.push(tx_map.at(row, 0));
+        to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
+        read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
+        // Most rows have the same blocks as the one above them.
+        if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
+            to.words.clone_from(&above.words);
+            to.sizes.clone_from(&above.sizes);
         } else {
-            usize::from(block_q.row) == row << ss_y
-        };
-        sub_pu_edge &= !block_edge;
-        let on = (tx_edge && (block_edge || !block_q.skip)) || sub_pu_edge;
-        (u32::from(on), size_q.min(size_p) - 2, u32::from(!tx_edge))
-    };
-    let word = |row: usize, col: usize| {
-        let q = at(row, col);
-        let mut unit = q.1.word | u32::from(q.0.skip()) << 10 | u32::from(tile_cols[col]) << 2;
-        if !q.1.active {
-            return unit;
+            to.words.clear();
+            to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
+            to.sizes.clear();
+            to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
         }
-        if col > 0 && (across_tiles || !tile_cols[col]) {
-            let (on, size, weak) = edge(&q, &at(row, col - 1), (row, col), true);
-            unit |= on | size << 3 | weak << 11;
+        match sub_pus {
+            Some(sub_pus) => {
+                read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
+                for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
+                    *own = if own.is_none() { size } else { *own };
+                }
+            }
+            None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
+            None => to.sub_pus.resize(cols + 1, SubPu::default()),
         }
-        if row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y)) {
-            let (on, size, weak) = edge(&q, &at(row - 1, col), (row, col), false);
-            unit |= on << 1 | size << 6 | weak << 12;
-        }
-        unit
-    };
-
-    // Most rows are equal to the one above them, except for its top edges.
-    const TOP: u32 = 1 << 1 | 7 << 6 | 1 << 12;
-    const SEGMENT: usize = 16;
-    let equal_above = |row: usize, cols: Range<usize>| {
-        let luma = cols.start << ss_x..cols.end << ss_x;
-        let (luma_row, luma_above) = (row << ss_y, (row - 1) << ss_y);
-        tx_map.row(row)[cols.clone()] == tx_map.row(row - 1)[cols]
-            && block_map.row(luma_row)[luma.clone()] == block_map.row(luma_above)[luma.clone()]
-            && sub_pus.is_none_or(|s| s.row(luma_row)[luma.clone()] == s.row(luma_above)[luma])
     };
     let start = units.len();
     units.resize(start + rows * cols, 0);
-    units[start..].par_chunks_mut(cols * 32).enumerate().for_each(|(band, units)| {
-        for i in 0..units.len() / cols {
+    let bands = units[start..].par_chunks_mut(cols * 32).enumerate();
+    bands.for_each_init(<[UnitRow; 2]>::default, |[above, own], (band, units)| {
+        read((band * 32).saturating_sub(1), None, above);
+        for (i, units) in units.chunks_exact_mut(cols).enumerate() {
             let row = band * 32 + i;
-            let (above, own) = units.split_at_mut(i * cols);
-            let own = &mut own[..cols];
-            for first in (0..cols).step_by(SEGMENT) {
-                let columns = first..(first + SEGMENT).min(cols);
-                if i > 0 && equal_above(row, first.saturating_sub(1)..columns.end) {
-                    let above = &above[(i - 1) * cols..][columns.clone()];
-                    own[columns].iter_mut().zip(above).for_each(|(own, above)| *own = above & !TOP);
-                } else {
-                    for col in columns {
-                        own[col] = word(row, col);
-                    }
-                }
+            read(row, Some(above), own);
+            let has_top = row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y));
+            let top_mask = if has_top { !0 } else { !TOP_EDGE };
+            // Slices of the same length, so that the loop needs no checks.
+            let n = cols + 1;
+            let UnitRow { transforms, sub_pus, blocks, words, .. } = &*own;
+            let (transforms, sub_pus) = (&transforms[..n], &sub_pus[..n]);
+            let (blocks, words) = (&blocks[..n], &words[..n]);
+            let above_transforms = &above.transforms[..n];
+            let (above_sub_pus, above_blocks) = (&above.sub_pus[..n], &above.blocks[..n]);
+            let (units, columns) = (&mut units[..n - 1], &columns[..n - 1]);
+            for at in 1..n {
+                let word = words[at];
+                let skip = word & BlockEdges::SKIP != 0;
+                let left = UnitPair {
+                    transforms: [transforms[at], transforms[at - 1]],
+                    sub_pus: [sub_pus[at], sub_pus[at - 1]],
+                    block_edge: blocks[at] != blocks[at - 1],
+                    skip,
+                };
+                let top = UnitPair {
+                    transforms: [transforms[at], above_transforms[at]],
+                    sub_pus: [sub_pus[at], above_sub_pus[at]],
+                    block_edge: blocks[at] != above_blocks[at],
+                    skip,
+                };
+                let ([on, size, weak], [top_on, top_size, top_weak]) =
+                    (left.edge(|(w, _)| w), top.edge(|(_, h)| h));
+                let edges = on | size << 3 | weak << 11;
+                let edges = edges | top_on << 1 | top_size << 6 | top_weak << 12;
+                let edges = if word & BlockEdges::INACTIVE != 0 { 0 } else { edges };
+                let [tile, mask] = columns[at - 1];
+                units[at - 1] = word & !(BlockEdges::SKIP | BlockEdges::INACTIVE)
+                    | u32::from(transforms[at].skip()) << 10
+                    | tile
+                    | edges & mask & top_mask;
             }
+            std::mem::swap(above, own);
         }
     });
 }
+
+const LEFT_EDGE: u32 = 1;
+const TOP_EDGE: u32 = 2;
 
 // Indices of the shaders in the program.
 const DEBLOCKING: usize = 0;
