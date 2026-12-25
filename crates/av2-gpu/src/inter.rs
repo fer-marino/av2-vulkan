@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Mirrors `Part` in shaders/inter.comp.
+/// Mirrors `Part` in shaders/parts.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Part {
@@ -50,22 +50,25 @@ impl Part {
     }
 }
 
-/// Kinds of parts that have their own variant of the shader, as in shaders/inter.comp.
+/// Kinds of parts that have their own shader. The first two are variants of
+/// shaders/inter.comp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Other,
     /// Moves as a whole by motion vectors that are final, without scaling.
     Simple,
-    /// 8x8 luma samples of a TIP block with a refined motion vector, without scaling.
+    /// What shaders/refine.comp can do: 8x8 luma samples of a TIP block with a refined motion
+    /// vector.
     Refined,
 }
 
 impl Kind {
     const ALL: [Self; 3] = [Self::Other, Self::Simple, Self::Refined];
 
-    fn of(part: &PlannedPart, scales: &[[i32; 2]]) -> Self {
+    fn of(part: &PlannedPart, seq: &SequenceHeader, scales: &[[i32; 2]]) -> Self {
         const SPECIAL: u32 = WARP[0] | WARP[1] | WEDGE | DIFFERENCE | BUILD_TIP;
-        const REFINED: u32 = IN_TIP | REFINE | FLOW | LUMA | COMPOUND | CHROMA_COMPOUND;
+        const REFINED: u32 = IN_TIP | REFINE | FLOW | LUMA | CHROMA | COMPOUND | CHROMA_COMPOUND;
+        let is_common = seq.bit_depth <= 10 && seq.chroma_format.subsampling() == (1, 1);
         let is_scaled = |reference: i8| {
             usize::try_from(reference).is_ok_and(|i| scales.get(i).is_some_and(|&s| s != UNSCALED))
         };
@@ -73,7 +76,7 @@ impl Kind {
             Self::Other
         } else if part.flags & (SEARCH | FLOW | STORE) == 0 {
             Self::Simple
-        } else if part.flags & REFINED == REFINED && (part.w, part.h) == (8, 8) {
+        } else if is_common && part.flags & REFINED == REFINED && (part.w, part.h) == (8, 8) {
             Self::Refined
         } else {
             Self::Other
@@ -81,7 +84,7 @@ impl Kind {
     }
 }
 
-/// Mirrors `Warp` in shaders/inter.comp.
+/// Mirrors `Warp` in shaders/parts.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Warp {
@@ -210,7 +213,12 @@ impl InterInput {
     }
 
     /// `warps` is [`av2_decoder::plan::InterPlan::warps`].
-    pub fn new(header: &FrameHeader, planned: &[PlannedPart], warps: &[PlannedWarp]) -> Self {
+    pub fn new(
+        seq: &SequenceHeader,
+        header: &FrameHeader,
+        planned: &[PlannedPart],
+        warps: &[PlannedWarp],
+    ) -> Self {
         let warp = |warp: &PlannedWarp| {
             let [top, bottom, left, right] = warp.limits;
             Warp {
@@ -222,7 +230,7 @@ impl InterInput {
             }
         };
         let scales = header.inter.as_ref().map_or(&[][..], |inter| &inter.scales);
-        let kinds: Vec<_> = planned.iter().map(|part| Kind::of(part, scales)).collect();
+        let kinds: Vec<_> = planned.iter().map(|part| Kind::of(part, seq, scales)).collect();
         let mut parts = Vec::with_capacity(planned.len());
         let ends = Kind::ALL.map(|kind| {
             let own = planned.iter().zip(&kinds).filter(|(_, &own)| own == kind);
@@ -260,7 +268,11 @@ impl InterPass {
         }
         let mut program = Program::new(context, 6, PUSH_WORDS * 4, &[])?;
         for kind in Kind::ALL {
-            program.add(shader!("inter"), &[kind as u32])?;
+            match kind {
+                Kind::Other => program.add(shader!("inter"), &[0])?,
+                Kind::Simple => program.add(shader!("inter"), &[1])?,
+                Kind::Refined => program.add(shader!("refine"), &[])?,
+            };
         }
         Ok(Self {
             context: context.clone(),

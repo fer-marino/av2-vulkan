@@ -7,95 +7,31 @@
 //
 // Coordinates and motion vectors are in the order x, y here.
 #include "atomics.glsl"
-#include "references.glsl"
+#include "parts.glsl"
+#include "flow.glsl"
 #include "wedge.glsl"
 
 layout(local_size_x = 64) in;
 
-// The following mirror the types with the same names in src/inter.rs.
-struct Part {
-    uint flags;
-    uint position;      // x | y << 16, in luma samples
-    uint size;          // width | height << 8 | filter << 16 | wedge << 24
-    uint areaPosition;  // x | y << 16
-    uint areaSize;      // width | height << 16
-    uint references;    // first | second << 8
-    int weight;
-    uint warp;          // position of the first of two warps
-    ivec4 mvs;          // x and y of the first, then of the second reference
-};
-struct Warp {
-    int params[6];
-    int hasShear;
-    int unused;
-    ivec4 shear;   // alpha, beta, gamma, delta
-    ivec4 limits;  // least x, y, greatest x, y of the motion
-};
-struct Plane {
-    int width, height, stride, offset;
-};
-
-layout(std430, binding = 0) readonly buffer Parts { Part parts[]; };
-layout(std430, binding = 1) writeonly buffer Samples { uint samples[]; };
-layout(std430, binding = 2) readonly buffer Warps { Warp warps[]; };
-layout(std430, binding = 3) readonly buffer References { Reference references[]; };
-layout(std430, binding = 4) readonly buffer Tables { int tables[]; };
-// Refined motion vectors for each 8x8 luma block, with 16 bits for each component.
-layout(std430, binding = 5) writeonly buffer Refined { uvec2 refined[]; };
-
-layout(push_constant) uniform Push {
-    uint firstPart;
-    int bitDepth;
-    ivec2 subsampling;
-    int planeCount;
-    int flowThreshold;  // the least difference for optical flow in TIP blocks
-    Plane planes[3];
-};
-
-// Positions in tables[], see table_data() in src/inter.rs.
-const int SUBPEL_FILTERS = 0;
-const int WARPED_FILTERS = SUBPEL_FILTERS + 6 * 16 * 8;
-const int EXT_WARPED_FILTERS = WARPED_FILTERS + 449 * 8;
-
-// Bits of Part.flags, as in av2_decoder::plan::part_flags.
-const uint LUMA = 1u << 0, CHROMA = 1u << 1;
-const uint COMPOUND = 1u << 2, CHROMA_COMPOUND = 1u << 3;
-const uint IN_TIP = 1u << 4, BUILD_TIP = 1u << 5;
-const uint REFINE = 1u << 6, SEARCH = 1u << 7, FLOW = 1u << 8;
-const uint LIMIT_CHROMA = 1u << 9;
-const uint ALLOW_CENTER = 1u << 10, FAVOR_INSIDE = 1u << 11;
-const uint WARP = 1u << 12;  // and the next one for the second reference
-const uint WEDGE = 1u << 14, DIFFERENCE = 1u << 15, INVERSE = 1u << 16;
-const uint STORE = 1u << 17;
-
-// The kind of all parts, see Kind in src/inter.rs. Without the code and memory for the
-// others, more workgroups run at the same time.
-layout(constant_id = 0) const int KIND = 0;
-const bool SIMPLE = KIND == 1;
-const bool REFINED = KIND == 2;
-const uint SPECIAL = WARP | WARP << 1 | WEDGE | DIFFERENCE | BUILD_TIP;
-const uint POSSIBLE =
-    ~(KIND == 0 ? 0u : SIMPLE ? SPECIAL | SEARCH | FLOW | STORE : SPECIAL);
-
-const int SHARP = 2;
-const int UNSCALED = 1 << 14;
+// Whether all parts are of the kind `Simple` in src/inter.rs. Without the code and memory for
+// the others, more workgroups run at the same time.
+layout(constant_id = 0) const bool SIMPLE = false;
+const uint SPECIAL =
+    WARP | WARP << 1 | WEDGE | DIFFERENCE | BUILD_TIP | SEARCH | FLOW | STORE;
+const uint POSSIBLE = ~(SIMPLE ? SPECIAL : 0u);
 
 Part part;
 bool has(uint flag) { return (part.flags & flag & POSSIBLE) != 0u; }
 
 // Samples after the horizontal filter, in rows of 16, for each reference.
-const int MAX_ROWS = SIMPLE ? 23 : REFINED ? 15 : 52;
+const int MAX_ROWS = SIMPLE ? 23 : 52;
 shared int filtered[2][MAX_ROWS * 16];
 // Predictions with the bilinear filter, for the search and for optical flow.
-const int WIDE = REFINED ? 16 : 24;
+const int WIDE = 24;
 const int ROUGH_SIZE = SIMPLE ? 1 : WIDE * WIDE;
-const int MASK_SIZE = SIMPLE || REFINED ? 1 : 256;
+const int MASK_SIZE = SIMPLE ? 1 : 256;
 shared int rough[2][ROUGH_SIZE];
 shared int mask[MASK_SIZE];
-// For refined parts, all samples that they can read from the current plane of each
-// reference: up to 15 rows of 8 words. The first word contains the sample at limits.xy.
-const int WINDOW_SIZE = REFINED ? 15 * 8 : 1;
-shared uint window[2][WINDOW_SIZE];
 shared int sads[25];
 shared ivec4 refinedMvs;    // like Part.mvs
 shared ivec4 flowMvs[16];   // for each 4x4 block, in units of 1/16 sample
@@ -103,11 +39,6 @@ shared ivec4 flowDeltas[16];
 shared int flowSums[4][5];
 shared bool flowDone;       // whether optical flow has been applied
 
-int round2(int v, int shift) { return (v + (1 << shift >> 1)) >> shift; }
-int round2Signed(int v, int shift) { return v < 0 ? -round2(-v, shift) : round2(v, shift); }
-ivec2 round2Signed(ivec2 v, ivec2 shift) {
-    return ivec2(round2Signed(v.x, shift.x), round2Signed(v.y, shift.y));
-}
 int clip(int v) { return clamp(v, 0, (1 << bitDepth) - 1); }
 
 int referenceIndex(int list) { return int(part.references >> (8 * list) & 0xffu); }
@@ -160,28 +91,9 @@ ivec4 areaOf(int list, int plane, ivec2 at, ivec2 size, ivec2 mv) {
         mix(ivec2(3), ivec2(1), four), mix(ivec2(4), ivec2(2), four));
 }
 
-// Fills the window with the samples inside the limits.
-void loadWindow(int id, int list, int plane, ivec4 limits) {
-    int index = referenceIndex(list), first = limits.x >> 1;
-    int columns = (limits.z >> 1) - first + 1, rows = limits.w - limits.y + 1;
-    int offset = references[index].planes[plane].offset
-        + limits.y * references[index].planes[plane].stride >> 1;
-    Picture picture = Picture(references[index].address);
-    for (int i = id; i < rows * 8; i += 64) {
-        int column = i & 7;
-        if (column >= columns) continue;
-        int line = offset + (i >> 3) * (references[index].planes[plane].stride >> 1);
-        window[list][i] = picture.words[line + first + column];
-    }
-}
-
 int referenceSample(int list, int plane, ivec2 at, ivec4 limits) {
     int index = referenceIndex(list);
     at = clamp(at, limits.xy, limits.zw);
-    if (REFINED) {
-        int word = (at.y - limits.y) * 8 + (at.x >> 1) - (limits.x >> 1);
-        return int(window[list][word] >> ((at.x & 1) * 16) & 0xffffu);
-    }
     int i = references[index].planes[plane].offset
         + at.y * references[index].planes[plane].stride + at.x;
     return int(Picture(references[index].address).words[i >> 1] >> ((i & 1) * 16) & 0xffffu);
@@ -285,13 +197,6 @@ void search(int id, ivec2 position, ivec2 size, ivec4 limits[2]) {
     barrier();
 }
 
-ivec2 flowDirections() {
-    int a = references[referenceIndex(0)].distance, b = references[referenceIndex(1)].distance;
-    if (a == 0 || b == 0) return ivec2(0);
-    // Only the ratio of the distances matters: 1:1, 1:2 or 2:1.
-    return ivec2(sign(a) * (abs(a) > abs(b) ? 2 : 1), sign(b) * (abs(a) < abs(b) ? 2 : 1));
-}
-
 int flowBlend(ivec2 d, int i) {
     return round2Signed(d.x * clip(rough[0][i]) - d.y * clip(rough[1][i]), bitDepth - 8);
 }
@@ -304,51 +209,6 @@ int gradient(ivec2 d, ivec2 at, ivec2 along, int k, int size) {
         - 5 * (flowBlend(d, i + step_ * (min(k + 2, last) - k))
                      - flowBlend(d, i + step_ * (max(k - 2, 0) - k)));
     return round2Signed(k == 0 || k == last ? 2 * v : v, 7);
-}
-
-int bits(int v) { return 1 + findMSB(max(abs(v), 1)); }
-
-// DIV_LUT with 8 bits
-int divLut(int i) { return ((1 << 17) / (128 + i) + 1) >> 1; }
-
-int flowDivide(int v, int inverse, int denominatorShift) {
-    int t = abs(v);
-    int reduce = max(findMSB(max(t, 1)) + findMSB(inverse) + 4 - 26, 0);
-    t = round2(t, reduce);
-    int shift = 3 + reduce - denominatorShift;
-    if (shift <= -31) {
-        t = round2(round2(t, min(-shift - 30, 30)) * inverse, 30);
-    } else if (shift >= 0) {
-        // Results are limited to 16 later.
-        t = min(t * inverse, 16) << min(shift, 5);
-    } else {
-        t = round2(t * inverse, -shift);
-    }
-    return v < 0 ? -t : t;
-}
-
-// The second part of section 7.13.3.12: the displacement along x and y.
-ivec2 solveFlow(int block) {
-    int uu = flowSums[block][0], vv = flowSums[block][1], uv = flowSums[block][2];
-    int uw = flowSums[block][3], vw = flowSums[block][4];
-    int most = max(max(bits(uu) + bits(vv), bits(vv) + bits(uw)),
-        max(max(bits(uv) + bits(vw), bits(uu) + bits(vw)), bits(uv) + bits(uw)));
-    int shift = max(most - 26 + 3, 0) >> 1;
-    uu = round2Signed(uu, shift);
-    vv = round2Signed(vv, shift);
-    uv = round2Signed(uv, shift);
-    uw = round2Signed(uw, shift);
-    vw = round2Signed(vw, shift);
-    int det = uu * vv - uv * uv;
-    if (det <= 0) return ivec2(0);
-    int inverse = 1, denominatorShift = 0;
-    if (det > 1) {
-        int n = findMSB(det), rest = det - (1 << n);
-        inverse = divLut(n > 7 ? round2(rest, n - 7) : rest << (7 - n));
-        denominatorShift = n + 9;
-    }
-    return ivec2(flowDivide(vv * uw - uv * vw, inverse, denominatorShift),
-        flowDivide(uu * vw - uv * uw, inverse, denominatorShift));
 }
 
 // The first part of the predict optflow block process, section 7.13.3.8, and the get
@@ -381,7 +241,8 @@ void opticalFlow(int id, ivec2 position, ivec2 size, int n, ivec4 limits[2]) {
             return;
         }
     }
-    ivec2 d = flowDirections();
+    ivec2 d = flowDirections(references[referenceIndex(0)].distance,
+        references[referenceIndex(1)].distance);
     if (d.x == 0) return;
     ivec2 blocks = size / n;
     for (int i = id; i < size.x * size.y; i += 64) {
@@ -402,7 +263,8 @@ void opticalFlow(int id, ivec2 position, ivec2 size, int n, ivec4 limits[2]) {
     ivec2 cell = ivec2(id & 3, id >> 2);
     if (id < 16 && all(lessThan(cell * 4, size))) {
         ivec2 at = cell * 4 / n;
-        ivec2 flow = solveFlow(at.y * blocks.x + at.x);
+        int sums[5] = flowSums[at.y * blocks.x + at.x];
+        ivec2 flow = solveFlow(sums[0], sums[1], sums[2], sums[3], sums[4]);
         ivec4 delta = clamp(ivec4(-flow * d.x, -flow * d.y), -16, 16);
         const int LIMIT = 1 << 17;
         flowMvs[id] = clamp(refinedMvs * 2 + delta, -LIMIT, LIMIT - 1);
@@ -591,15 +453,6 @@ void preparePlain(int list) {
 // index 3.
 int plainHorizontal(int list, int x, int row) {
     ivec2 at = plains[list].start + ivec2(x, row - 3);
-    if (REFINED) {
-        if (plains[list].phase.x == 0) return referenceSample(list, plane, at, limits[list]) << 4;
-        int sum = 0;
-        for (int t = 0; t < 8; t++) {
-            sum += plains[list].across[t]
-                * referenceSample(list, plane, at + ivec2(t - 3, 0), limits[list]);
-        }
-        return round2(sum, 3);
-    }
     int line = plains[list].offset
         + clamp(at.y, limits[list].y, limits[list].w) * plains[list].stride;
     Picture picture = Picture(references[referenceIndex(list)].address);
@@ -640,7 +493,7 @@ int plainVertical(int list, ivec2 at) {
 }
 
 int predicted(int list, ivec2 at) {
-    return SIMPLE || REFINED || plain[list] ? plainVertical(list, at) : vertical(list, at);
+    return SIMPLE || plain[list] ? plainVertical(list, at) : vertical(list, at);
 }
 
 // Whether the sample at `at` moves to a position inside the reference frame.
@@ -699,8 +552,6 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
     // See predict_refined() and predict_part() of the model.
     bool limited = has(REFINE) ? has(SEARCH) || plane > 0 && has(FLOW)
                                : has(LIMIT_CHROMA) && plane > 0;
-    // The limits of the window. Without a search, all samples are inside anyway.
-    if (REFINED) limited = true;
     ivec4 limitMvs = part.mvs;
     flow = has(FLOW) && (plane > 0 || flowDone);
     ivec2 ownSize = size;
@@ -723,7 +574,7 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
         plain[list] = false;
         if (list >= listCount) continue;
         ivec2 scale = references[referenceIndex(list)].scale;
-        bool scaled = KIND == 0 && scale != ivec2(UNSCALED);
+        bool scaled = !SIMPLE && scale != ivec2(UNSCALED);
         if (isWarped(list)) {
             bool shear = !scaled && all(greaterThanEqual(originSize, ivec2(8)))
                 && warps[part.warp + uint(list)].hasShear != 0;
@@ -743,12 +594,8 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
         }
     }
 
-    if (REFINED && plane > 0) {
-        for (int list = 0; list < 2; list++) loadWindow(id, list, plane, limits[list]);
-        barrier();
-    }
     for (int list = 0; list < listCount; list++) {
-        if (SIMPLE || REFINED || plain[list]) {
+        if (SIMPLE || plain[list]) {
             // Without a vertical filter, only the rows of the part itself.
             bool only = plains[list].phase.y == 0;
             int first = only ? 3 : 0, count = (only ? size.y : size.y + 7) * size.x;
@@ -791,12 +638,9 @@ void main() {
         ivec4 areas[2];
         for (int list = 0; list < 2 && has(SEARCH | FLOW); list++) {
             ivec2 mv = list == 0 ? part.mvs.xy : part.mvs.zw;
-            // Refined parts read nothing outside this area even without a search.
-            areas[list] = REFINED || has(SEARCH) ? areaOf(list, 0, lumaPosition, lumaSize, mv)
-                                                 : wholePlane(list, 0);
-            if (REFINED) loadWindow(id, list, 0, areas[list]);
+            areas[list] = has(SEARCH) ? areaOf(list, 0, lumaPosition, lumaSize, mv)
+                                      : wholePlane(list, 0);
         }
-        if (REFINED) barrier();
         if (has(SEARCH)) search(id, lumaPosition, lumaSize, areas);
         if (has(FLOW | STORE)) {
             if (id < 16) {

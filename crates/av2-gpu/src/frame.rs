@@ -347,7 +347,7 @@ impl Slot {
             let mut point = Point::default();
             if !plan.refined.is_empty() {
                 let start = Instant::now();
-                let input = InterInput::new(header, &plan.refined, &plan.warps);
+                let input = InterInput::new(&frame.sequence, header, &plan.refined, &plan.warps);
                 plan.refined.clear();
                 let waited = references.fetch(input.used, &reference)?;
                 let pass = inter_pass(context, inter, passes, refined)?;
@@ -372,7 +372,7 @@ impl Slot {
         // The other blocks can use references that are not submitted yet.
         let start = Instant::now();
         plan.parts.append(&mut plan.refined);
-        let input = InterInput::new(header, &plan.parts, &plan.warps);
+        let input = InterInput::new(&frame.sequence, header, &plan.parts, &plan.warps);
         let waited = references.fetch(input.used, &reference)?;
         let queue = context.choose_queue(references.ready());
         let has_rest = !input.is_empty();
