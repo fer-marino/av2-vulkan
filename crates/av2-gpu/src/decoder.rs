@@ -78,6 +78,41 @@ pub struct Waits {
     pub device: Duration,
 }
 
+/// When the steps of each frame ended, for `AV2_TRACE`.
+struct Trace {
+    path: std::ffi::OsString,
+    start: Instant,
+    lines: Mutex<String>,
+}
+
+impl Trace {
+    const HEADER: &str = "display order, ms: start, symbols, prepared (waited for motion), \
+        references, slot, submitted\n";
+
+    fn new() -> Option<Self> {
+        let path = std::env::var_os("AV2_TRACE")?;
+        Some(Self { path, start: Instant::now(), lines: Mutex::new(Self::HEADER.into()) })
+    }
+
+    fn add(&self, order: i32, steps: [Instant; 6], waited: Duration) {
+        let [start, symbols, prepared, references, slot, submitted] =
+            steps.map(|step| (step - self.start).as_secs_f64() * 1e3);
+        let waited = waited.as_secs_f64() * 1e3;
+        *lock(&self.lines) += &format!(
+            "{order}: {start:.2} {symbols:.2} {prepared:.2} ({waited:.2}) {references:.2} \
+             {slot:.2} {submitted:.2}\n"
+        );
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::write(&self.path, &*lock(&self.lines)) {
+            eprintln!("cannot write the trace: {error}");
+        }
+    }
+}
+
 /// What the threads that decode frames share.
 struct Workshop {
     context: Arc<Context>,
@@ -86,6 +121,7 @@ struct Workshop {
     slots: Mutex<VecDeque<Slot>>,
     slot_returned: Condvar,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
+    trace: Option<Trace>,
 }
 
 impl Workshop {
@@ -103,7 +139,12 @@ impl Workshop {
 
     fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<Arc<Picture>> {
         let task = job.task.take().ok_or(Error::Stopped)?;
-        let frame = PreparedFrame::new(&self.context, task.run()?.into())?;
+        let taken = Instant::now();
+        let frame = task.run()?;
+        let symbols = Instant::now();
+        let order = frame.header.order_hint;
+        let frame = PreparedFrame::new(&self.context, frame.into())?;
+        let waited = frame.times().wait;
         let start = Instant::now();
         let missing = av2_bitstream::Error::Invalid("missing reference frame");
         // The threads never wait for each other while they use a slot.
@@ -112,17 +153,22 @@ impl Workshop {
         let submitted = Instant::now();
         let mut slot = self.take_slot();
         let finished = slot.finish();
+        let free = Instant::now();
         {
             let (times, waits) = &mut *lock(&self.times);
             waits.frames += 1;
-            waits.motion += frame.times().wait;
+            waits.motion += waited;
             waits.references += submitted - start;
-            waits.device += submitted.elapsed();
+            waits.device += free - submitted;
             if let Ok(Some(last)) = finished {
                 *times = last;
             }
         }
         let decoded = finished.and_then(|_| slot.start(frame, refs, Stage::Restoration, saver));
+        if let Some(trace) = &self.trace {
+            let steps = [taken, symbols, start, submitted, free, Instant::now()];
+            trace.add(order, steps, waited);
+        }
         lock(&self.slots).push_back(slot);
         self.slot_returned.notify_one();
         Ok(decoded?.picture)
@@ -139,6 +185,8 @@ impl Workshop {
 /// decode one frame each, from its symbols to the submission to the device: a frame waits for
 /// its references, but not for others that come earlier in the stream. Another thread
 /// collects the pictures to show in order.
+///
+/// With `AV2_TRACE` set to a path, writes there at the end when each frame was decoded.
 pub struct Decoder {
     /// `None` at the end of the stream.
     input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
@@ -172,6 +220,7 @@ impl Decoder {
             slots: Mutex::new(slots),
             slot_returned: Condvar::new(),
             times: times.clone(),
+            trace: Trace::new(),
         });
 
         let parse = move || {
