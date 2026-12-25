@@ -7,12 +7,15 @@
 //! the stream: with the pictures left on the device, and copied to host memory.
 use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
 use av2_decoder::{reconstruct, FrameStore, Stage};
-use av2_gpu::{Context, Decoder, Downloader, Error, FramePass, FrameTimes};
+use av2_gpu::{BlockCache, Context, Decoder, Downloader, Error, FramePass, FrameTimes};
 use std::{
     collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+#[global_allocator]
+static ALLOCATOR: BlockCache = BlockCache::new();
 
 /// The times of one frame in the order of the columns.
 fn columns(total: Duration, times: &FrameTimes) -> Vec<Duration> {
