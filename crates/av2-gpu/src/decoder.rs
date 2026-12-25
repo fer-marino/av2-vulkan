@@ -1,5 +1,6 @@
 use crate::{
     frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions, MISSING_REFERENCE},
+    trace::Trace,
     Context, Error, FrameTimes, GrainPass, Picture, Result,
 };
 use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
@@ -80,38 +81,6 @@ pub struct Waits {
     pub device: Duration,
 }
 
-/// When the steps of each frame ended, for `AV2_TRACE`.
-struct Trace {
-    path: std::ffi::OsString,
-    start: Instant,
-    lines: Mutex<String>,
-}
-
-impl Trace {
-    const HEADER: &str = "display order, ms: start, symbols, prepared, slot, submitted \
-        (waited for motion, references)\n";
-
-    fn new() -> Option<Self> {
-        let path = std::env::var_os("AV2_TRACE")?;
-        Some(Self { path, start: Instant::now(), lines: Mutex::new(Self::HEADER.into()) })
-    }
-
-    fn add(&self, order: i32, steps: [Instant; 5], waits: [Duration; 2]) {
-        let steps = steps.map(|step| format!("{:.2}", (step - self.start).as_secs_f64() * 1e3));
-        let [motion, references] = waits.map(|wait| wait.as_secs_f64() * 1e3);
-        let steps = steps.join(" ");
-        *lock(&self.lines) += &format!("{order}: {steps} ({motion:.2} {references:.2})\n");
-    }
-}
-
-impl Drop for Trace {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::write(&self.path, &*lock(&self.lines)) {
-            eprintln!("cannot write the trace: {error}");
-        }
-    }
-}
-
 struct Slots {
     /// Those that no thread uses, the one with the oldest frame first.
     free: VecDeque<Slot>,
@@ -163,7 +132,7 @@ struct Workshop {
     slots: Mutex<Slots>,
     slots_changed: Condvar,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
-    trace: Option<Trace>,
+    trace: Option<Arc<Trace>>,
 }
 
 impl Workshop {
@@ -197,7 +166,7 @@ impl Workshop {
         };
         let slices = Submissions::Slices;
         let decoded = match &finished {
-            Ok(_) => slot.start(frame, reference, Stage::Restoration, slices, saver),
+            Ok(_) => slot.start(frame, reference, Stage::Restoration, slices, saver, &self.trace),
             Err(_) => Err(Error::Stopped),
         };
         {
@@ -212,7 +181,7 @@ impl Workshop {
             }
             if let Some(trace) = &self.trace {
                 let steps = [start, symbols, prepared, free, Instant::now()];
-                trace.add(order, steps, [own.wait, own.references]);
+                trace.add_frame(order, steps, [own.wait, own.references]);
             }
         }
         lock(&self.slots).free.push_back(slot);
@@ -227,7 +196,8 @@ impl Workshop {
 /// its references, but not for others that come earlier in the stream. Another thread
 /// collects the pictures to show in order.
 ///
-/// With `AV2_TRACE` set to a path, writes there at the end when each frame was decoded.
+/// With `AV2_TRACE` set to a path, writes there at the end when each frame was decoded, and
+/// each slice of refined motion vectors.
 pub struct Decoder {
     /// `None` at the end of the stream.
     input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
@@ -260,7 +230,7 @@ impl Decoder {
             slots: Mutex::new(Slots { free: slots, next: 0 }),
             slots_changed: Condvar::new(),
             times: times.clone(),
-            trace: Trace::new(),
+            trace: Trace::new().map(Arc::new),
         });
 
         let parse = move || {

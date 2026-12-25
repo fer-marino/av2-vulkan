@@ -270,9 +270,14 @@ impl Context {
             queue.last() == point.number && waiting(queue) > 0
         };
         let pending = after.into_iter().filter(is_pending).last();
-        let least = || (0..self.queues.len()).min_by_key(|&i| waiting(&self.queues[i]));
+        // The first one is for urgent work.
+        let first = usize::from(self.queues.len() > 1);
+        let least = || (first..self.queues.len()).min_by_key(|&i| waiting(&self.queues[i]));
         pending.map(|point| point.queue).or_else(least).unwrap_or(0)
     }
+
+    /// The queue for short commands whose result the host waits for.
+    pub(crate) const URGENT_QUEUE: usize = 0;
 
     /// Waits until this submission and all before it on its queue are complete.
     pub(crate) fn wait(&self, point: Point) -> Result<()> {
@@ -335,7 +340,8 @@ pub(crate) struct Submission {
     queries: vk::QueryPool,
     buffers: Vec<vk::CommandBuffer>,
     used: usize,
-    last: Point,
+    /// The last one on each queue
+    last: Vec<Point>,
 }
 
 impl Submission {
@@ -346,7 +352,7 @@ impl Submission {
             queries: vk::QueryPool::null(),
             buffers: Vec::new(),
             used: 0,
-            last: Point::default(),
+            last: Vec::new(),
         };
         let device = &context.device;
         let info = vk::CommandPoolCreateInfo::default()
@@ -368,13 +374,13 @@ impl Submission {
         let flags = vk::CommandPoolResetFlags::empty();
         unsafe { self.context.device.reset_command_pool(self.pool, flags)? };
         self.used = 0;
+        self.last.clear();
         Ok(())
     }
 
-    /// Waits until everything that was submitted since the last reset is complete. All of
-    /// it must be on one queue.
+    /// Waits until everything that was submitted since the last reset is complete.
     pub fn wait(&self) -> Result<()> {
-        self.context.wait(self.last)
+        self.last.iter().try_for_each(|&point| self.context.wait(point))
     }
 
     /// Records and submits commands. They start after all commands of earlier submissions
@@ -433,8 +439,10 @@ impl Submission {
             unsafe { device.queue_submit(*raw, &submits, vk::Fence::null())? };
         }
         *last += 1;
-        self.last = Point { queue, number: *last };
-        Ok(self.last)
+        let point = Point { queue, number: *last };
+        self.last.retain(|last| last.queue != queue);
+        self.last.push(point);
+        Ok(point)
     }
 
     /// The times between the timestamps 0 to `N` since the last reset, which must have

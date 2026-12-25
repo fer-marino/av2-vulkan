@@ -6,7 +6,7 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::plan::{part_flags::*, InterPlan, Part as PlannedPart, WarpPlan as PlannedWarp};
+use av2_decoder::plan::{part_flags::*, Part as PlannedPart, WarpPlan as PlannedWarp};
 use av2_dsp::{
     inter::SUBPEL_FILTERS,
     tables::inter::{EXT_WARPED_FILTERS, WARPED_FILTERS},
@@ -209,7 +209,8 @@ impl InterInput {
         self.parts.is_empty()
     }
 
-    pub fn new(header: &FrameHeader, plan: &InterPlan) -> Self {
+    /// `warps` is [`av2_decoder::plan::InterPlan::warps`].
+    pub fn new(header: &FrameHeader, planned: &[PlannedPart], warps: &[PlannedWarp]) -> Self {
         let warp = |warp: &PlannedWarp| {
             let [top, bottom, left, right] = warp.limits;
             Warp {
@@ -221,16 +222,18 @@ impl InterInput {
             }
         };
         let scales = header.inter.as_ref().map_or(&[][..], |inter| &inter.scales);
-        let kinds: Vec<_> = plan.parts.iter().map(|part| Kind::of(part, scales)).collect();
-        let mut parts = Vec::with_capacity(plan.parts.len());
+        let kinds: Vec<_> = planned.iter().map(|part| Kind::of(part, scales)).collect();
+        let mut parts = Vec::with_capacity(planned.len());
         let ends = Kind::ALL.map(|kind| {
-            let own = plan.parts.iter().zip(&kinds).filter(|(_, &own)| own == kind);
+            let own = planned.iter().zip(&kinds).filter(|(_, &own)| own == kind);
             parts.extend(own.map(|(part, _)| Part::new(part)));
             parts.len()
         });
-        let used = plan.parts.iter().flat_map(|part| part.refs);
+        let used = planned.iter().flat_map(|part| part.refs);
         let used = used.filter_map(|i| usize::try_from(i).ok()).fold(0, |all, i| all | 1 << i);
-        Self { parts, ends, used, warps: plan.warps.iter().map(warp).collect() }
+        let has_warps = planned.iter().any(|part| part.flags & (WARP[0] | WARP[1]) != 0);
+        let warps = if has_warps { warps.iter().map(warp).collect() } else { Vec::new() };
+        Self { parts, ends, used, warps }
     }
 }
 

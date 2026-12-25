@@ -75,6 +75,11 @@ impl<'a> SavedRows<'a> {
 }
 
 impl FrameMotion {
+    /// Number of slices of [`SLICE_ROWS`].
+    pub fn slice_count(&self) -> usize {
+        self.slices.len()
+    }
+
     /// The blocks of a slice, tile by tile.
     pub fn blocks_in(&self, slice: usize) -> impl Iterator<Item = usize> + '_ {
         self.slices.get(slice).into_iter().flatten().cloned().flatten()

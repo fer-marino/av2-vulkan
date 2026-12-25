@@ -4,10 +4,13 @@ use crate::{
     filters::{FilterInput, FilterPass},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks},
+    trace::Trace,
     transform::TransformPass,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
-use av2_bitstream::{ChromaFormat, CodedFrame, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME};
+use av2_bitstream::{
+    ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME,
+};
 use av2_decoder::{
     plan::{Blend, InterPlan},
     recon::Reconstruction,
@@ -123,9 +126,10 @@ impl PreparedFrame {
 /// How the inter prediction reaches the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Submissions {
-    /// One for each slice, so that the next frames get the refined motion vectors early.
+    /// The blocks with refined motion vectors come first, in a submission for each slice, so
+    /// that the next frames get these early.
     Slices,
-    /// One for the whole frame, for measurements.
+    /// All in one, for measurements.
     Frame,
 }
 
@@ -140,21 +144,28 @@ pub(crate) struct SaveTask {
     refined: RefinedMotion,
     /// The sum for the frame
     time: Arc<Mutex<Duration>>,
+    /// Where to add when the steps ended, and those so far
+    trace: Option<(Arc<Trace>, [Instant; 2])>,
 }
 
 impl SaveTask {
     fn run(self) {
-        let Self { context, frame, slice, motion, submission, refined, time } = self;
+        let Self { context, frame, slice, motion, submission, refined, time, trace } = self;
         let positions = motion.positions();
         let first = positions.start;
-        let refined = context.wait(submission).and_then(|()| refined.read(positions));
+        let complete = context.wait(submission);
         let start = Instant::now();
+        let refined = complete.and_then(|()| refined.read(positions));
         let saved = refined.map(|refined| {
             motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from)))
         });
         *time.lock().unwrap_or_else(|e| e.into_inner()) += start.elapsed();
         // After an error of the device, submitting the next frame fails too.
         frame.share_motion(slice, saved.ok());
+        if let Some((trace, [derived, submitted])) = trace {
+            let steps = [derived, submitted, start, Instant::now()];
+            trace.add_slice(frame.header.order_hint, slice, steps);
+        }
     }
 }
 
@@ -195,6 +206,19 @@ impl Drop for Slot {
     }
 }
 
+/// The pass for a submission of a frame.
+fn inter_pass<'a>(
+    context: &Arc<Context>,
+    passes: &'a mut Vec<InterPass>,
+    index: usize,
+    refined: &RefinedMotion,
+) -> Result<&'a mut InterPass> {
+    if index == passes.len() {
+        passes.push(InterPass::new(context, refined.clone())?);
+    }
+    Ok(&mut passes[index])
+}
+
 impl Slot {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         let refined = RefinedMotion::default();
@@ -226,9 +250,10 @@ impl Slot {
         last: Stage,
         submissions: Submissions,
         saver: &Sender<SaveTask>,
+        trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let coded = frame.frame.clone();
-        let decoded = self.try_start(frame, reference, last, submissions, saver);
+        let decoded = self.try_start(frame, reference, last, submissions, saver, trace);
         if decoded.is_err() {
             coded.abandon_motion();
             // The device can already work on a part of the frame.
@@ -245,6 +270,7 @@ impl Slot {
         last: Stage,
         submissions: Submissions,
         saver: &Sender<SaveTask>,
+        trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         let PreparedFrame { frame, layouts, blocks, times } = prepared;
@@ -285,11 +311,24 @@ impl Slot {
 
         let mut deriver = MotionDeriver::new(&frame);
         let mut plan = InterPlan::default();
-        let mut queue = None;
         let mut passes = 0;
-        let mut ended = false;
-        // The first slice whose motion is not shared yet
-        let mut unsaved = 0;
+        let mut points = Vec::new();
+        let save = |slice: usize, motion: &FrameMotion, submission: Point, derived: Instant| {
+            let start = Instant::now();
+            let motion = UnrefinedMotion::new(&frame, motion, slice);
+            if motion.is_complete() {
+                frame.share_motion(slice, Some(motion.finish(&frame, |_| [[0; 2]; 2])));
+            } else {
+                let (context, frame) = (context.clone(), frame.clone());
+                let (refined, time) = (refined.clone(), pending.saved.clone());
+                let trace = trace.clone().map(|trace| (trace, [derived, start]));
+                let task =
+                    SaveTask { context, frame, slice, motion, submission, refined, time, trace };
+                // If the thread has stopped, the end of the frame tells the others so.
+                let _ = saver.send(task);
+            }
+            start.elapsed()
+        };
         for slice in 0.. {
             if deriver.is_complete() {
                 break;
@@ -297,62 +336,69 @@ impl Slot {
             let start = Instant::now();
             let waited = frame.derive_slice(&mut deriver)?;
             times.wait += waited;
-            times.motion += start.elapsed() - waited;
-            let start = Instant::now();
+            let derived = Instant::now();
+            times.motion += derived - start - waited;
+            let start = derived;
             plan.add_slice(&frame, deriver.motion(), slice);
-            let is_last = deriver.is_complete();
-            let early = submissions == Submissions::Slices;
-            let mut point = Point::default();
-            if is_last || early && plan.stores_mvs {
-                let input = InterInput::new(header, &plan);
-                plan.clear_parts();
-                times.prepare += start.elapsed();
-                times.references += references.fetch(input.used, &reference)?;
-                let start = Instant::now();
-                if !input.is_empty() {
-                    if passes == inter.len() {
-                        inter.push(InterPass::new(context, refined.clone())?);
-                    }
-                    let pass = &mut inter[passes];
-                    pass.prepare(seq, header, &input, references, &layouts)?;
-                    let queue =
-                        *queue.get_or_insert_with(|| context.choose_queue(references.ready()));
-                    point = submission.submit(queue, references.ready(), |commands| {
-                        if passes == 0 {
-                            context.write_timestamp(commands, 0);
-                        }
-                        pass.record(commands, samples);
-                        barrier(device, commands, SHADER_ACCESS, HOST_READ);
-                        if is_last {
-                            context.write_timestamp(commands, 1);
-                        }
-                    })?;
-                    passes += 1;
-                    ended = is_last;
-                }
-                times.prepare += start.elapsed();
-            } else if !early {
+            times.prepare += start.elapsed();
+            if submissions == Submissions::Frame {
                 continue;
             }
-            for slice in unsaved..=slice {
+            let mut point = Point::default();
+            if !plan.refined.is_empty() {
                 let start = Instant::now();
-                let motion = UnrefinedMotion::new(&frame, deriver.motion(), slice);
-                if motion.is_complete() {
-                    frame.share_motion(slice, Some(motion.finish(&frame, |_| [[0; 2]; 2])));
-                } else {
-                    let (context, frame) = (context.clone(), frame.clone());
-                    let (refined, time) = (refined.clone(), pending.saved.clone());
-                    let submission = point;
-                    let task =
-                        SaveTask { context, frame, slice, motion, submission, refined, time };
-                    // If the thread has stopped, the end of the frame tells the others so.
-                    let _ = saver.send(task);
-                }
-                times.save += start.elapsed();
+                let input = InterInput::new(header, &plan.refined, &plan.warps);
+                plan.refined.clear();
+                let waited = references.fetch(input.used, &reference)?;
+                let pass = inter_pass(context, inter, passes, refined)?;
+                pass.prepare(seq, header, &input, references, &layouts)?;
+                let queue = Context::URGENT_QUEUE;
+                point = submission.submit(queue, references.ready(), |commands| {
+                    if passes == 0 {
+                        context.write_timestamp(commands, 0);
+                    }
+                    pass.record(commands, samples);
+                    barrier(device, commands, SHADER_ACCESS, HOST_READ);
+                })?;
+                passes += 1;
+                points.push(point);
+                times.references += waited;
+                times.prepare += start.elapsed() - waited;
             }
-            unsaved = slice + 1;
+            times.save += save(slice, deriver.motion(), point, derived);
         }
         plan.finish();
+
+        // The other blocks can use references that are not submitted yet.
+        let start = Instant::now();
+        plan.parts.append(&mut plan.refined);
+        let input = InterInput::new(header, &plan.parts, &plan.warps);
+        let waited = references.fetch(input.used, &reference)?;
+        let queue = context.choose_queue(references.ready());
+        let has_rest = !input.is_empty();
+        if has_rest {
+            let pass = inter_pass(context, inter, passes, refined)?;
+            pass.prepare(seq, header, &input, references, &layouts)?;
+            let after = references.ready().chain(points.iter().copied());
+            let point = submission.submit(queue, after, |commands| {
+                if passes == 0 {
+                    context.write_timestamp(commands, 0);
+                }
+                pass.record(commands, samples);
+                barrier(device, commands, SHADER_ACCESS, HOST_READ);
+                context.write_timestamp(commands, 1);
+            })?;
+            points.push(point);
+            passes += 1;
+        }
+        if submissions == Submissions::Frame {
+            let point = points.last().copied().unwrap_or_default();
+            for slice in 0..deriver.motion().slice_count() {
+                times.save += save(slice, deriver.motion(), point, start);
+            }
+        }
+        times.references += waited;
+        times.prepare += start.elapsed() - waited;
 
         let start = Instant::now();
         let can_wait = context.runs_all_workgroups;
@@ -382,12 +428,12 @@ impl Slot {
         times.levels = predict.level_count();
 
         let mut result = 0;
-        let queue = queue.unwrap_or_else(|| context.choose_queue(references.ready()));
-        let ready = submission.submit(queue, references.ready(), |commands| {
+        let after = references.ready().chain(points);
+        let ready = submission.submit(queue, after, |commands| {
             if passes == 0 {
                 context.write_timestamp(commands, 0);
             }
-            if !ended {
+            if !has_rest {
                 context.write_timestamp(commands, 1);
             }
             transform.record(commands, batch, seq.bit_depth.into(), residuals);
@@ -527,7 +573,7 @@ impl FramePass {
             let decoded = refs.get(i).and_then(Option::as_ref).ok_or(MISSING_REFERENCE)?;
             Ok(decoded.picture.clone())
         };
-        slot.start(frame, reference, last, Submissions::Frame, self.savers.sender())
+        slot.start(frame, reference, last, Submissions::Frame, self.savers.sender(), &None)
     }
 
     /// Waits until all frames are complete.

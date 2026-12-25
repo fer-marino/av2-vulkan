@@ -13,6 +13,7 @@ mod grain;
 mod inter;
 mod predict;
 mod program;
+mod trace;
 mod transform;
 
 pub use block_cache::BlockCache;

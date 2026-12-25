@@ -110,13 +110,14 @@ pub struct BlendStep {
 /// The prediction of the inter blocks of a frame.
 #[derive(Clone, Debug, Default)]
 pub struct InterPlan {
+    /// Without those in `refined`.
     pub parts: Vec<Part>,
+    /// The parts with [`part_flags::STORE`]. Later frames wait for their motion vectors.
+    pub refined: Vec<Part>,
     pub warps: Vec<WarpPlan>,
     /// In decoding order. They follow the prediction of all parts.
     pub blends: Vec<BlendStep>,
     pub sub_pus: SubPus,
-    /// Whether any of `parts` has [`part_flags::STORE`].
-    pub stores_mvs: bool,
 }
 
 const PART: usize = 16;
@@ -140,7 +141,6 @@ impl InterPlan {
             return;
         };
         let mut predictor = InterPredictor::new(frame, header, motion, &[]);
-        let start = self.parts.len();
         if predictor.is_tip_output() {
             self.add_tip(&predictor, slice);
         } else {
@@ -156,20 +156,12 @@ impl InterPlan {
             }
             self.sub_pus = predictor.sub_pus;
         }
-        self.stores_mvs |= self.parts[start..].iter().any(|p| p.flags & STORE != 0);
     }
 
     /// Must follow the last slice.
     pub fn finish(&mut self) {
         // Slices take blocks from several tiles.
         self.blends.sort_by_key(|step| step.block);
-    }
-
-    /// Makes room for the parts of other slices.
-    pub fn clear_parts(&mut self) {
-        self.parts.clear();
-        self.warps.clear();
-        self.stores_mvs = false;
     }
 
     fn add_copies(&mut self, frame: &CodedFrame, motion: &FrameMotion, index: usize) {
@@ -295,6 +287,7 @@ impl InterPlan {
             size = 8;
         }
         let mvs = predictor.motion.blocks[unit.block].mvs;
+        let parts = if part.flags & STORE != 0 { &mut self.refined } else { &mut self.parts };
         for i in (0..unit.size.1).step_by(size) {
             for j in (0..unit.size.0).step_by(size) {
                 let (x, y) = (x + j, y + i);
@@ -311,7 +304,7 @@ impl InterPlan {
                     if own_motion { (x, y, (w, h)) } else { (x - j, y - i, unit.size) };
                 (part.area_x, part.area_y) = (ax as u16, ay as u16);
                 (part.area_w, part.area_h) = (aw as u16, ah as u16);
-                self.parts.push(part);
+                parts.push(part);
             }
         }
         predictor.plan_sub_pus(unit, planes, (size.min(unit.size.0), size.min(unit.size.1)));
@@ -328,7 +321,7 @@ impl InterPlan {
                 let unit = predictor.tip_unit(size);
                 let flag = |on: bool, flag: u32| if on { flag } else { 0 };
                 let (x, y) = (col as u16 * 4, row as u16 * 4);
-                self.parts.push(Part {
+                self.refined.push(Part {
                     flags: LUMA
                         | chroma
                         | BUILD_TIP
