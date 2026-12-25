@@ -1,6 +1,6 @@
 //! Prediction from neighboring blocks, and the sum with the residuals.
 use crate::{
-    context::{barrier, SHADER_ACCESS},
+    context::{barrier, Commands, SHADER_ACCESS},
     program::{shader, Program},
     transform::TransformBatch,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
@@ -518,7 +518,7 @@ impl PredictPass {
     /// describes the reference frames.
     pub fn record(
         &self,
-        commands: vk::CommandBuffer,
+        commands: Commands,
         samples: vk::Buffer,
         residuals: vk::Buffer,
         references: vk::Buffer,

@@ -1,8 +1,8 @@
 //! Decodes whole frames on the GPU and compares them with the CPU decoder, which
 //! is itself tested against the reference decoder on the same streams.
 use av2_bitstream::ObuIter;
-use av2_decoder::{FrameStore, Stage};
-use av2_gpu::{Context, Error, FramePass};
+use av2_decoder::{Decoder as CpuDecoder, FrameStore, Stage};
+use av2_gpu::{Context, Decoder, Error, FramePass};
 use common::{differences, frames, streams};
 
 mod common;
@@ -10,7 +10,7 @@ mod common;
 #[test]
 fn frames_match_the_cpu_decoder() {
     let context = Context::new().expect("this test needs a Vulkan device");
-    let mut pass = FramePass::new(&context).unwrap();
+    let mut pass = FramePass::new(&context, 1).unwrap();
     let mut wrong = Vec::new();
     let mut count = 0;
     for path in streams() {
@@ -38,4 +38,31 @@ fn frames_match_the_cpu_decoder() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(context.validation_errors(), 0);
     println!("{count} frames match on {}", context.device_name());
+}
+
+/// The decoder with threads and several frames in flight shows the same pictures.
+#[test]
+fn shown_pictures_match_the_cpu_decoder() {
+    let context = Context::new().expect("this test needs a Vulkan device");
+    let mut wrong = Vec::new();
+    for path in streams() {
+        let data = std::fs::read(&path).unwrap();
+        let mut model = CpuDecoder::default();
+        let mut decoder = Decoder::new(&context).unwrap();
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for obu in ObuIter::new(&data) {
+            let obu = obu.unwrap();
+            expected.extend(model.decode(&obu).unwrap());
+            actual.extend(decoder.decode(&obu).unwrap());
+        }
+        expected.extend(model.finish().unwrap());
+        actual.extend(decoder.finish().unwrap());
+        assert_eq!(actual.len(), expected.len(), "{}", path.display());
+        for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            let found = differences(&actual.read().unwrap(), &expected.planes);
+            wrong.extend(found.iter().map(|d| format!("{} picture {i}: {d}", path.display())));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(context.validation_errors(), 0);
 }

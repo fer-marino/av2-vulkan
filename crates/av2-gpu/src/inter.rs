@@ -1,5 +1,6 @@
 //! Inter prediction from reference frames.
 use crate::{
+    context::Commands,
     program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Picture, PlaneLayout, Result,
 };
@@ -120,7 +121,7 @@ impl InterPass {
         seq: &SequenceHeader,
         h: &FrameHeader,
         plan: &InterPlan,
-        refs: &[&Picture],
+        refs: &[Arc<Picture>],
         layouts: &[PlaneLayout],
     ) -> Result<()> {
         self.part_count = plan.parts.len();
@@ -184,7 +185,7 @@ impl InterPass {
     }
 
     /// Records the prediction of the prepared frame into `samples`.
-    pub fn record(&self, commands: vk::CommandBuffer, samples: vk::Buffer) {
+    pub fn record(&self, commands: Commands, samples: vk::Buffer) {
         if self.part_count == 0 {
             return;
         }

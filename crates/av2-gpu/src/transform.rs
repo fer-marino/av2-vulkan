@@ -1,5 +1,6 @@
 use crate::{
-    context::{barrier, ANY_ACCESS, HOST_READ},
+    context::{barrier, Commands, ANY_ACCESS, HOST_READ},
+    program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Result,
 };
 use ash::vk;
@@ -111,8 +112,6 @@ fn kernel_table() -> Vec<i32> {
     table
 }
 
-const BINDINGS: usize = 4;
-
 /// Where the time of one [`TransformPass::run`] went.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunTimes {
@@ -134,12 +133,9 @@ pub struct RunTimes {
 pub struct TransformPass {
     context: Arc<Context>,
     kernels: Buffer<i32>,
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    module: vk::ShaderModule,
-    pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    pipelines: BTreeMap<Key, vk::Pipeline>,
+    program: Program,
+    /// Indices of the shaders in `program`.
+    shaders: BTreeMap<Key, usize>,
     /// Whether residuals are stored instead of added to samples.
     store: bool,
     // Kept between runs, because allocating is slow.
@@ -168,84 +164,30 @@ impl TransformPass {
         {
             return Err(Error::Limit("compute workgroup"));
         }
-        let mut pass = Self {
+        Ok(Self {
             kernels: Buffer::from_slice(context, &kernel_table())?,
             context: context.clone(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
-            module: vk::ShaderModule::null(),
-            pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
-            pipelines: BTreeMap::new(),
+            program: Program::new(context, 4, 12, &[])?,
+            shaders: BTreeMap::new(),
             store,
             blocks: None,
             coefs: None,
             samples: None,
             result: None,
             times: RunTimes::default(),
-        };
-        // `pass` destroys whatever was created if a later step fails.
-        let device = &context.device;
-        let bindings: [_; BINDINGS] = std::array::from_fn(|i| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        pass.set_layout = unsafe { device.create_descriptor_set_layout(&info, None)? };
-
-        let set_layouts = [pass.set_layout];
-        let push =
-            [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(12)];
-        let info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&push);
-        pass.layout = unsafe { device.create_pipeline_layout(&info, None)? };
-
-        let spirv = include_bytes!(concat!(env!("OUT_DIR"), "/inverse_transform.spv"));
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(&spirv[..]))
-            .expect("the build script produces valid SPIR-V");
-        let info = vk::ShaderModuleCreateInfo::default().code(&code);
-        pass.module = unsafe { device.create_shader_module(&info, None)? };
-
-        let sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(BINDINGS as u32)];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
-        pass.pool = unsafe { device.create_descriptor_pool(&info, None)? };
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pass.pool)
-            .set_layouts(&set_layouts);
-        pass.set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
-        Ok(pass)
+        })
     }
 
-    fn create_pipeline(&mut self, key: Key) -> Result<()> {
-        if self.pipelines.contains_key(&key) {
-            return Ok(());
+    fn add_shader(&mut self, key: Key) -> Result<()> {
+        if !self.shaders.contains_key(&key) {
+            let size = TxSize::from_index(key.0).expect("keys come from a TxSize");
+            let (log2_w, log2_h) = size.log2_dims();
+            let (row_shift, col_shift) = size.shifts();
+            let (lossless, store) = (u32::from(key.1), u32::from(self.store));
+            let constants = [log2_w, log2_h, row_shift, col_shift, lossless, store];
+            let index = self.program.add(shader!("inverse_transform"), &constants)?;
+            self.shaders.insert(key, index);
         }
-        let size = TxSize::from_index(key.0).expect("keys come from a TxSize");
-        let (log2_w, log2_h) = size.log2_dims();
-        let (row_shift, col_shift) = size.shifts();
-        let (lossless, store) = (u32::from(key.1), u32::from(self.store));
-        let values = [log2_w, log2_h, row_shift, col_shift, lossless, store];
-        let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let entries: [_; 6] = std::array::from_fn(|i| {
-            vk::SpecializationMapEntry::default().constant_id(i as u32).offset(i as u32 * 4).size(4)
-        });
-        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(self.module)
-            .name(c"main")
-            .specialization_info(&specialization);
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
-        let created = unsafe {
-            self.context.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None)
-        };
-        self.pipelines.insert(key, created.map_err(|(_, e)| e)?[0]);
         Ok(())
     }
 
@@ -257,7 +199,7 @@ impl TransformPass {
     /// Uploads a batch and creates the pipelines it needs.
     pub(crate) fn prepare(&mut self, batch: &TransformBatch) -> Result<()> {
         for &key in batch.blocks.keys() {
-            self.create_pipeline(key)?;
+            self.add_shader(key)?;
         }
         let context = &self.context;
         let start = Instant::now();
@@ -281,7 +223,7 @@ impl TransformPass {
     /// Records the transforms of a prepared batch into `target`.
     pub(crate) fn record(
         &self,
-        commands: vk::CommandBuffer,
+        commands: Commands,
         batch: &TransformBatch,
         bit_depth: u32,
         target: vk::Buffer,
@@ -290,38 +232,19 @@ impl TransformPass {
         let (Some(blocks), Some(coefs)) = (&self.blocks, &self.coefs) else {
             panic!("prepare() comes first");
         };
-        let context = &self.context;
-        let raw = [blocks.raw, coefs.raw, self.kernels.raw, target];
-        let infos =
-            raw.map(|b| [vk::DescriptorBufferInfo::default().buffer(b).range(vk::WHOLE_SIZE)]);
-        let writes: [_; BINDINGS] = std::array::from_fn(|i| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[i])
-        });
-        let device = &context.device;
-        let max_groups = context.limits.max_compute_work_group_count[0];
-        unsafe {
-            device.update_descriptor_sets(&writes, &[]);
-            let compute = vk::PipelineBindPoint::COMPUTE;
-            device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &[self.set], &[]);
-            let mut first = 0u32;
-            for (key, blocks) in &batch.blocks {
-                device.cmd_bind_pipeline(commands, compute, self.pipelines[key]);
-                let (w, h) = TxSize::from_index(key.0).unwrap().coded_dims();
-                let per_group = (64 / (w * h)).max(1) as u32;
-                // Blocks do not overlap, so dispatches need no barriers between them.
-                for chunk in blocks.chunks(max_groups.saturating_mul(per_group) as usize) {
-                    let count = chunk.len() as u32;
-                    let push = [first, count, bit_depth];
-                    let bytes: Vec<u8> = push.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                    let stage = vk::ShaderStageFlags::COMPUTE;
-                    device.cmd_push_constants(commands, self.layout, stage, 0, &bytes);
-                    device.cmd_dispatch(commands, count.div_ceil(per_group), 1, 1);
-                    first += count;
-                }
+        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
+        let max_groups = self.context.limits.max_compute_work_group_count[0] as usize;
+        let mut first = 0;
+        for (key, blocks) in &batch.blocks {
+            self.program.bind(commands, self.shaders[key]);
+            let (w, h) = TxSize::from_index(key.0).unwrap().coded_dims();
+            let per_group = (64 / (w * h)).max(1);
+            // Blocks do not overlap, so dispatches need no barriers between them.
+            for chunk in blocks.chunks(max_groups.saturating_mul(per_group)) {
+                let count = chunk.len();
+                self.program.push(commands, 0, &[first, count as i32, bit_depth as i32]);
+                self.program.dispatch(commands, (count.div_ceil(per_group), 1));
+                first += count as i32;
             }
         }
     }
@@ -347,7 +270,7 @@ impl TransformPass {
         samples.write(0, plane);
         times.upload += start.elapsed();
 
-        times.submit = context.run(|commands| {
+        let (submit, gpu) = context.run(|commands| {
             context.write_timestamp(commands, 0);
             self.record(commands, batch, bit_depth, target);
             context.write_timestamp(commands, 1);
@@ -355,7 +278,8 @@ impl TransformPass {
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
             context.write_timestamp(commands, 2);
         })?;
-        if let Some([gpu, gpu_copy]) = context.timestamp_deltas()? {
+        times.submit = submit;
+        if let Some([gpu, gpu_copy]) = gpu {
             (times.gpu, times.gpu_copy) = (Some(gpu), Some(gpu_copy));
         }
 
@@ -366,20 +290,5 @@ impl TransformPass {
         times.readback = start.elapsed();
         self.times = times;
         Ok(())
-    }
-}
-
-impl Drop for TransformPass {
-    fn drop(&mut self) {
-        let device = &self.context.device;
-        unsafe {
-            for &pipeline in self.pipelines.values() {
-                device.destroy_pipeline(pipeline, None);
-            }
-            device.destroy_descriptor_pool(self.pool, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-        }
     }
 }

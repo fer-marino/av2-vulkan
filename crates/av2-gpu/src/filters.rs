@@ -1,6 +1,6 @@
 //! The in-loop filters of a frame.
 use crate::{
-    context::{barrier, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
+    context::{barrier, Commands, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     program::{shader, Program},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
@@ -586,7 +586,7 @@ impl FilterPass {
     /// result.
     pub(crate) fn record(
         &self,
-        commands: vk::CommandBuffer,
+        commands: Commands,
         h: &FrameHeader,
         last: Stage,
         timestamp: u32,
@@ -676,7 +676,7 @@ impl FilterPass {
         }
         times.upload += start.elapsed();
 
-        times.submit = context.run(|commands| {
+        (times.submit, times.gpu) = context.run(|commands| {
             context.write_timestamp(commands, 0);
             let current = self.record(commands, &frame.header, last, 1);
             let current = self.samples(current);
@@ -684,7 +684,6 @@ impl FilterPass {
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
             context.write_timestamp(commands, 5);
         })?;
-        times.gpu = context.timestamp_deltas()?;
 
         let start = Instant::now();
         if let Some(result) = &self.result {

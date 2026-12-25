@@ -1,10 +1,10 @@
-use crate::Result;
+use crate::{program::Pipelines, Result};
 use ash::{ext, vk};
 use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -26,6 +26,10 @@ pub enum Error {
     Vulkan(vk::Result),
     /// The stream is damaged or uses something that is not supported.
     Stream(av2_bitstream::Error),
+    /// A thread could not start.
+    Thread(std::io::Error),
+    /// A thread of the decoder stopped after an internal error.
+    Stopped,
 }
 
 impl From<av2_bitstream::Error> for Error {
@@ -54,6 +58,8 @@ impl std::fmt::Display for Error {
             Self::Limit(what) => write!(f, "device limit exceeded: {what}"),
             Self::Vulkan(e) => write!(f, "Vulkan error: {e}"),
             Self::Stream(e) => write!(f, "{e}"),
+            Self::Thread(e) => write!(f, "cannot start a thread: {e}"),
+            Self::Stopped => f.write_str("the decoder stopped after an internal error"),
         }
     }
 }
@@ -78,10 +84,11 @@ pub struct Context {
     /// Whether a workgroup can wait for others that started earlier.
     pub(crate) runs_all_workgroups: bool,
     pub(crate) device: ash::Device,
-    queue: vk::Queue,
-    pool: vk::CommandPool,
-    /// `TIMESTAMPS` queries; null if the queue does not support them.
-    queries: vk::QueryPool,
+    queue: Mutex<Queue>,
+    queue_family: u32,
+    /// Counts the submissions that are complete.
+    timeline: vk::Semaphore,
+    pipelines: Mutex<Pipelines>,
     timestamp_bits: u32,
 }
 
@@ -132,7 +139,8 @@ impl Context {
         let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
-            .vulkan_memory_model(true);
+            .vulkan_memory_model(true)
+            .timeline_semaphore(true);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features)
@@ -155,9 +163,10 @@ impl Context {
             debug: None,
             validation_errors,
             device,
-            queue,
-            pool: vk::CommandPool::null(),
-            queries: vk::QueryPool::null(),
+            queue: Mutex::new(Queue { raw: queue, last: 0 }),
+            queue_family: family,
+            timeline: vk::Semaphore::null(),
+            pipelines: Mutex::default(),
             timestamp_bits: families[family as usize].timestamp_valid_bits,
         };
         // From here on, dropping the context cleans up.
@@ -171,16 +180,10 @@ impl Context {
             let messenger = unsafe { debug.create_debug_utils_messenger(&info, None)? };
             context.debug = Some((debug, messenger));
         }
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(family)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-        context.pool = unsafe { context.device.create_command_pool(&pool_info, None)? };
-        if context.timestamp_bits != 0 {
-            let info = vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(TIMESTAMPS as u32);
-            context.queries = unsafe { context.device.create_query_pool(&info, None)? };
-        }
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        context.timeline = unsafe { context.device.create_semaphore(&info, None)? };
         Ok(Arc::new(context))
     }
 
@@ -188,105 +191,212 @@ impl Context {
         &self.name
     }
 
+    pub(crate) fn pipelines(&self) -> MutexGuard<'_, Pipelines> {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn validation_errors(&self) -> u32 {
         self.validation_errors.load(Ordering::Relaxed)
     }
 
-    /// Records the time at which all earlier commands have finished. Each index
-    /// below `TIMESTAMPS` can be used once in a call of [`Context::run`].
-    pub(crate) fn write_timestamp(&self, commands: vk::CommandBuffer, index: u32) {
-        if self.queries != vk::QueryPool::null() {
-            let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
-            unsafe { self.device.cmd_write_timestamp2(commands, stage, self.queries, index) };
+    /// Records the time at which all earlier commands have finished. Each index below
+    /// `TIMESTAMPS` can be used once between resets of a [`Submission`].
+    pub(crate) fn write_timestamp(&self, commands: Commands, index: u32) {
+        if commands.queries != vk::QueryPool::null() {
+            let (stage, queries) = (vk::PipelineStageFlags2::ALL_COMMANDS, commands.queries);
+            unsafe { self.device.cmd_write_timestamp2(commands.raw, stage, queries, index) };
         }
-    }
-
-    /// The times between timestamps 0 to `N` of the last submission, which must
-    /// have written them, if the queue supports timestamps.
-    pub(crate) fn timestamp_deltas<const N: usize>(&self) -> Result<Option<[Duration; N]>> {
-        if self.queries == vk::QueryPool::null() {
-            return Ok(None);
-        }
-        let mut ticks = vec![0u64; N + 1];
-        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
-        unsafe { self.device.get_query_pool_results(self.queries, 0, &mut ticks[..], flags)? };
-        // Timestamps wrap at their number of valid bits.
-        let mask = u64::MAX >> (64 - self.timestamp_bits);
-        Ok(Some(std::array::from_fn(|i| {
-            let elapsed = ticks[i + 1].wrapping_sub(ticks[i]) & mask;
-            let nanos = elapsed as f64 * f64::from(self.limits.timestamp_period);
-            Duration::from_nanos(nanos as u64)
-        })))
     }
 
     /// Copies the first `size` bytes between buffers, after all earlier commands
     /// and before all later ones on the device.
     pub(crate) fn copy_buffer(
         &self,
-        commands: vk::CommandBuffer,
+        commands: Commands,
         from: vk::Buffer,
         to: vk::Buffer,
         size: u64,
     ) {
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
         let region = [vk::BufferCopy::default().size(size)];
-        unsafe { self.device.cmd_copy_buffer(commands, from, to, &region) };
+        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &region) };
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
     }
 
     /// Fills a buffer with zeros, after all earlier commands and before all later ones
     /// on the device.
-    pub(crate) fn clear_buffer(&self, commands: vk::CommandBuffer, buffer: vk::Buffer) {
+    pub(crate) fn clear_buffer(&self, commands: Commands, buffer: vk::Buffer) {
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
-        unsafe { self.device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, 0) };
+        unsafe { self.device.cmd_fill_buffer(commands.raw, buffer, 0, vk::WHOLE_SIZE, 0) };
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
     }
 
     /// Records commands, submits them and waits until they finish. Returns the
-    /// host time from the submission until the queue is idle.
-    ///
-    /// Not safe for concurrent use of one context; the decoder will replace this
-    /// with a ring of in-flight frames.
-    pub(crate) fn run(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
-        let device = &self.device;
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
-            .command_buffer_count(1);
-        let commands = unsafe { device.allocate_command_buffers(&info)? };
-        let submit = || -> std::result::Result<Duration, vk::Result> {
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            unsafe {
-                device.begin_command_buffer(commands[0], &begin)?;
-                if self.queries != vk::QueryPool::null() {
-                    let count = TIMESTAMPS as u32;
-                    device.cmd_reset_query_pool(commands[0], self.queries, 0, count);
-                }
-                record(commands[0]);
-                device.end_command_buffer(commands[0])?;
-                let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
-                let start = Instant::now();
-                device.queue_submit(self.queue, &submits, vk::Fence::null())?;
-                device.queue_wait_idle(self.queue)?;
-                Ok(start.elapsed())
-            }
-        };
-        let result = submit();
-        unsafe { device.free_command_buffers(self.pool, &commands) };
-        Ok(result?)
+    /// host time from the submission until then, and the times between the timestamps
+    /// 0 to `N` if the queue supports them. The commands must have written these.
+    pub(crate) fn run<const N: usize>(
+        self: &Arc<Self>,
+        record: impl FnOnce(Commands),
+    ) -> Result<(Duration, Option<[Duration; N]>)> {
+        let mut submission = Submission::new(self)?;
+        let start = Instant::now();
+        let number = submission.submit(record)?;
+        self.wait(number)?;
+        Ok((start.elapsed(), submission.timestamp_deltas()?))
+    }
+
+    /// Waits until the submission with this number and all before it are complete.
+    pub(crate) fn wait(&self, number: u64) -> Result<()> {
+        let (semaphores, values) = ([self.timeline], [number]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        unsafe { self.device.wait_semaphores(&info, u64::MAX)? };
+        Ok(())
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_query_pool(self.queries, None);
-            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_semaphore(self.timeline, None);
+            self.pipelines().destroy(&self.device);
             self.device.destroy_device(None);
             if let Some((debug, messenger)) = &self.debug {
                 debug.destroy_debug_utils_messenger(*messenger, None);
             }
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Commands that are being recorded.
+#[derive(Clone, Copy)]
+pub(crate) struct Commands {
+    pub raw: vk::CommandBuffer,
+    queries: vk::QueryPool,
+}
+
+/// The queue with the number of the last submission.
+struct Queue {
+    raw: vk::Queue,
+    last: u64,
+}
+
+/// Command buffers whose memory is used again when they are complete.
+pub(crate) struct Submission {
+    context: Arc<Context>,
+    pool: vk::CommandPool,
+    /// `TIMESTAMPS` queries; null if the queue does not support them.
+    queries: vk::QueryPool,
+    buffers: [vk::CommandBuffer; Self::PARTS],
+    used: usize,
+    /// Number of the last submission.
+    last: u64,
+}
+
+impl Submission {
+    /// Command buffers between two resets.
+    const PARTS: usize = 2;
+
+    pub fn new(context: &Arc<Context>) -> Result<Self> {
+        let mut new = Self {
+            context: context.clone(),
+            pool: vk::CommandPool::null(),
+            queries: vk::QueryPool::null(),
+            buffers: Default::default(),
+            used: 0,
+            last: 0,
+        };
+        let device = &context.device;
+        let info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(context.queue_family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        new.pool = unsafe { device.create_command_pool(&info, None)? };
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(new.pool)
+            .command_buffer_count(Self::PARTS as u32);
+        new.buffers.copy_from_slice(&unsafe { device.allocate_command_buffers(&info)? });
+        if context.timestamp_bits != 0 {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(TIMESTAMPS as u32);
+            new.queries = unsafe { device.create_query_pool(&info, None)? };
+        }
+        Ok(new)
+    }
+
+    /// Waits until everything is complete and makes room for new commands.
+    pub fn reset(&mut self) -> Result<()> {
+        self.wait()?;
+        let flags = vk::CommandPoolResetFlags::empty();
+        unsafe { self.context.device.reset_command_pool(self.pool, flags)? };
+        self.used = 0;
+        Ok(())
+    }
+
+    /// Waits until everything that was submitted is complete.
+    pub fn wait(&self) -> Result<()> {
+        self.context.wait(self.last)
+    }
+
+    /// Records and submits commands. They start after all commands of earlier
+    /// submissions and see their writes. Returns the number for [`Context::wait`].
+    pub fn submit(&mut self, record: impl FnOnce(Commands)) -> Result<u64> {
+        let device = &self.context.device;
+        let commands = Commands { raw: self.buffers[self.used], queries: self.queries };
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        unsafe { device.begin_command_buffer(commands.raw, &begin)? };
+        if self.used == 0 && self.queries != vk::QueryPool::null() {
+            let count = TIMESTAMPS as u32;
+            unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
+        }
+        barrier(device, commands, ANY_ACCESS, ANY_ACCESS);
+        record(commands);
+        unsafe { device.end_command_buffer(commands.raw)? };
+        self.used += 1;
+
+        let mut queue = self.context.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (signal, buffers) = ([self.context.timeline], [commands.raw]);
+        let values = [queue.last + 1];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        let submits = [vk::SubmitInfo::default()
+            .command_buffers(&buffers)
+            .signal_semaphores(&signal)
+            .push_next(&mut timeline)];
+        unsafe { device.queue_submit(queue.raw, &submits, vk::Fence::null())? };
+        queue.last += 1;
+        self.last = queue.last;
+        Ok(self.last)
+    }
+
+    /// The times between the timestamps 0 to `N` since the last reset, which must have
+    /// been written, if the queue supports timestamps.
+    pub fn timestamp_deltas<const N: usize>(&self) -> Result<Option<[Duration; N]>> {
+        if self.queries == vk::QueryPool::null() || N == 0 {
+            return Ok(None);
+        }
+        let context = &self.context;
+        let mut ticks = vec![0u64; N + 1];
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        unsafe { context.device.get_query_pool_results(self.queries, 0, &mut ticks[..], flags)? };
+        // Timestamps wrap at their number of valid bits.
+        let mask = u64::MAX >> (64 - context.timestamp_bits);
+        Ok(Some(std::array::from_fn(|i| {
+            let elapsed = ticks[i + 1].wrapping_sub(ticks[i]) & mask;
+            let nanos = elapsed as f64 * f64::from(context.limits.timestamp_period);
+            Duration::from_nanos(nanos as u64)
+        })))
+    }
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        // An error means that the device is lost, so nothing is running.
+        let _ = self.wait();
+        unsafe {
+            self.context.device.destroy_query_pool(self.queries, None);
+            self.context.device.destroy_command_pool(self.pool, None);
         }
     }
 }
@@ -370,14 +480,14 @@ pub(crate) const ANY_ACCESS: Access = (
 pub(crate) const HOST_READ: Access = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
 
 /// Makes writes of earlier commands visible to later ones.
-pub(crate) fn barrier(device: &ash::Device, commands: vk::CommandBuffer, from: Access, to: Access) {
+pub(crate) fn barrier(device: &ash::Device, commands: Commands, from: Access, to: Access) {
     let memory = [vk::MemoryBarrier2::default()
         .src_stage_mask(from.0)
         .src_access_mask(from.1)
         .dst_stage_mask(to.0)
         .dst_access_mask(to.1)];
     let info = vk::DependencyInfo::default().memory_barriers(&memory);
-    unsafe { device.cmd_pipeline_barrier2(commands, &info) };
+    unsafe { device.cmd_pipeline_barrier2(commands.raw, &info) };
 }
 
 /// What a [`Buffer`] is for, which decides its memory type.
@@ -526,7 +636,7 @@ impl<T: Copy> Buffer<T> {
     pub fn write(&mut self, at: usize, data: &[T]) {
         assert!(!self.data.is_null() && self.coherent, "this is an upload buffer");
         assert!(at <= self.capacity && data.len() <= self.capacity - at);
-        // The memory is mapped, and no GPU work is pending because Context::run waits.
+        // The memory is mapped, and the owner waits for the device before it uses the buffer again.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(at), data.len()) };
     }
 
@@ -539,7 +649,7 @@ impl<T: Copy> Buffer<T> {
             let range = [vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)];
             unsafe { self.context.device.invalidate_mapped_memory_ranges(&range)? };
         }
-        // The memory is mapped, and no GPU work is pending because Context::run waits.
+        // The memory is mapped, and the owner waits for the device before it uses the buffer again.
         unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
         Ok(())
     }

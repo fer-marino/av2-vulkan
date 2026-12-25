@@ -105,8 +105,19 @@ detected at run time and must have a fallback.
   residuals follow in the dispatches of the prediction stage above. Most residuals of
   inter blocks have level 1.
 
-`Context::run` waits for the queue after each frame. Playback needs several frames
-in flight.
+## Threads and frames in flight
+
+`av2_gpu::Decoder` runs these at the same time, on different frames:
+
+1. The parser thread turns OBUs into parsed frames. It never waits for samples.
+2. The reconstruction thread derives motion vectors, prepares the input of the shaders
+   on several cores, and submits the frame.
+3. The GPU works on up to four submitted frames, one after the other. Each has its own
+   buffers for its input, and holds on to its reference pictures until it is done.
+
+A frame that stores refined motion vectors is submitted in two parts. The first is inter
+prediction, which only needs the reference pictures. The CPU can then read the vectors
+and prepare the next frame while the GPU does the rest.
 
 ## Filter stage
 

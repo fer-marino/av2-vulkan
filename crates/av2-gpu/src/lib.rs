@@ -15,7 +15,7 @@ mod transform;
 pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::Decoder;
 pub use filters::{FilterPass, FilterTimes};
-pub use frame::{FramePass, FrameTimes, Picture};
+pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 use av2_dsp::plane::Plane;

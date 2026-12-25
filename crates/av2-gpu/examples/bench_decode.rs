@@ -2,11 +2,15 @@
 //! decoder: `bench_decode <stream.obu> [runs]`.
 //!
 //! Prints the times of each frame in milliseconds, as medians of all runs but the first,
-//! which allocates.
+//! which allocates. Then prints the speed of the whole decoder, with its threads and
+//! several frames in flight, over many repetitions of the stream.
 use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
 use av2_decoder::{reconstruct, FrameStore, Stage};
-use av2_gpu::{Context, Error, FramePass, FrameTimes};
-use std::time::{Duration, Instant};
+use av2_gpu::{Context, Decoder, Error, FramePass, FrameTimes};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// The times of one frame in the order of the columns.
 fn columns(total: Duration, times: &FrameTimes) -> Vec<Duration> {
@@ -21,6 +25,26 @@ fn describe(frame: &CodedFrame) -> String {
     let blocks = frame.parsed.blocks.len();
     let transforms = frame.parsed.tx_blocks.len();
     format!("{kind}, {blocks} blocks ({inter} inter), {transforms} transform blocks")
+}
+
+/// Pictures per second of the whole decoder. Decodes the stream for two seconds, after
+/// one second for the threads and the memory to settle.
+fn throughput(context: &Arc<Context>, data: &[u8]) -> Result<f64, Error> {
+    let mut decoder = Decoder::new(context)?;
+    let mut measure = |time: Duration| {
+        let start = Instant::now();
+        let mut count = 0;
+        while start.elapsed() < time {
+            for obu in ObuIter::new(data) {
+                count += decoder.decode(&obu?)?.len();
+            }
+        }
+        Ok::<_, Error>((count, start.elapsed()))
+    };
+    measure(Duration::from_secs(1))?;
+    let (count, time) = measure(Duration::from_secs(2))?;
+    decoder.finish()?;
+    Ok(count as f64 / time.as_secs_f64())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let context = Context::new()?;
-    let mut pass = FramePass::new(&context)?;
+    let mut pass = FramePass::new(&context, 1)?;
     let mut results: Vec<Vec<Vec<Duration>>> = Vec::new();
     let mut frames = Vec::new();
     let mut size = String::new();
@@ -110,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!();
     }
+    println!("whole decoder: {:.1} pictures per second", throughput(&context, &data)?);
     if !wrong.is_empty() {
         return Err(format!("differences to the CPU decoder: {}", wrong.join("; ")).into());
     }

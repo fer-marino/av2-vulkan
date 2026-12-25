@@ -1,8 +1,8 @@
 //! Streams for the tests, and comparison of planes.
 use av2_bitstream::{CodedFrame, ObuIter, Result};
-use av2_decoder::{reconstruct, Frame, FrameStore, Reference, Stage};
+use av2_decoder::{reconstruct, FrameStore, Reference, Stage};
 use av2_dsp::plane::Plane;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 /// Streams of `AV2_STREAMS`, a directory, or else those of the CPU decoder.
 pub fn streams() -> Vec<PathBuf> {
@@ -23,7 +23,7 @@ pub fn streams() -> Vec<PathBuf> {
 pub struct TestFrame {
     pub name: String,
     pub coded: CodedFrame,
-    pub refs: Vec<Option<Reference<Frame>>>,
+    pub refs: Vec<Option<Reference>>,
     pub stages: Vec<(Stage, Vec<Plane>)>,
 }
 
@@ -34,12 +34,17 @@ pub fn frames(path: &PathBuf) -> Vec<TestFrame> {
     let mut store = FrameStore::default();
     let mut frames = Vec::new();
     for obu in ObuIter::new(&data) {
-        let decode = |coded: &CodedFrame, refs: &[Option<Reference<Frame>>]| -> Result<_> {
+        let decode = |coded: &Arc<CodedFrame>, refs: &[Option<Reference>]| -> Result<_> {
             let mut stages = Vec::new();
             let mut keep = |stage, planes: &[Plane]| stages.push((stage, planes.to_vec()));
             let decoded = reconstruct(coded, refs, &mut keep);
             let name = format!("{stem} frame {}", frames.len());
-            frames.push(TestFrame { name, coded: coded.clone(), refs: refs.to_vec(), stages });
+            frames.push(TestFrame {
+                name,
+                coded: CodedFrame::clone(coded),
+                refs: refs.to_vec(),
+                stages,
+            });
             decoded
         };
         store.decode(Some(&obu.unwrap()), decode).unwrap();
