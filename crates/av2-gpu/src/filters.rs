@@ -363,6 +363,73 @@ impl UnitPair {
     }
 }
 
+/// Writes the words of a row of units. `columns` has the bits that depend on the column, and
+/// those that stay, like `top_mask`.
+fn write_units(
+    units: &mut [u32],
+    own: &UnitRow,
+    above: &UnitRow,
+    columns: &[[u32; 2]],
+    top_mask: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2(units: &mut [u32], own: &UnitRow, above: &UnitRow, c: &[[u32; 2]], top: u32) {
+            write_units_portable(units, own, above, c, top);
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has the feature.
+            return unsafe { with_avx2(units, own, above, columns, top_mask) };
+        }
+    }
+    write_units_portable(units, own, above, columns, top_mask);
+}
+
+#[inline(always)]
+fn write_units_portable(
+    units: &mut [u32],
+    own: &UnitRow,
+    above: &UnitRow,
+    columns: &[[u32; 2]],
+    top_mask: u32,
+) {
+    // Slices of the same length, so that the loop needs no checks.
+    let (cols, n) = (units.len(), units.len() + 1);
+    let UnitRow { transforms, sub_pus, blocks, words, .. } = own;
+    let (transforms, sub_pus) = (&transforms[..n], &sub_pus[..n]);
+    let (blocks, words) = (&blocks[..n], &words[..n]);
+    let above_transforms = &above.transforms[..n];
+    let (above_sub_pus, above_blocks) = (&above.sub_pus[..n], &above.blocks[..n]);
+    let (units, columns) = (&mut units[..cols], &columns[..cols]);
+    for at in 1..n {
+        let word = words[at];
+        let skip = word & BlockEdges::SKIP != 0;
+        let left = UnitPair {
+            transforms: [transforms[at], transforms[at - 1]],
+            sub_pus: [sub_pus[at], sub_pus[at - 1]],
+            block_edge: blocks[at] != blocks[at - 1],
+            skip,
+        };
+        let top = UnitPair {
+            transforms: [transforms[at], above_transforms[at]],
+            sub_pus: [sub_pus[at], above_sub_pus[at]],
+            block_edge: blocks[at] != above_blocks[at],
+            skip,
+        };
+        let ([on, size, weak], [top_on, top_size, top_weak]) =
+            (left.edge(|(w, _)| w), top.edge(|(_, h)| h));
+        let edges = on | size << 3 | weak << 11;
+        let edges = edges | top_on << 1 | top_size << 6 | top_weak << 12;
+        let edges = if word & BlockEdges::INACTIVE != 0 { 0 } else { edges };
+        let [tile, mask] = columns[at - 1];
+        units[at - 1] = word & !(BlockEdges::SKIP | BlockEdges::INACTIVE)
+            | u32::from(transforms[at].skip()) << 10
+            | tile
+            | edges & mask & top_mask;
+    }
+}
+
 /// Appends one word for each 4x4 unit of a plane. The bits are those of the constants
 /// in shaders/filters.glsl, with log2 of the filter size for the left and the top edge
 /// minus 2 from bits 3 and 6, and the quantizer index from bit 16.
@@ -405,7 +472,7 @@ fn plane_units(
     let is_start =
         |starts: &[u32], at: usize| starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at);
     let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
-    // The bits that depend on the column, and those that stay.
+    // For `write_units`
     let columns: Vec<[u32; 2]> = (0..cols)
         .map(|col| {
             let tile_edge = is_start(&h.tiles.col_starts, col << ss_x);
@@ -450,40 +517,7 @@ fn plane_units(
             read(row, Some(above), own);
             let has_top = row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y));
             let top_mask = if has_top { !0 } else { !TOP_EDGE };
-            // Slices of the same length, so that the loop needs no checks.
-            let n = cols + 1;
-            let UnitRow { transforms, sub_pus, blocks, words, .. } = &*own;
-            let (transforms, sub_pus) = (&transforms[..n], &sub_pus[..n]);
-            let (blocks, words) = (&blocks[..n], &words[..n]);
-            let above_transforms = &above.transforms[..n];
-            let (above_sub_pus, above_blocks) = (&above.sub_pus[..n], &above.blocks[..n]);
-            let (units, columns) = (&mut units[..n - 1], &columns[..n - 1]);
-            for at in 1..n {
-                let word = words[at];
-                let skip = word & BlockEdges::SKIP != 0;
-                let left = UnitPair {
-                    transforms: [transforms[at], transforms[at - 1]],
-                    sub_pus: [sub_pus[at], sub_pus[at - 1]],
-                    block_edge: blocks[at] != blocks[at - 1],
-                    skip,
-                };
-                let top = UnitPair {
-                    transforms: [transforms[at], above_transforms[at]],
-                    sub_pus: [sub_pus[at], above_sub_pus[at]],
-                    block_edge: blocks[at] != above_blocks[at],
-                    skip,
-                };
-                let ([on, size, weak], [top_on, top_size, top_weak]) =
-                    (left.edge(|(w, _)| w), top.edge(|(_, h)| h));
-                let edges = on | size << 3 | weak << 11;
-                let edges = edges | top_on << 1 | top_size << 6 | top_weak << 12;
-                let edges = if word & BlockEdges::INACTIVE != 0 { 0 } else { edges };
-                let [tile, mask] = columns[at - 1];
-                units[at - 1] = word & !(BlockEdges::SKIP | BlockEdges::INACTIVE)
-                    | u32::from(transforms[at].skip()) << 10
-                    | tile
-                    | edges & mask & top_mask;
-            }
+            write_units(units, own, above, &columns, top_mask);
             std::mem::swap(above, own);
         }
     });
