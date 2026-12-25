@@ -145,10 +145,8 @@ impl Slot {
         let CodedFrame { sequence: seq, header, parsed, .. } = &**frame;
         let plan = InterPlan::new(frame, &motion);
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
-        let planes: Vec<_> = sizes.into_iter().map(|(w, h)| Plane::new(w, h)).collect();
-        let layouts = PlaneLayout::of(&planes);
-        let count = planes.iter().map(|p| p.data.len()).sum();
-        drop(planes);
+        let layouts = PlaneLayout::for_sizes(&sizes);
+        let count = layouts.iter().map(|plane| plane.len).sum();
 
         for picture in std::mem::take(&mut self.pictures) {
             match Arc::try_unwrap(picture) {

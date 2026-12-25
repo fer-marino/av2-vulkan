@@ -100,7 +100,14 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl Input {
-    fn new(frame: &CodedFrame, sub_pus: &SubPus, planes: &[PlaneLayout]) -> Self {
+    /// Uses the memory of `units`.
+    fn new(
+        frame: &CodedFrame,
+        sub_pus: &SubPus,
+        planes: &[PlaneLayout],
+        mut units: Vec<u32>,
+    ) -> Self {
+        units.clear();
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
         let tip = tip_output(h);
         let bit_depth = u32::from(seq.bit_depth);
@@ -174,7 +181,6 @@ impl Input {
         side.extend(classifier.bias.as_flattened());
         let gdf = h.gdf.as_ref().map(|gdf| gdf_tables(h, gdf, bit_depth));
 
-        let mut units = Vec::new();
         let mut infos = [PlaneInfo::default(); 3];
         for (i, plane) in planes.iter().enumerate() {
             let (ss_x, ss_y) = if i > 0 { seq.chroma_format.subsampling() } else { (0, 0) };
@@ -477,6 +483,7 @@ pub struct FilterPass {
     // Kept between runs, because allocating is slow.
     frame: Buffer<FrameInfo>,
     units: Option<Buffer<u32>>,
+    unit_memory: Vec<u32>,
     side: Option<Buffer<i32>>,
     /// CurrFrame, CdefFrame and LrFrame.
     samples: [Option<Buffer<u16>>; 3],
@@ -503,6 +510,7 @@ impl FilterPass {
             frame: Buffer::new(context, 1, MemoryUse::Upload)?,
             context: context.clone(),
             units: None,
+            unit_memory: Vec::new(),
             side: None,
             samples: [None, None, None],
             spare: Vec::new(),
@@ -532,7 +540,8 @@ impl FilterPass {
             return Err(Error::Limit("maxComputeWorkGroupCount"));
         }
         let start = Instant::now();
-        let input = Input::new(frame, sub_pus, layouts);
+        let memory = std::mem::take(&mut self.unit_memory);
+        let input = Input::new(frame, sub_pus, layouts, memory);
         self.times.prepare = start.elapsed();
 
         let start = Instant::now();
@@ -544,6 +553,7 @@ impl FilterPass {
         units.write(0, &input.units);
         let side = Buffer::reserve(&mut self.side, context, input.side.len(), upload)?;
         side.write(0, &input.side);
+        self.unit_memory = input.units;
         let uses = [input_use, MemoryUse::Device, MemoryUse::Device];
         let mut raw =
             [self.frame.raw, units.raw, side.raw, side.raw, side.raw, side.raw, self.tables.raw];

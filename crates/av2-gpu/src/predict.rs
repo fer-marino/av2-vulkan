@@ -180,6 +180,8 @@ struct Dependencies {
     lists: Vec<u32>,
     /// What the next blocks read around them.
     around: Vec<u32>,
+    /// Whether several blocks can write the same area.
+    rewrites: bool,
 }
 
 /// Adds the blocks that wrote a rectangle of `units` to those in `list` from `start` on.
@@ -195,10 +197,12 @@ fn find_writers(
     for row in (y..y + h).filter(|row| row * stride + end <= units.len()) {
         let mut previous = 0;
         for &writer in &units[row * stride + x..row * stride + end] {
-            if writer != previous && writer != 0 && !list[start..].contains(&(writer - 1)) {
-                list.push(writer - 1);
+            if writer != previous {
+                previous = writer;
+                if writer != 0 && !list[start..].contains(&(writer - 1)) {
+                    list.push(writer - 1);
+                }
             }
-            previous = writer;
         }
     }
 }
@@ -207,7 +211,7 @@ impl Dependencies {
     /// Room for blocks that end outside the frame, in units.
     const PADDING: usize = 32;
 
-    fn new(layouts: &[PlaneLayout], ss: (u32, u32)) -> Self {
+    fn new(layouts: &[PlaneLayout], ss: (u32, u32), rewrites: bool) -> Self {
         let size = |i: usize| {
             layouts.get(i).map_or((0, 0), |plane| {
                 (plane.width / 4 + Self::PADDING, plane.height / 4 + Self::PADDING)
@@ -221,6 +225,7 @@ impl Dependencies {
             ends: Vec::new(),
             lists: Vec::new(),
             around: Vec::new(),
+            rewrites,
         }
     }
 
@@ -260,7 +265,9 @@ impl Dependencies {
         let (units, stride) = (&mut self.units[plane], self.stride[plane]);
         let start = self.lists.len();
         self.lists.extend(&self.around);
-        find_writers(&mut self.lists, start, units, stride, at, size);
+        if self.rewrites {
+            find_writers(&mut self.lists, start, units, stride, at, size);
+        }
         let level = |&i: &u32| self.levels[i as usize] + 1;
         let level = self.lists[start..].iter().map(level).max().unwrap_or(0);
         self.levels.push(level);
@@ -521,7 +528,7 @@ impl PredictPass {
         let mut blocks = Blocks {
             blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
             bawps: Vec::new(),
-            dependencies: Dependencies::new(layouts, ss),
+            dependencies: Dependencies::new(layouts, ss, !blends.is_empty()),
         };
         let mut blends = blends.iter().peekable();
         let prepared = pieces.iter().flat_map(|piece| &piece.blocks);

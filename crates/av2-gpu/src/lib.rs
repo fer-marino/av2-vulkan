@@ -35,14 +35,19 @@ pub(crate) struct PlaneLayout {
 impl PlaneLayout {
     /// One plane after the other.
     fn of(planes: &[Plane]) -> Vec<Self> {
+        let sizes: Vec<_> = planes.iter().map(|plane| (plane.width, plane.height)).collect();
+        Self::for_sizes(&sizes)
+    }
+
+    /// The layouts of planes with these widths and heights.
+    fn for_sizes(sizes: &[(usize, usize)]) -> Vec<Self> {
         let mut offset = 0;
-        let layout = |plane: &Plane| {
-            let len = plane.data.len();
+        let layout = |&(width, height): &(usize, usize)| {
+            let (stride, len) = Plane::storage(width, height);
             offset += len;
-            let &Plane { width, height, stride, .. } = plane;
             Self { width, height, stride, offset: offset - len, len }
         };
-        planes.iter().map(layout).collect()
+        sizes.iter().map(layout).collect()
     }
 
     /// `Plane` in the prediction shaders.

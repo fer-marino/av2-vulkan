@@ -14,8 +14,14 @@ impl Plane {
     const PADDING: usize = 64;
 
     pub fn new(width: usize, height: usize) -> Self {
+        let (stride, len) = Self::storage(width, height);
+        Self { width, height, stride, data: vec![0; len] }
+    }
+
+    /// The stride and the number of samples that a plane of this size stores.
+    pub fn storage(width: usize, height: usize) -> (usize, usize) {
         let stride = (width + Self::PADDING).next_multiple_of(64);
-        Self { width, height, stride, data: vec![0; stride * (height + Self::PADDING)] }
+        (stride, stride * (height + Self::PADDING))
     }
 
     #[inline]
