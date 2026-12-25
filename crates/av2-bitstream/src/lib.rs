@@ -9,6 +9,7 @@ mod block;
 mod cdfs;
 mod frame;
 mod inter_header;
+mod motion;
 mod obu;
 mod sequence;
 mod stream;
@@ -22,8 +23,11 @@ pub use block::*;
 pub use cdfs::Cdfs;
 pub use frame::*;
 pub use inter_header::*;
+pub use motion::*;
 pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
-pub use sequence::{ChromaFormat, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize};
+pub use sequence::{
+    ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
+};
 pub use stream::{CodedFrame, Event, StreamParser};
 pub use tile::TileInfo;
 

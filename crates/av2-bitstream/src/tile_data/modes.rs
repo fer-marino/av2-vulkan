@@ -119,6 +119,16 @@ impl TileParser<'_> {
             set_sizes(&mut self.above_sizes[1], c, size.w4(), size);
             set_sizes(&mut self.left_sizes[1], r, size.h4(), size);
         }
+        if b.inter.interintra_mode.is_some() {
+            let size = (size.width(), size.height());
+            b.inter.intra_corners[0] = self.corners(0, (r, c), size);
+            if has_chroma && self.planes > 1 {
+                let (ss, size) = (self.ss, self.chroma_size);
+                let at = (self.chroma_row >> ss.1, self.chroma_col >> ss.0);
+                let size = (size.width() >> ss.0, size.height() >> ss.1);
+                b.inter.intra_corners[1] = self.corners(1, at, size);
+            }
+        }
         b.first_tx = to_index(self.out.tx_blocks.len())?;
         self.out.blocks.push(b.clone());
         self.residual(&b, index)

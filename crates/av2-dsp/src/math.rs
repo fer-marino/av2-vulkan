@@ -32,7 +32,7 @@ const DIV_LUT: [i32; 129] = {
 };
 
 /// `v` without its leading one, scaled to DIV_LUT_BITS.
-fn mantissa(v: u32) -> i32 {
+fn mantissa(v: u64) -> i32 {
     let (n, rest) = (v.ilog2(), v - (1 << v.ilog2()));
     (if n > DIV_LUT_BITS {
         (rest + (1 << (n - DIV_LUT_BITS) >> 1)) >> (n - DIV_LUT_BITS)
@@ -43,6 +43,10 @@ fn mantissa(v: u32) -> i32 {
 
 /// The resolve divisor process, section 7.13.3.22: `(shift, factor)` for `d` > 0.
 pub fn resolve_divisor(d: u32) -> (u32, i32) {
+    resolve_divisor64(d.into())
+}
+
+pub fn resolve_divisor64(d: u64) -> (u32, i32) {
     (d.ilog2() + DIV_LUT_PREC_BITS, DIV_LUT[mantissa(d) as usize])
 }
 
@@ -62,7 +66,8 @@ pub fn resolve_division(n: i32, d: u32, shift: i32) -> i32 {
         0
     } else if shift0 >= 0 {
         // fN keeps the leading one.
-        (DIV_LUT[mantissa(d) as usize] * (mantissa(abs) + (1 << DIV_LUT_BITS))) >> shift0
+        (DIV_LUT[mantissa(d.into()) as usize] * (mantissa(abs.into()) + (1 << DIV_LUT_BITS)))
+            >> shift0
     } else {
         max
     };

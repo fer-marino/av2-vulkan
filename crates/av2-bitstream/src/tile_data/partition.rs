@@ -105,8 +105,8 @@ impl TileParser<'_> {
         {
             let ctx = match w * h {
                 ..=128 => 0,
-                ..=512 => 1,
-                ..=1024 => 2,
+                129..=512 => 1,
+                513..=1024 => 2,
                 _ => 3,
             };
             intra_region = !self.sym.flag(&mut self.cdf.region_type[ctx]);

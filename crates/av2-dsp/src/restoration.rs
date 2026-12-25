@@ -208,11 +208,20 @@ impl Classifier {
     }
 }
 
+/// Which set of tables the guided detail filter uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdfTables {
+    /// refDstIdx
+    pub reference: usize,
+    /// qpIdx
+    pub qp: usize,
+}
+
 /// The guided detail filter of intra frames for one 4x4 block, added to `out`.
 pub fn gdf(
     source: &Padded,
     (x, y): (isize, isize),
-    qp_index: usize,
+    tables: GdfTables,
     pixel_scale: i32,
     bit_depth: u32,
     out: &mut [u16],
@@ -241,10 +250,13 @@ pub fn gdf(
     ];
     /// (row, column) for vertical, horizontal and the two diagonals.
     const GRADIENTS: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (-1, 1)];
-    // Values for refDstIdx equal to 0.
-    const SCALE: i32 = 8;
-    let (alphas, biases) = (&GDF_ALPHA[0][qp_index], &GDF_BIAS[0][qp_index]);
-    let weights = &GDF_WEIGHT[0][qp_index];
+    let GdfTables { reference, qp } = tables;
+    let (alphas, biases) = (&GDF_ALPHA[reference][qp], &GDF_BIAS[reference][qp]);
+    let weights = &GDF_WEIGHT[reference][qp];
+    let (scale, errors) = match reference.checked_sub(1) {
+        None => (8, &GDF_INTRA_ERROR[qp][..]),
+        Some(i) => (5, &GDF_INTER_ERROR[i][qp][..]),
+    };
     let max = (1 << bit_depth) - 1;
     for (block_y, block_x) in [(0, 0), (0, 2), (2, 0), (2, 2)] {
         let sums = GRADIENTS.map(|(dy, dx)| {
@@ -281,10 +293,10 @@ pub fn gdf(
             }
             let mut position = 0;
             for (sum, bias) in index.into_iter().zip(biases) {
-                let v = round2_signed(i64::from((sum + i32::from(*bias)) * SCALE), 15) as i32;
-                position = position * SCALE * 2 + v.clamp(-SCALE, SCALE - 1) + SCALE;
+                let v = round2_signed(i64::from((sum + i32::from(*bias)) * scale), 15) as i32;
+                position = position * scale * 2 + v.clamp(-scale, scale - 1) + scale;
             }
-            let error = i32::from(GDF_INTRA_ERROR[qp_index][position as usize]) * pixel_scale;
+            let error = i32::from(errors[position as usize]) * pixel_scale;
             let error = round2_signed(error.into(), 12 - bit_depth) as i32;
             let sample = &mut out[row as usize * stride + col as usize];
             *sample = (i32::from(*sample) + error).clamp(0, max) as u16;

@@ -43,6 +43,14 @@ impl SuperblockSize {
     }
 }
 
+/// Whether motion vector candidates are sorted by weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrlReorder {
+    Disabled,
+    Constrained,
+    Always,
+}
+
 /// enable_opfl_refine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpflRefine {
@@ -119,7 +127,7 @@ pub struct SequenceHeader {
     pub order_hint_bits: u32,
     pub enable_refmvbank: bool,
     /// 0 disabled, 1 constrained, 2 always.
-    pub drl_reorder: u8,
+    pub drl_reorder: DrlReorder,
     pub explicit_ref_frame_map: bool,
     pub num_ref_frames: u8,
     pub long_term_frame_id_bits: u32,
@@ -325,11 +333,11 @@ impl SequenceHeader {
         }
         let enable_refmvbank = r.flag()?;
         let drl_reorder = if r.flag()? {
-            0
+            DrlReorder::Disabled
         } else if r.flag()? {
-            1
+            DrlReorder::Constrained
         } else {
-            2
+            DrlReorder::Always
         };
         let mut explicit_ref_frame_map = false;
         let mut num_ref_frames = 2;

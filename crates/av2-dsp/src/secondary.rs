@@ -48,7 +48,7 @@ const SCAN_8X8: [u8; 64] = [
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Which secondary transform an intra block uses.
+/// Which secondary transform a block uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Secondary {
     /// sec_tx_type, 1 to 3.
@@ -59,6 +59,13 @@ pub struct Secondary {
     pub adst: bool,
     /// YMode after the wide angle mapping.
     pub mode: u8,
+}
+
+impl Secondary {
+    /// For inter blocks, which always use the first kernel.
+    pub fn inter(kind: u8) -> Self {
+        Self { kind, set: 2, adst: false, mode: mode::DC }
+    }
 }
 
 /// Applies the secondary transform to coefficients in coded_dims().

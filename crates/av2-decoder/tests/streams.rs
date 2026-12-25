@@ -1,4 +1,4 @@
-//! Decodes key frames made with the AVM v1.0.0 encoder. The expected hashes are
+//! Decodes streams made with the AVM v1.0.0 encoder. The expected hashes are
 //! those of the output of the AVM decoder, see tools/README.md.
 use av2_bitstream::{ObuIter, Result};
 use av2_decoder::Decoder;
@@ -22,25 +22,36 @@ fn decode(stream: &[u8]) -> Result<u64> {
     }))
 }
 
-#[test]
-fn matches_the_reference_decoder() {
-    let reference = std::fs::read_to_string(data("reference.txt")).unwrap();
-    let mut wrong = Vec::new();
-    for line in reference.lines() {
+/// The streams in a directory with their names and the expected hashes.
+fn streams(dir: &str) -> Vec<(String, u64, Vec<u8>)> {
+    let reference = std::fs::read_to_string(data(dir).join("reference.txt")).unwrap();
+    let read = |line: &str| {
         let (name, hash) = line.split_once(' ').unwrap();
-        let stream = std::fs::read(data(&format!("{name}.obu"))).unwrap();
-        let result = decode(&stream);
-        if result != Ok(u64::from_str_radix(hash, 16).unwrap()) {
-            wrong.push((name, result));
-        }
-    }
+        let stream = std::fs::read(data(dir).join(format!("{name}.obu"))).unwrap();
+        (name.to_string(), u64::from_str_radix(hash, 16).unwrap(), stream)
+    };
+    reference.lines().map(read).collect()
+}
+
+fn compare(dir: &str) {
+    let results = streams(dir).into_iter().map(|(name, hash, data)| (name, hash, decode(&data)));
+    let wrong: Vec<_> = results.filter(|(_, hash, result)| *result != Ok(*hash)).collect();
     assert!(wrong.is_empty(), "{wrong:x?}");
+}
+
+#[test]
+fn key_frames_match_the_reference_decoder() {
+    compare("");
+}
+
+#[test]
+fn inter_frames_match_the_reference_decoder() {
+    compare("inter");
 }
 
 /// Damaged streams may give an error or a wrong picture, but must not panic.
 #[test]
 fn damaged_streams_do_not_panic() {
-    let reference = std::fs::read_to_string(data("reference.txt")).unwrap();
     let mut seed = 1u32;
     let mut random = |end: usize| {
         seed ^= seed << 13;
@@ -48,9 +59,7 @@ fn damaged_streams_do_not_panic() {
         seed ^= seed << 5;
         seed as usize % end
     };
-    for line in reference.lines() {
-        let name = line.split_once(' ').unwrap().0;
-        let stream = std::fs::read(data(&format!("{name}.obu"))).unwrap();
+    for (_, _, stream) in streams("").into_iter().chain(streams("inter")) {
         for round in 0..ROUNDS {
             let mut damaged = stream.clone();
             for _ in 0..1 + round % 3 {

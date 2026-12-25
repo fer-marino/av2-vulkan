@@ -29,10 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut stages = Vec::new();
     let mut start = Instant::now();
-    let frame = reconstruct(&coded, &mut |stage, _| {
+    let decoded = reconstruct(&coded, &[], &mut |stage, _| {
         stages.push((stage, start.elapsed()));
         start = Instant::now();
-    });
+    })?;
 
     let context = Context::new()?;
     let mut pass = FramePass::new(&context)?;
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let planes = pass.run(&coded, Stage::Restoration)?;
         results.push((start.elapsed(), pass.times()));
-        for (i, (actual, expected)) in planes.iter().zip(&frame.planes).enumerate() {
+        for (i, (actual, expected)) in planes.iter().zip(&decoded.picture.planes).enumerate() {
             if let Some(y) = (0..actual.height).find(|&y| actual.row(y) != expected.row(y)) {
                 return Err(format!("plane {i} differs from the CPU decoder in row {y}").into());
             }
@@ -58,9 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}, {}x{}, {} bit",
         context.device_name(),
-        frame.width,
-        frame.height,
-        frame.bit_depth
+        decoded.picture.width,
+        decoded.picture.height,
+        decoded.picture.bit_depth
     );
     println!("all {} results match the CPU decoder", runs + 1);
     let blocks = coded.parsed.tx_blocks.len();

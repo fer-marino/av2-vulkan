@@ -9,6 +9,7 @@ pub mod ccso;
 pub mod cdef;
 pub mod cfl;
 pub mod deblock;
+pub mod inter;
 pub mod intra;
 pub mod math;
 pub mod plane;

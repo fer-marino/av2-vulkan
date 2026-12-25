@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         write_frames(&mut output, &frames)?;
     }
-    write_frames(&mut output, &decoder.finish())?;
+    write_frames(&mut output, &decoder.finish()?)?;
     Ok(())
 }
 

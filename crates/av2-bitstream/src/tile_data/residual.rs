@@ -103,7 +103,7 @@ impl TileParser<'_> {
     ) -> Result<()> {
         let have_left = c > usize::from(b.mi_col) || c > self.col_start;
         let have_above = r > usize::from(b.mi_row) || r > self.row_start;
-        let corners = if tx.middle { (0, 0) } else { self.corners(0, (r, c), tx.size) };
+        let corners = if tx.middle { (0, 0) } else { self.corners(0, (r, c), tx.size.dims()) };
         let residual =
             if b.skip { Residual::default() } else { self.coeffs(b, 0, (r, c), tx.size)? };
         // Inter blocks are predicted as a whole.
@@ -223,7 +223,7 @@ impl TileParser<'_> {
         (base_r, base_c): (usize, usize),
         size: TxSize,
     ) {
-        let (above_right, below_left) = self.corners(plane, (r, c), size);
+        let (above_right, below_left) = self.corners(plane, (r, c), size.dims());
         let [u, v] = self.saved.planes;
         let own = self.saved.planes[plane - 1];
         let cctx_type = self.saved.cctx_type;
@@ -265,9 +265,14 @@ impl TileParser<'_> {
     }
 
     /// count_top_right_avail() and count_bottom_left_avail()
-    fn corners(&self, plane: usize, at: (usize, usize), size: TxSize) -> (u8, u8) {
+    pub(super) fn corners(
+        &self,
+        plane: usize,
+        at: (usize, usize),
+        (w, h): (usize, usize),
+    ) -> (u8, u8) {
         let (y, x) = self.in_superblock(plane, at);
-        let (w, h) = ((size.dims().0 / 4) as isize, (size.dims().1 / 4) as isize);
+        let (w, h) = ((w / 4) as isize, (h / 4) as isize);
         let flags = &self.decoded[plane];
         let right = (0..w).take_while(|i| flags.get(y - 1, x + w + i)).count();
         let below = (0..h).take_while(|i| flags.get(y + h + i, x - 1)).count();

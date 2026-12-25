@@ -14,7 +14,8 @@ fn frames_match_the_cpu_decoder() {
     let frames = frames();
     for (name, coded) in &frames {
         let mut stages = Vec::new();
-        reconstruct(coded, &mut |stage, planes| stages.push((stage, planes.to_vec())));
+        reconstruct(coded, &[], &mut |stage, planes| stages.push((stage, planes.to_vec())))
+            .unwrap();
         for (stage, expected) in &stages {
             if matches!(stage, Stage::Reconstruction | Stage::Restoration) {
                 let planes = pass.run(coded, *stage).unwrap();

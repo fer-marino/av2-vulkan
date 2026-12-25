@@ -181,6 +181,9 @@ pub struct InterBlock {
     pub warp_delta: Option<[i32; 4]>,
     pub bawp: Option<Bawp>,
     pub interintra_mode: Option<u8>,
+    /// Available 4x4 units above right and below left of the luma and the chroma block,
+    /// if there is an interintra_mode.
+    pub intra_corners: [(u8, u8); 2],
     pub compound_type: CompoundType,
 }
 
@@ -208,6 +211,7 @@ impl InterBlock {
             warp_delta: None,
             bawp: None,
             interintra_mode: None,
+            intra_corners: [(0, 0); 2],
             compound_type: CompoundType::Average,
         }
     }

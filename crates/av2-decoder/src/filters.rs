@@ -1,7 +1,8 @@
 //! The in-loop filters, sections 7.17 to 7.20.
+use crate::inter::{SubPu, SubPus};
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;
-use av2_dsp::restoration::{self, Classifier, Padded};
+use av2_dsp::restoration::{self, Classifier, GdfTables, Padded};
 use av2_dsp::transform::TxSize;
 use av2_dsp::{ccso, cdef, deblock};
 use std::ops::Range;
@@ -11,6 +12,7 @@ pub struct Filters<'a> {
     pub seq: &'a SequenceHeader,
     pub h: &'a FrameHeader,
     pub parsed: &'a ParsedFrame,
+    pub sub_pus: &'a SubPus,
 }
 
 impl Filters<'_> {
@@ -93,11 +95,39 @@ impl Filters<'_> {
             if vertical { (row, col - (1 << ss_x)) } else { (row - (1 << ss_y), col) };
         let info = |row: usize, col: usize| self.parsed.tx_map[plane].at(row >> ss_y, col >> ss_x);
         let (q, p) = (info(row, col), info(previous_row, previous_col));
-        if (q.mi_row, q.mi_col) == (p.mi_row, p.mi_col) {
+        let tx_edge = (q.mi_row, q.mi_col) != (p.mi_row, p.mi_col);
+        let sub_pus = self.h.inter.as_ref().is_some_and(|i| i.allow_df_sub_pu);
+        if !tx_edge && !sub_pus {
             return None;
         }
         let (block_q, block_p) =
             (self.block(plane, row, col), self.block(plane, previous_row, previous_col));
+        let length = |(w, h)| if vertical { w } else { h };
+        let tx_length = |index: u8| length(TxSize::from_index(index.into()).unwrap().dims());
+        let (mut size_q, mut size_p) = (tx_length(q.size), tx_length(p.size));
+        let mut sub_pu_edge = false;
+        if sub_pus {
+            let sub_q = self.sub_pu(plane, block_q, row, col);
+            let sub_p = self.sub_pu(plane, block_p, previous_row, previous_col);
+            if (sub_q.row, sub_q.col) != (sub_p.row, sub_p.col) {
+                let length = |s: &SubPu| usize::from(if vertical { s.w } else { s.h });
+                (size_q, sub_pu_edge) = sub_pu_length(size_q, length(&sub_q), tx_edge);
+                (size_p, _) = sub_pu_length(size_p, length(&sub_p), tx_edge);
+            }
+        }
+        let start = match (plane > 0, vertical) {
+            (false, true) => block_q.mi_col,
+            (false, false) => block_q.mi_row,
+            (true, true) => block_q.chroma_mi_col,
+            (true, false) => block_q.chroma_mi_row,
+        };
+        let block_edge = usize::from(start) == position;
+        sub_pu_edge &= !block_edge;
+        // Chroma of a separate partition tree has no skip flag.
+        let skip = block_q.skip && block_q.is_inter && block_q.has_luma;
+        if !tx_edge && !sub_pu_edge || !block_edge && skip && !sub_pu_edge {
+            return None;
+        }
         if block_q.lossless && block_p.lossless {
             return None;
         }
@@ -108,15 +138,7 @@ impl Filters<'_> {
         }
         let combine = |a: i32, b: i32| if a != 0 && b != 0 { (a + b + 1) >> 1 } else { a.max(b) };
 
-        let length = |index: u8| {
-            let (w, h) = TxSize::from_index(index.into()).unwrap().dims();
-            if vertical {
-                w
-            } else {
-                h
-            }
-        };
-        let mut size = length(q.size).min(length(p.size));
+        let mut size = size_q.min(size_p);
         // Long filters do not reach over the end of the frame.
         let reach = if plane == 0 { 16 } else { 8 };
         let (x, y) = ((col * 4) >> ss_x, (row * 4) >> ss_y);
@@ -124,6 +146,7 @@ impl Filters<'_> {
         if left < reach {
             size = size.min(reach);
         }
+        let weaker = if tx_edge { 0 } else { 3 };
         let superblock_edge = if vertical { tile_edge } else { row.is_multiple_of(16) };
         let (max_width_p, max_width_q) = deblock::max_widths(size, plane > 0, superblock_edge);
         let steps = (1, samples.stride);
@@ -134,10 +157,25 @@ impl Filters<'_> {
             along,
             max_width_p,
             max_width_q,
-            q_threshold: combine(q_q, q_p),
-            side_threshold: combine(side_q, side_p),
+            q_threshold: combine(q_q, q_p) >> weaker,
+            side_threshold: combine(side_q, side_p) >> weaker,
             lossless_p: block_p.lossless,
             lossless_q: block_q.lossless,
+        })
+    }
+
+    /// SubPuSize with its position, by default the whole block.
+    fn sub_pu(&self, plane: usize, b: &Block, row: usize, col: usize) -> SubPu {
+        let own = |grids: &[Grid<Option<SubPu>>; 2]| grids[usize::from(plane > 0)].at(row, col);
+        self.sub_pus.as_ref().and_then(own).unwrap_or_else(|| {
+            let (row, col, size) = if plane > 0 {
+                (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
+            } else {
+                (b.mi_row, b.mi_col, b.size)
+            };
+            // Max_Tx_Size_Rect
+            let limit = |n: usize| n.min(64) as u8;
+            SubPu { row, col, w: limit(size.width()), h: limit(size.height()) }
         })
     }
 
@@ -322,6 +360,38 @@ impl Filters<'_> {
     }
 }
 
+/// Chooses the tables of the guided detail filter; see section 7.20.1.
+pub fn gdf_tables(h: &FrameHeader, gdf: &GdfParams, bit_depth: u32) -> GdfTables {
+    let base = if h.inter.is_some() { 110 } else { 85 };
+    let diff = h.quant.base_q_idx - base - 24 * (bit_depth as i32 - 8);
+    let qp = ((diff - 37) / 25).clamp(0, 2) as usize + usize::from(gdf.pic_qc_idx);
+    let reference = h.inter.as_ref().map_or(0, |inter| {
+        let distances = &inter.frame_distance[..inter.num_refs().min(2)];
+        match distances.iter().map(|d| d.abs()).max().unwrap_or(0) {
+            1 => 1,
+            2 => 2,
+            3..=5 => 3,
+            6..=10 => 4,
+            _ => 5,
+        }
+    });
+    GdfTables { reference, qp }
+}
+
+/// filt_max_size(): the transform length to use at the edge of a part of a block that
+/// was predicted on its own, and whether it counts as an edge.
+fn sub_pu_length(tx: usize, sub_pu: usize, tx_edge: bool) -> (usize, bool) {
+    if tx < sub_pu {
+        (tx, false)
+    } else if !tx_edge && tx == 8 {
+        (4, true)
+    } else if !tx_edge && tx == 16 && sub_pu == 16 {
+        (8, true)
+    } else {
+        (sub_pu, true)
+    }
+}
+
 /// A stripe of 64 luma rows, less at the start and end of a tile.
 struct Stripe<'a> {
     filters: &'a Filters<'a>,
@@ -374,7 +444,7 @@ impl Stripe<'_> {
     }
 
     fn restore(&self, plane: usize, out: &mut Plane) {
-        let Filters { seq, h, parsed } = *self.filters;
+        let Filters { h, parsed, .. } = *self.filters;
         let bit_depth = self.filters.bit_depth();
         let (ss_x, ss_y) = self.filters.subsampling(plane);
         let lr = &h.lr[plane];
@@ -455,13 +525,11 @@ impl Stripe<'_> {
                     if gdf.per_block && !parsed.gdf_blocks.at(stripe_row / block, col / block) {
                         continue;
                     }
-                    let diff = h.quant.base_q_idx - 85 - 24 * (i32::from(seq.bit_depth) - 8);
-                    let index = ((diff - 37) / 25).clamp(0, 2) as usize;
                     let stride = out.stride;
                     restoration::gdf(
                         &source,
                         position,
-                        index + usize::from(gdf.pic_qc_idx),
+                        gdf_tables(h, gdf, bit_depth),
                         gdf.pix_scale,
                         bit_depth,
                         out.block_mut(x0, y0),

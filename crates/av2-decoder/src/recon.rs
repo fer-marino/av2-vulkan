@@ -2,12 +2,15 @@
 //!
 //! [`Reconstruction`] turns parsed blocks into the inputs of the sample processes.
 //! The GPU decoder uses it too.
+use crate::inter::{InterPredictor, SubPus};
+use crate::Frame;
 use av2_bitstream::*;
 use av2_dsp::cfl::{self, Alpha};
 use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{self, TxKind};
+use std::sync::Arc;
 
 // Values of PlaneTxType.
 const ADST_ADST: u8 = 3;
@@ -53,19 +56,42 @@ pub struct Reconstruction<'a> {
     sb_log2: u32,
 }
 
-/// Reconstructs all blocks, without the in-loop filters.
+/// Reconstructs all blocks, without the in-loop filters. `refs` are the reference
+/// frames in the order of `ref_frame_idx`.
 pub(crate) fn reconstruct(
-    seq: &SequenceHeader,
-    h: &FrameHeader,
-    parsed: &ParsedFrame,
-) -> Vec<Plane> {
-    let r = Reconstruction::new(seq, h, parsed);
+    frame: &CodedFrame,
+    motion: &FrameMotion,
+    refs: &[Option<Arc<Frame>>],
+) -> (Vec<Plane>, SavedMotion, SubPus) {
+    let r = Reconstruction::new(&frame.sequence, &frame.header, &frame.parsed);
     let mut planes: Vec<_> = r.plane_sizes().into_iter().map(|(w, h)| Plane::new(w, h)).collect();
-    for tx in &parsed.tx_blocks {
-        r.predict(&mut planes, tx);
-        r.add_residual(&mut planes[usize::from(tx.plane)], tx);
+    let parsed = &frame.parsed;
+    let header = frame.header.inter.as_ref();
+    let mut inter = header.map(|header| InterPredictor::new(frame, header, motion, refs));
+    match &mut inter {
+        Some(inter) if inter.is_tip_output() => inter.build_tip(&mut planes),
+        _ => {}
     }
-    planes
+    let mut tx_blocks = parsed.tx_blocks.iter().peekable();
+    for (index, block) in parsed.blocks.iter().enumerate() {
+        if let Some(inter) = &mut inter {
+            inter.start_block(block);
+            if block.is_inter {
+                inter.predict_block(&mut planes, index);
+            }
+        }
+        while let Some(tx) = tx_blocks.next_if(|tx| tx.block as usize == index) {
+            if !block.is_inter {
+                r.predict(&mut planes, tx);
+            }
+            r.add_residual(&mut planes[usize::from(tx.plane)], tx);
+        }
+    }
+    let Some(inter) = inter else {
+        return (planes, save_motion(frame, motion, |_, _| [[0; 2]; 2]), None);
+    };
+    let saved = save_motion(frame, motion, |row, col| inter.refined.at(row / 2, col / 2));
+    (planes, saved, Some(inter.sub_pus))
 }
 
 impl<'a> Reconstruction<'a> {
@@ -241,11 +267,16 @@ impl<'a> Reconstruction<'a> {
                 mode::wide_angle(b.y_mode, tx.size.dims(), angle + delta).0
             });
             let adst = tx.tx_type == ADST_ADST;
-            let secondary = Secondary { kind: tx.sec_tx_type, set: tx.stx_set, adst, mode };
+            let secondary = if b.is_inter {
+                Secondary::inter(tx.sec_tx_type)
+            } else {
+                Secondary { kind: tx.sec_tx_type, set: tx.stx_set, adst, mode }
+            };
             secondary::inverse(tx.size, &secondary, bit_depth, &mut coefs);
         }
         if !b.lossless {
-            let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, false)
+            let ddt = self.seq.enable_inter_ddt && b.is_inter;
+            let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, ddt)
                 .expect("the parser only returns valid transform types");
             return Some(Residual::Transform(kind, coefs));
         }
