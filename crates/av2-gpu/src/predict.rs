@@ -188,6 +188,9 @@ impl Block {
 struct Writers {
     units: [Vec<u32>; 3],
     stride: [usize; 3],
+    /// The first column and row, in units, after each block. Empty if blocks can write the
+    /// same samples as others.
+    ends: Vec<(u16, u16)>,
     ss: (u32, u32),
 }
 
@@ -218,6 +221,7 @@ impl Writers {
         Self {
             units: std::array::from_fn(|i| vec![0; size(i).0 * size(i).1]),
             stride: std::array::from_fn(|i| size(i).0),
+            ends: Vec::new(),
             ss,
         }
     }
@@ -233,16 +237,22 @@ impl Writers {
     ) {
         let (units, stride) = (&self.units[plane], self.stride[plane]);
         let end = (x + w).min(stride);
-        for row in (y..y + h).filter(|row| row * stride + end <= units.len()) {
-            let mut previous = 0;
-            for &writer in &units[row * stride + x..row * stride + end] {
-                if writer != previous {
-                    previous = writer;
-                    if writer != 0 && writer <= limit && !list[start..].contains(&(writer - 1)) {
-                        list.push(writer - 1);
-                    }
+        let mut row = y;
+        while row < y + h && row * stride + end <= units.len() {
+            // Units of the same block give the same result, so they can be skipped.
+            let (mut column, mut next_row) = (x, usize::MAX);
+            while column < end {
+                let writer = units[row * stride + column];
+                let block = (writer as usize).wrapping_sub(1);
+                let (right, below) =
+                    self.ends.get(block).map_or((0, 0), |&(x, y)| (x.into(), y.into()));
+                column = right.max(column + 1);
+                next_row = next_row.min(below);
+                if writer != 0 && writer <= limit && !list[start..].contains(&(writer - 1)) {
+                    list.push(writer - 1);
                 }
             }
+            row = next_row.clamp(row + 1, y + h);
         }
     }
 
@@ -348,6 +358,8 @@ impl Dependencies {
             for (tx, _) in txs.iter().zip(&piece.blocks).filter(|(_, block)| block.is_some()) {
                 let (at, size) = ((tx.x.into(), tx.y.into()), tx.size.dims());
                 self.writers.write(index, tx.plane.into(), at, size);
+                let end = ((at.0 + size.0) / 4, (at.1 + size.1) / 4);
+                self.writers.ends.push((end.0 as u16, end.1 as u16));
                 index += 1;
             }
         }
