@@ -4,6 +4,7 @@ use crate::tables::lookup::*;
 use crate::{FrameHeader, InterHeader, SequenceHeader};
 pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
+use std::ops::Range;
 
 /// MiSize, in the order of the specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -369,6 +370,18 @@ impl<T: Copy> Grid<T> {
         self.data[row * self.cols + col] = value;
     }
 
+    /// Copies an area, clipped to the array, from an array with the same size.
+    fn copy(&mut self, from: &Self, [rows, cols]: [Range<usize>; 2], change: impl Fn(T) -> T) {
+        let cols = cols.start.min(self.cols)..cols.end.min(self.cols);
+        for row in rows.start..rows.end.min(self.rows) {
+            let start = row * self.cols;
+            let (to, from) = (&mut self.data[start..], &from.data[start..]);
+            for (to, &from) in to[cols.clone()].iter_mut().zip(&from[cols.clone()]) {
+                *to = change(from);
+            }
+        }
+    }
+
     /// Fills a rectangle, clipped to the array.
     pub fn fill(&mut self, (row, col): (usize, usize), (h, w): (usize, usize), value: T) {
         let end = (col + w).min(self.cols);
@@ -378,6 +391,33 @@ impl<T: Copy> Grid<T> {
             }
         }
     }
+}
+
+/// Lengths of the lists of a [`ParsedFrame`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ListEnds {
+    blocks: usize,
+    tx_blocks: usize,
+    coefs: usize,
+    color_maps: usize,
+}
+
+/// Size of the blocks of [`ParsedFrame::ccso_blocks`] in 4x4 luma units.
+fn ccso_unit(h: &FrameHeader) -> usize {
+    1 << (h.ccso_luma_size_log2.max(6) - 2)
+}
+
+/// Size of the blocks of [`ParsedFrame::gdf_blocks`] in 4x4 luma units.
+fn gdf_unit(h: &FrameHeader) -> usize {
+    h.gdf.as_ref().map_or(32, |gdf| gdf.block_size as usize / 4)
+}
+
+/// The rows or columns of restoration units in a tile, which spans `tile` in 4x4 luma
+/// units. `unit` is the size of a restoration unit in samples of the plane.
+pub(crate) fn lr_units(tile: &Range<usize>, ss: u32, unit: usize) -> Range<usize> {
+    let count = ((((tile.end - tile.start) * 4) >> ss) + unit / 2) / unit;
+    let first = ((tile.start * 4) >> ss) / unit;
+    first..first + count.max(1)
 }
 
 /// Everything that reconstruction and filtering need from the tile data.
@@ -410,16 +450,80 @@ impl ParsedFrame {
         Grid { cols: map.cols, rows: map.rows, data }
     }
 
+    /// Moves the contents of a tile from `other`, which has the same size. `bounds` are the
+    /// rows and columns of the tile in 4x4 units. `tile` lists where its part of each
+    /// list in `other` starts and ends.
+    pub(crate) fn add_tile(
+        &mut self,
+        (seq, h): (&SequenceHeader, &FrameHeader),
+        other: &Self,
+        [rows, cols]: [Range<usize>; 2],
+        tile: Range<ListEnds>,
+    ) {
+        let (from, to) = (tile.start, tile.end);
+        let base = self.list_ends();
+        // Positions in the lists move by the difference of the starts, which can be negative.
+        let shift = |position: u32, from: usize, base: usize| position - from as u32 + base as u32;
+        self.blocks.extend(other.blocks[from.blocks..to.blocks].iter().cloned().map(|mut b| {
+            b.first_tx = shift(b.first_tx, from.tx_blocks, base.tx_blocks);
+            if b.palette.size > 0 {
+                b.palette.map = shift(b.palette.map, from.color_maps, base.color_maps);
+            }
+            b
+        }));
+        self.tx_blocks.extend(other.tx_blocks[from.tx_blocks..to.tx_blocks].iter().map(|tx| {
+            let coefs = tx.coefs.map(|start| start.map(|s| shift(s, from.coefs, base.coefs)));
+            TxBlock { block: shift(tx.block, from.blocks, base.blocks), coefs, ..*tx }
+        }));
+        self.coefs.extend_from_slice(&other.coefs[from.coefs..to.coefs]);
+        self.color_maps.extend_from_slice(&other.color_maps[from.color_maps..to.color_maps]);
+
+        let area = [rows.clone(), cols.clone()];
+        for (map, other) in self.block_map.iter_mut().zip(&other.block_map) {
+            map.copy(other, area.clone(), |i| {
+                // Chroma has no blocks in monochrome frames.
+                if i as usize >= from.blocks {
+                    shift(i, from.blocks, base.blocks)
+                } else {
+                    0
+                }
+            });
+        }
+        let ss = seq.chroma_format.subsampling();
+        let units = |size: usize| {
+            [rows.clone(), cols.clone()].map(|r| r.start.div_ceil(size)..r.end.div_ceil(size))
+        };
+        for plane in 0..3 {
+            let (ss_x, ss_y) = if plane > 0 { ss } else { (0, 0) };
+            let area = [rows.start >> ss_y..rows.end >> ss_y, cols.start >> ss_x..cols.end >> ss_x];
+            self.tx_map[plane].copy(&other.tx_map[plane], area, |info| info);
+            let area = units(ccso_unit(h));
+            self.ccso_blocks[plane].copy(&other.ccso_blocks[plane], area, |on| on);
+            let unit = h.lr[plane].unit_size.max(32) as usize;
+            let area = [lr_units(&rows, ss_y, unit), lr_units(&cols, ss_x, unit)];
+            self.lr_units[plane].copy(&other.lr_units[plane], area, |unit| unit);
+        }
+        self.cdef_idx.copy(&other.cdef_idx, units(16), |index| index);
+        self.gdf_blocks.copy(&other.gdf_blocks, units(gdf_unit(h)), |on| on);
+    }
+
+    /// The current lengths of the lists.
+    pub(crate) fn list_ends(&self) -> ListEnds {
+        ListEnds {
+            blocks: self.blocks.len(),
+            tx_blocks: self.tx_blocks.len(),
+            coefs: self.coefs.len(),
+            color_maps: self.color_maps.len(),
+        }
+    }
+
     pub fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
         let (rows, cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let (ss_x, ss_y) = seq.chroma_format.subsampling();
-        let units = |size: u32| {
-            let shift = size.trailing_zeros() - 2;
-            (rows.div_ceil(1 << shift), cols.div_ceil(1 << shift))
-        };
-        let (cdef_rows, cdef_cols) = units(64);
-        let (ccso_rows, ccso_cols) = units(1 << h.ccso_luma_size_log2.max(6));
-        let (gdf_rows, gdf_cols) = units(h.gdf.as_ref().map_or(128, |g| g.block_size));
+        let units = |size: usize| (rows.div_ceil(size), cols.div_ceil(size));
+        let (cdef_rows, cdef_cols) = units(16);
+        let (ccso_rows, ccso_cols) = units(ccso_unit(h));
+        let (gdf_rows, gdf_cols) = units(gdf_unit(h));
         Self {
             blocks: Vec::new(),
             tx_blocks: Vec::new(),

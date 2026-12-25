@@ -10,7 +10,11 @@ use crate::{
     BitReader, Cdfs, Error, FrameHeader, FrameType, Obu, ObuType, ParsedFrame, RefFrame, RefSlots,
     Result, SequenceHeader, TileGroup,
 };
-use std::sync::Arc;
+use rayon::prelude::*;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 /// A frame whose symbols are decoded.
 #[derive(Clone, Debug)]
@@ -204,15 +208,14 @@ impl StreamParser {
             self.current = None;
             return Err(Error::Invalid("tile group order"));
         }
-        for tile in &group.tiles {
-            let result = parse_tile(&pending.tiles, pending.done, tile, &mut pending.frame.parsed);
-            let cdfs = match result {
-                Ok(cdfs) => cdfs,
-                Err(error) => {
-                    self.current = None;
-                    return Err(error);
-                }
-            };
+        let ends = match parse_tiles(pending, &group.tiles) {
+            Ok(ends) => ends,
+            Err(error) => {
+                self.current = None;
+                return Err(error);
+            }
+        };
+        for cdfs in ends {
             let h = &pending.frame.header;
             let needed = if seq.enable_avg_cdf && seq.avg_cdf_type {
                 pending.done < 1 << averaged_tiles_log2(h)
@@ -389,6 +392,48 @@ impl StreamParser {
             self.show(frame.id, events);
         }
     }
+}
+
+/// Parses the next tiles of a frame. Returns the CDFs at the end of each tile.
+fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>> {
+    /// Each thread needs memory for a whole frame.
+    const MAX_THREADS: usize = 8;
+    let PendingFrame { frame, tiles: cx, done, .. } = pending;
+    let (first, frame) = (*done, &mut **frame);
+    let threads = rayon::current_num_threads().min(MAX_THREADS).min(tiles.len());
+    if threads <= 1 {
+        let tiles = tiles.iter().enumerate();
+        return tiles.map(|(i, data)| parse_tile(cx, first + i, data, &mut frame.parsed)).collect();
+    }
+
+    let (seq, h) = (&*frame.sequence, &*frame.header);
+    let next = AtomicUsize::new(0);
+    // Every thread takes the next tile until none is left.
+    let parse = |_| {
+        let mut parsed = ParsedFrame::new(seq, h);
+        let mut found = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(data) = tiles.get(i) else { return Ok((parsed, found)) };
+            let start = parsed.list_ends();
+            let cdfs = parse_tile(cx, first + i, data, &mut parsed)?;
+            found.push((i, start..parsed.list_ends(), cdfs));
+        }
+    };
+    let parts: Vec<_> = (0..threads).into_par_iter().map(parse).collect::<Result<_>>()?;
+    let mut order = Vec::with_capacity(tiles.len());
+    for (parsed, found) in parts {
+        let parsed = Arc::new(parsed);
+        order.extend(found.into_iter().map(|(i, part, cdfs)| (i, part, cdfs, parsed.clone())));
+    }
+    order.sort_by_key(|(i, ..)| *i);
+    let mut ends = Vec::with_capacity(tiles.len());
+    for (i, part, cdfs, parsed) in order {
+        let bounds = h.tiles.bounds(first + i, h.mi_rows, h.mi_cols);
+        frame.parsed.add_tile((seq, h), &parsed, bounds, part);
+        ends.push(cdfs);
+    }
+    Ok(ends)
 }
 
 fn frame_ordering(frame: &RefFrame) -> (i32, u8) {

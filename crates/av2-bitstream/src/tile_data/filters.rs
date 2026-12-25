@@ -5,6 +5,7 @@ use crate::frame::{
     inverse_recenter, WIENER_NS_LUMA_COEFFS, WIENER_NS_SHORT_COEFFS, WIENER_NS_TAPS_PRESENT,
 };
 use crate::RestorationType as R;
+use std::ops::Range;
 
 impl TileParser<'_> {
     /// read_cdef() of a block that is not skipped, in units of 64x64 blocks.
@@ -90,14 +91,13 @@ impl TileParser<'_> {
             let (ss_x, ss_y) = self.subsampling(plane);
             let unit = self.h.lr[plane].unit_size as usize;
             // First unit, and the units that start in this superblock.
-            let range = |start: usize, end: usize, pos: usize, ss: u32| {
-                let units = ((((end - start) * 4) >> ss) + unit / 2) / unit;
-                let first = |pos: usize| ((pos - start) * (4 >> ss)).div_ceil(unit);
-                let offset = ((start * 4) >> ss) / unit;
-                offset + first(pos)..offset + first(pos + self.sb4).min(units.max(1))
+            let range = |tile: Range<usize>, pos: usize, ss: u32| {
+                let first = |pos: usize| ((pos - tile.start) * (4 >> ss)).div_ceil(unit);
+                let units = lr_units(&tile, ss, unit);
+                units.start + first(pos)..(units.start + first(pos + self.sb4)).min(units.end)
             };
-            let rows = range(self.row_start, self.row_end, row, ss_y);
-            let cols = range(self.col_start, self.col_end, col, ss_x);
+            let rows = range(self.row_start..self.row_end, row, ss_y);
+            let cols = range(self.col_start..self.col_end, col, ss_x);
             for unit_row in rows {
                 for unit_col in cols.clone() {
                     let lr = self.read_lr_unit(plane)?;
