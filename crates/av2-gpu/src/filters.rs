@@ -165,6 +165,10 @@ impl Input {
                     let on = !gdf.per_block || parsed.gdf_blocks.at(row / size, col / size);
                     flags |= i32::from(on) << 3;
                 }
+                if !parsed.active.at(row / 16, col / 16) {
+                    // Without CCSO, and marked for the restoration.
+                    flags = flags & 8 | 16;
+                }
                 side.push(flags);
             }
         }
@@ -302,6 +306,8 @@ struct BlockEdges {
     h: u8,
     /// Whether only the edges of the block itself are filtered.
     skip: bool,
+    /// Whether the left and top edges are filtered at all: not in copies of a reference.
+    active: bool,
 }
 
 /// Appends one word for each 4x4 unit of a plane. The bits are those of the constants
@@ -341,6 +347,7 @@ fn plane_units(
                 w: size.width().min(64) as u8,
                 h: size.height().min(64) as u8,
                 skip: b.skip && b.is_inter && b.has_luma,
+                active: parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16),
             }
         })
         .collect();
@@ -405,6 +412,9 @@ fn plane_units(
     let word = |row: usize, col: usize| {
         let q = at(row, col);
         let mut unit = q.1.word | u32::from(q.0.skip) << 10 | u32::from(tile_cols[col]) << 2;
+        if !q.1.active {
+            return unit;
+        }
         if col > 0 && (across_tiles || !tile_cols[col]) {
             let (on, size, weak) = edge(&q, &at(row, col - 1), (row, col), true);
             unit |= on | size << 3 | weak << 11;

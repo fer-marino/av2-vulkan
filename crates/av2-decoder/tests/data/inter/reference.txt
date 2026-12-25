@@ -1,6 +1,8 @@
 422_10bit f3af506d34e9be94
 422_slow 26b4f40b3de022ba
 444 0aff780bfe08d4df
+bridge f628417ea12b0e14
+bridge_422 7b11a2ed1ce52529
 coarse 4b4c8f97eb171772
 fade 4ff53a535b1a1e19
 fixed_mv_order 5ec36a9437c61648
@@ -38,5 +40,11 @@ switch_restricted_access df74b2ff8ea72e3b
 tiles 03346805b2686ac8
 tip_frames 79926ca1fd53a977
 two_frames ffa6f44d7d7b7df6
+update_10bit 4c2805398785a44a
+update_edges 7196108cce6f1508
+update_edges_ccso c5a09900e0d94f53
+update_moving deb21c6798943358
+update_still ec71b5deecfcf0a0
+update_tiles 97f1e88c638fcee6
 zoom_10bit de9555346df93952
 zoom_slow fd7a54b87c7dee46

@@ -54,8 +54,10 @@ impl MultiFrameHeaders {
         &self,
         r: &mut BitReader,
         seq_header_id: u32,
+        in_bridge_frame: bool,
     ) -> Result<Option<&MultiFrameHeader>> {
-        let (header, id) = match r.uvlc()? {
+        let index = if in_bridge_frame { 0 } else { r.uvlc()? };
+        let (header, id) = match index {
             0 => (None, r.uvlc()?),
             id => {
                 let header = self.0.get(id as usize).and_then(Option::as_ref);

@@ -9,11 +9,10 @@ sample work on the GPU. There is no player yet, and speed is still to be worked 
 
 | Part | State |
 | --- | --- |
-| Headers, symbol decoding, block parsing | done, except for user-defined quantizer matrices and the frame types listed below |
+| Headers, symbol decoding, block parsing | done, except for user-defined quantizer matrices |
 | Motion vectors | done, on the CPU |
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
-| Bridge frames, backward reference updates | not started |
 | Film grain | bit-exact with AVM, on the CPU and the GPU |
 | Encoder | not started |
 

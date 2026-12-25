@@ -102,6 +102,7 @@ impl TileParser<'_> {
             && w.max(h) <= 64
             && w.min(h) >= 8
             && matches!(partition, Horz | Vert | Horz3 | Vert3)
+            && self.superblock_active
         {
             let ctx = match w * h {
                 ..=128 => 0,
@@ -421,6 +422,9 @@ impl TileParser<'_> {
         }
         if allowed.is_power_of_two() {
             return PARTITIONS.into_iter().find(|&p| allows(p)).ok_or(Error::Invalid("partition"));
+        }
+        if !self.superblock_active {
+            return Ok(None);
         }
 
         let tree = self.tree_index();

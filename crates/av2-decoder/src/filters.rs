@@ -134,7 +134,7 @@ impl Filters<'_> {
         let vertical = pass == 0;
         let (ss_x, ss_y) = self.subsampling(plane);
         let position = if vertical { col } else { row };
-        if position == 0 {
+        if position == 0 || !self.parsed.active.at(row / 16, col / 16) {
             return None;
         }
         let (starts, shift) = if vertical {
@@ -335,6 +335,7 @@ impl Filters<'_> {
             for row in (0..self.h.mi_rows as usize).step_by(1 << ss_y) {
                 for col in (0..self.h.mi_cols as usize).step_by(1 << ss_x) {
                     if self.parsed.ccso_blocks[plane].at(row >> shift, col >> shift)
+                        && self.parsed.active.at(row / 16, col / 16)
                         && !self.block(plane, row, col).lossless
                     {
                         let at = ((row * 4) >> ss_y, (col * 4) >> ss_x);
@@ -522,8 +523,12 @@ impl Stripe<'_> {
             ((tile.start * 4) >> ss) / unit + index.min(units - 1)
         };
         for row in self.rows.clone() {
+            // The state of the whole stripe is that of its last rows.
+            let stripe_row = ((row + 2) / 16 * 16).min(tile_rows.end - 1);
             for col in tile_cols.clone() {
-                if self.filters.block(plane, row, col).lossless {
+                if self.filters.block(plane, row, col).lossless
+                    || !parsed.active.at(stripe_row / 16, col / 16)
+                {
                     continue;
                 }
                 let (x0, y0) = ((col * 4) >> ss_x, (row * 4) >> ss_y);

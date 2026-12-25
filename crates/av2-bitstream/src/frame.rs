@@ -185,7 +185,16 @@ pub struct TileGroup<'a> {
     /// Present in the first tile group of a frame.
     pub header: Option<Arc<FrameHeader>>,
     pub first_tile: usize,
-    pub tiles: Vec<&'a [u8]>,
+    pub tiles: Vec<TileData<'a>>,
+}
+
+/// The coded symbols of a tile.
+#[derive(Clone, Copy, Debug)]
+pub struct TileData<'a> {
+    pub data: &'a [u8],
+    /// BruTileActive, or true if the frame does not use backward reference updates:
+    /// whether superblocks of the tile can have own data.
+    pub active: bool,
 }
 
 impl QuantParams {
@@ -267,7 +276,8 @@ impl FrameHeader {
     /// frame_header_info() of a frame that is not an existing one.
     pub(crate) fn parse(r: &mut BitReader, cx: &HeaderContext) -> Result<Self> {
         let (seq, obu_type) = (cx.seq, cx.obu.obu_type);
-        let shared = cx.multi_frame_headers.select(r, seq.seq_header_id)?;
+        let is_bridge = obu_type == ObuType::BridgeFrame;
+        let shared = cx.multi_frame_headers.select(r, seq.seq_header_id, is_bridge)?;
         let mono = seq.chroma_format == ChromaFormat::Monochrome;
         let planes = if mono { 1 } else { 3 };
         let single = seq.single_picture_header;
@@ -276,6 +286,8 @@ impl FrameHeader {
         let switch = matches!(obu_type, ObuType::Switch | ObuType::RasFrame);
         let (mut restricted, mut long_term_ids) = (false, Vec::new());
         let mut h = Self::new(seq);
+        let bridge =
+            if is_bridge { Some(r.f(ceil_log2(seq.num_ref_frames.into()))? as u8) } else { None };
         let max_size = (seq.max_frame_width, seq.max_frame_height);
         let size = shared.and_then(|shared| shared.size).unwrap_or(max_size);
         if size.0 > max_size.0 || size.1 > max_size.1 {
@@ -299,15 +311,16 @@ impl FrameHeader {
                         .map(|_| r.f(seq.long_term_frame_id_bits))
                         .collect::<Result<_>>()?;
                 }
-            } else if tip_frame {
+            } else if tip_frame || is_bridge {
                 h.frame_type = FrameType::Inter;
             } else if matches!(obu_type, ObuType::RegularTileGroup | ObuType::LeadingTileGroup) {
                 h.frame_type = if r.flag()? { FrameType::Inter } else { FrameType::IntraOnly };
             } else {
                 return Err(Error::Unsupported("frame type"));
             }
-            h.immediate_output = obu_type != ObuType::OpenLoopKey && r.flag()?;
-            h.implicit_output = !h.immediate_output && !seq.monotonic_output_order && r.flag()?;
+            h.immediate_output = obu_type != ObuType::OpenLoopKey && !is_bridge && r.flag()?;
+            h.implicit_output =
+                !h.immediate_output && !is_bridge && !seq.monotonic_output_order && r.flag()?;
         }
         let is_inter = !h.frame_type.is_intra();
         // Intra frames never use superblocks larger than 128x128.
@@ -315,11 +328,16 @@ impl FrameHeader {
             SuperblockSize::Sb256 if !is_inter => SuperblockSize::Sb128,
             other => other,
         };
-        let size_override = switch || !single && r.flag()?;
-        let hint = r.f(seq.order_hint_bits)?;
-        h.order_hint = if restricted { hint as i32 } else { cx.order_hint(hint)? };
+        let mut size_override = switch;
+        if let Some(slot) = bridge {
+            h.order_hint = cx.slot(slot.into())?.header.order_hint;
+        } else {
+            size_override |= !switch && !single && r.flag()?;
+            let hint = r.f(seq.order_hint_bits)?;
+            h.order_hint = if restricted { hint as i32 } else { cx.order_hint(hint)? };
+        }
         let (mut signal_primary, mut primary) = (false, (None, false));
-        if is_inter && !switch {
+        if is_inter && !switch && !is_bridge {
             signal_primary = r.flag()?;
             primary.1 = !tip_frame && r.flag()?;
             if signal_primary {
@@ -327,36 +345,47 @@ impl FrameHeader {
             }
         }
         let ref_frames = u32::from(seq.num_ref_frames);
-        h.refresh_frame_flags =
-            if obu_type == ObuType::ClosedLoopKey && seq.max_mlayer_id == 0 || single {
-                ((1u64 << ref_frames) - 1) as u32
-            } else if obu_type == ObuType::RasFrame && seq.max_mlayer_id == 0 {
-                // All slots but those with the long-term references that are in use.
-                let used = |i: u32| {
-                    let slot = cx.refs[i as usize].as_ref();
-                    let id = slot.and_then(|r| r.header.long_term_id_plus_1.checked_sub(1));
-                    id.is_some_and(|id| long_term_ids.contains(&id))
-                };
-                (0..ref_frames).filter(|&i| !used(i)).fold(0, |slots, i| slots | 1 << i)
-            } else if switch {
-                r.f(ref_frames)?
-            } else if seq.enable_short_refresh_frame_flags {
-                if key || r.flag()? {
-                    1u32.checked_shl(r.f(ceil_log2(ref_frames))?).unwrap_or(0)
-                } else {
-                    0
-                }
-            } else {
-                r.f(ref_frames)?
+        // bridge_frame_overwrite_flag
+        let in_place = match bridge {
+            Some(slot) if !r.flag()? => Some(slot),
+            _ => None,
+        };
+        h.refresh_frame_flags = if let Some(slot) = in_place {
+            1 << slot
+        } else if obu_type == ObuType::ClosedLoopKey && seq.max_mlayer_id == 0 || single {
+            ((1u64 << ref_frames) - 1) as u32
+        } else if obu_type == ObuType::RasFrame && seq.max_mlayer_id == 0 {
+            // All slots but those with the long-term references that are in use.
+            let used = |i: u32| {
+                let slot = cx.refs[i as usize].as_ref();
+                let id = slot.and_then(|r| r.header.long_term_id_plus_1.checked_sub(1));
+                id.is_some_and(|id| long_term_ids.contains(&id))
             };
+            (0..ref_frames).filter(|&i| !used(i)).fold(0, |slots, i| slots | 1 << i)
+        } else if switch {
+            r.f(ref_frames)?
+        } else if seq.enable_short_refresh_frame_flags {
+            if key || r.flag()? {
+                1u32.checked_shl(r.f(ceil_log2(ref_frames))?).unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            r.f(ref_frames)?
+        };
         if is_inter {
-            h.parse_inter(r, cx, size_override, primary)?;
+            h.parse_inter(r, cx, size_override, primary, bridge)?;
         } else {
             h.parse_size(r, seq, size_override)?;
             h.parse_screen_content(r, seq)?;
         }
         if tip_frame {
             h.parse_tip_frame(r, cx, signal_primary)?;
+            return Ok(h);
+        }
+        if h.inter.as_ref().is_some_and(|inter| inter.is_copy) {
+            // For a bridge frame, no primary reference frame is as good as signalled.
+            h.parse_copied_frame(r, cx, signal_primary || is_bridge)?;
             return Ok(h);
         }
         h.disable_cdf_update = r.flag()?;
@@ -542,6 +571,22 @@ impl FrameHeader {
         }
         self.parse_film_grain(r, cx)?;
         self.coded_lossless = false;
+        self.choose_primary_ref_frame(cx, signal_primary)
+    }
+
+    /// The rest of the header of a frame that only copies a reference. The tiles do not
+    /// matter for the result, so that it always gets a single one.
+    fn parse_copied_frame(
+        &mut self,
+        r: &mut BitReader,
+        cx: &HeaderContext,
+        signal_primary: bool,
+    ) -> Result<()> {
+        let Some(inter) = &self.inter else { return Ok(()) };
+        let slot = inter.ref_frame_idx[usize::from(inter.copied_ref.unwrap_or(0))];
+        self.quant = cx.slot(slot.into())?.header.quant.clone();
+        self.coded_lossless = false;
+        self.parse_film_grain(r, cx)?;
         self.choose_primary_ref_frame(cx, signal_primary)
     }
 
@@ -1065,6 +1110,10 @@ impl<'a> TileGroup<'a> {
             return Err(Error::Unsupported("repeated frame header"));
         }
         let frame = header.as_deref().or(current).ok_or(Error::Invalid("missing frame header"))?;
+        if frame.inter.as_ref().is_some_and(|inter| inter.is_copy) {
+            let tiles = vec![TileData { data: &[], active: false }];
+            return Ok(Self { header, first_tile: 0, tiles });
+        }
         let count = frame.tiles.count();
         let (mut start, mut end) = (0, count - 1);
         if count > 1 && r.flag()? {
@@ -1075,21 +1124,25 @@ impl<'a> TileGroup<'a> {
                 return Err(Error::Invalid("tile group range"));
             }
         }
+        let updates = frame.inter.as_ref().is_some_and(|inter| inter.copied_ref.is_some());
+        let active = (start..=end)
+            .map(|_| if updates && count > 1 { r.flag() } else { Ok(true) })
+            .collect::<Result<Vec<_>>>()?;
         r.byte_alignment()?;
         let mut data = &obu.payload[r.position() / 8..];
         let mut tiles = Vec::new();
-        for _ in start..end {
+        for &active in &active[..end - start] {
             let bytes = frame.tile_size_bytes as usize;
             let (size, rest) = data.split_at_checked(bytes).ok_or(Error::UnexpectedEnd)?;
             let size = size.iter().rev().fold(0, |v, &b| v << 8 | usize::from(b)) + 1;
             let (tile, rest) = rest.split_at_checked(size).ok_or(Error::UnexpectedEnd)?;
-            tiles.push(tile);
+            tiles.push(TileData { data: tile, active });
             data = rest;
         }
         if data.is_empty() {
             return Err(Error::UnexpectedEnd);
         }
-        tiles.push(data);
+        tiles.push(TileData { data, active: active[end - start] });
         Ok(Self { header, first_tile: start, tiles })
     }
 }

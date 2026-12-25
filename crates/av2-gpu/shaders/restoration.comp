@@ -189,6 +189,10 @@ void main() {
     region = bounds(cell + CELL_REGION) - ivec4(0, 1, 0, 1);
     stripe = tile.z + ((luma.y - tile.z + 8) & ~63) - 8;
 
+    // The state of the whole stripe is that of its last rows.
+    int flags = side[cellAt(luma.x, min(tile.w - 4, (luma.y + 8) & ~63)) + CELL_FLAGS];
+    if ((flags & 16) != 0) return;
+
     int type = NONE, filterAt = 0, category = 0;
     if (plane.lrUnitSize != 0) {
         int row = unitIndex(tile.z, tile.w, luma.y, 8, plane.ssY);
@@ -197,11 +201,7 @@ void main() {
         type = side[lrUnit];
         filterAt = plane.lrFilterCount > 0 ? plane.lrFilters : lrUnit + 1;
     }
-    bool useGdf = false;
-    if (planeIndex == 0 && gdf >= 0) {
-        int y = min(tile.w - 4, (luma.y + 8) & ~63);
-        useGdf = (side[cellAt(luma.x, y) + CELL_FLAGS] >> 3 & 1) != 0;
-    }
+    bool useGdf = planeIndex == 0 && gdf >= 0 && (flags >> 3 & 1) != 0;
     if (type == NONE && !useGdf) return;
     if (type == PC_WIENER || (type == WIENER_NONSEP && plane.lrFilterCount > 1)) {
         category = classify(luma, tile);

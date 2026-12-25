@@ -246,6 +246,11 @@ pub mod interp_filter {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InterHeader {
     pub is_switch: bool,
+    /// The reference that the superblocks without own data copy: bru_ref if use_bru, or
+    /// the only reference of a bridge frame.
+    pub copied_ref: Option<u8>,
+    /// Whether the whole frame is a copy without tile data: a bridge frame or bru_inactive.
+    pub is_copy: bool,
     /// Slot of each reference; the length is NumTotalRefs.
     pub ref_frame_idx: Vec<u8>,
     /// OrderHints; zero for unused entries.
@@ -333,12 +338,15 @@ impl FrameHeader {
         cx: &HeaderContext,
         size_override: bool,
         primary: (Option<u8>, bool),
+        bridge: Option<u8>,
     ) -> Result<()> {
         let seq = cx.seq;
         let tip_frame = matches!(cx.obu.obu_type, ObuType::LeadingTip | ObuType::RegularTip);
         let is_switch = self.frame_type == FrameType::Switch;
-        let explicit = is_switch || seq.explicit_ref_frame_map && r.flag()?;
-        let mut slots = if explicit {
+        let explicit = is_switch || bridge.is_some() || seq.explicit_ref_frame_map && r.flag()?;
+        let mut slots = if let Some(slot) = bridge {
+            vec![slot]
+        } else if explicit {
             let count = r.f(3)? as usize;
             if count > REFS_PER_FRAME.min(seq.num_ref_frames.into()) {
                 return Err(Error::Invalid("num_total_refs"));
@@ -349,7 +357,11 @@ impl FrameHeader {
             cx.ranked_references(self.order_hint, None)
         };
         let mut size = None;
-        if size_override && !is_switch {
+        if let Some(slot) = bridge {
+            let h = &cx.slot(slot.into())?.header;
+            let (width, height) = (r.f(seq.frame_width_bits)? + 1, r.f(seq.frame_height_bits)? + 1);
+            size = Some((width.min(h.width), height.min(h.height)));
+        } else if size_override && !is_switch {
             for &slot in &slots {
                 if r.flag()? {
                     let h = &cx.slot(slot.into())?.header;
@@ -368,8 +380,16 @@ impl FrameHeader {
         if slots.is_empty() {
             return Err(Error::Invalid("inter frame without references"));
         }
-        if seq.enable_bru && !tip_frame && !is_switch && r.flag()? {
-            return Err(Error::Unsupported("backward reference update"));
+        let (mut copied_ref, mut is_copy) = (bridge.map(|_| 0), bridge.is_some());
+        if seq.enable_bru && !tip_frame && !is_switch && !is_copy && r.flag()? {
+            let index = r.f(ceil_log2(slots.len() as u32))? as u8;
+            let slot = *slots.get(usize::from(index)).ok_or(Error::Invalid("bru_ref"))?;
+            let h = &cx.slot(slot.into())?.header;
+            if h.order_hint == RESTRICTED || (h.width, h.height) != (self.width, self.height) {
+                return Err(Error::Invalid("bru_ref"));
+            }
+            copied_ref = Some(index);
+            is_copy = r.flag()?;
         }
         let mut order_hints = [0; REFS_PER_FRAME];
         let mut frame_distance = [0; REFS_PER_FRAME];
@@ -390,6 +410,8 @@ impl FrameHeader {
         let num_refs = slots.len();
         let mut inter = InterHeader {
             is_switch,
+            copied_ref,
+            is_copy,
             num_same_ref_compound: seq.num_same_ref_compound.min(num_refs as u8),
             ref_frame_idx: slots,
             order_hints,
@@ -424,6 +446,11 @@ impl FrameHeader {
             gm_warped: [false; REFS_PER_FRAME],
         };
         inter.find_past_and_future();
+        if is_copy {
+            inter.find_closest(cx, self.order_hint);
+            self.inter = Some(inter);
+            return Ok(());
+        }
         inter.use_ref_frame_mvs = !is_switch && seq.enable_ref_frame_mvs && r.flag()?;
         if inter.use_ref_frame_mvs
             && num_refs > 1
@@ -555,6 +582,7 @@ impl FrameHeader {
                         inter.derived_primary_ref_frame
                     };
                     if inter.tip.mode != TipFrameMode::AsOutput
+                        && !inter.is_copy
                         && seq.enable_avg_cdf
                         && !seq.avg_cdf_type
                     {

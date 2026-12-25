@@ -11,7 +11,7 @@ use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
     BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, Obu, ObuType, ParsedFrame, RefFrame,
-    RefSlots, Result, SequenceHeader, TileGroup,
+    RefSlots, Result, SequenceHeader, TileData, TileGroup,
 };
 use rayon::prelude::*;
 use std::sync::{
@@ -104,14 +104,17 @@ impl StreamParser {
                 return Err(Error::Unsupported("user defined quantizer matrices"))
             }
             MultiFrameHeader => self.multi_frame_headers.update(obu.payload)?,
-            BridgeFrame | Msdo => return Err(Error::Unsupported("OBU type")),
+            Msdo => return Err(Error::Unsupported("OBU type")),
             LeadingSef | RegularSef => self.show_existing(obu, &mut events)?,
-            LeadingTip | RegularTip => {
+            t @ (LeadingTip | RegularTip | BridgeFrame) => {
                 self.start_frame(obu, &mut events)?;
                 let seq = self.sequence()?;
                 let r = &mut BitReader::new(obu.payload);
                 let header = Arc::new(FrameHeader::parse(r, &self.context(&seq, obu))?);
                 self.add_frame(obu, &seq, header)?;
+                if let (BridgeFrame, Some(pending)) = (t, &mut self.current) {
+                    parse_tiles(pending, &[TileData { data: &[], active: false }])?;
+                }
                 self.finish_frame(&mut events)?;
             }
             t if t.is_tile_group() => self.tile_group(obu, &mut events)?,
@@ -176,7 +179,7 @@ impl StreamParser {
         let seq = self.sequence()?;
         let cx = self.context(&seq, obu);
         let r = &mut BitReader::new(obu.payload);
-        cx.multi_frame_headers.select(r, seq.seq_header_id)?;
+        cx.multi_frame_headers.select(r, seq.seq_header_id, false)?;
         let index = r.f(ceil_log2(seq.num_ref_frames.into()))? as usize;
         let frame = self.refs[index].clone().ok_or(Error::Invalid("empty reference slot"))?;
         let (id, own_hint) = (frame.id, frame.header.order_hint);
@@ -252,7 +255,7 @@ impl StreamParser {
         let seq = self.sequence()?;
         let r = &mut BitReader::new(obu.payload);
         r.flag()?;
-        self.multi_frame_headers.select(r, seq.seq_header_id)?;
+        self.multi_frame_headers.select(r, seq.seq_header_id, false)?;
         if !r.flag()? {
             return Ok(());
         }
@@ -331,9 +334,10 @@ impl StreamParser {
         let pending = self.current.take().ok_or(Error::Invalid("missing frame header"))?;
         let PendingFrame { frame, tlayer_id, mlayer_id, tiles, saved, .. } = pending;
         let h = &frame.header;
-        let tip = h.inter.as_ref().is_some_and(|i| i.tip.mode == TipFrameMode::AsOutput);
+        let has_tiles =
+            h.inter.as_ref().is_none_or(|i| i.tip.mode != TipFrameMode::AsOutput && !i.is_copy);
         let mut cdfs = tiles.cdfs;
-        if !tip {
+        if has_tiles {
             if let Some(saved) = Cdfs::average(saved, averaged_tiles_log2(h)) {
                 cdfs = saved;
             }
@@ -444,7 +448,7 @@ impl StreamParser {
 }
 
 /// Parses the next tiles of a frame. Returns the CDFs at the end of each tile.
-fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>> {
+fn parse_tiles(pending: &mut PendingFrame, tiles: &[TileData]) -> Result<Vec<Cdfs>> {
     /// Each thread needs memory for a whole frame.
     const MAX_THREADS: usize = 8;
     let PendingFrame { frame, tiles: cx, done, .. } = pending;
@@ -452,9 +456,11 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>>
     /// Sharing smaller frames takes longer than parsing them.
     const MIN_BYTES: usize = 4096;
     let threads = rayon::current_num_threads().min(MAX_THREADS).min(tiles.len());
-    if threads <= 1 || tiles.iter().map(|data| data.len()).sum::<usize>() < MIN_BYTES {
+    if threads <= 1 || tiles.iter().map(|tile| tile.data.len()).sum::<usize>() < MIN_BYTES {
         let tiles = tiles.iter().enumerate();
-        return tiles.map(|(i, data)| parse_tile(cx, first + i, data, &mut frame.parsed)).collect();
+        return tiles
+            .map(|(i, &tile)| parse_tile(cx, first + i, tile, &mut frame.parsed))
+            .collect();
     }
 
     let (seq, h) = (&*frame.sequence, &*frame.header);
@@ -466,9 +472,9 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>>
         let mut found = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(data) = tiles.get(i) else { return Ok((parsed, found)) };
+            let Some(&tile) = tiles.get(i) else { return Ok((parsed, found)) };
             let start = parsed.list_ends();
-            let cdfs = parse_tile(cx, first + i, data, &mut parsed)?;
+            let cdfs = parse_tile(cx, first + i, tile, &mut parsed)?;
             found.push((i, start..parsed.list_ends(), cdfs));
         }
     };

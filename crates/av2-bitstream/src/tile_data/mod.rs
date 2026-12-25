@@ -14,7 +14,7 @@ use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::SymbolDecoder;
 use crate::tables::cdf::{CoefCdfs, ModeCdfs, MvCdfs};
-use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
+use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader, TileData};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,10 @@ struct TileParser<'a> {
     wiener_banks: [WienerBank; 3],
     current_q_index: i32,
     read_deltas: bool,
+    /// BruTileActive, or true if the frame does not use backward reference updates
+    active: bool,
+    /// Whether bru_mode is BRU_ACTIVE. The other superblocks are copies.
+    superblock_active: bool,
 
     tree: Tree,
     /// RegionType is INTRA_REGION
@@ -146,7 +150,7 @@ struct TileParser<'a> {
 pub(crate) fn parse_tile(
     cx: &TileContext,
     tile: usize,
-    data: &[u8],
+    coded: TileData,
     out: &mut ParsedFrame,
 ) -> Result<Cdfs> {
     let (seq, h) = (&*cx.seq, &*cx.header);
@@ -171,7 +175,7 @@ pub(crate) fn parse_tile(
         seq,
         h,
         out,
-        sym: SymbolDecoder::new(data, !h.disable_cdf_update),
+        sym: SymbolDecoder::new(coded.data, !h.disable_cdf_update),
         cdf: modes,
         mv_cdf: mvs,
         coef_cdf: coefs,
@@ -201,6 +205,8 @@ pub(crate) fn parse_tile(
         }),
         current_q_index: h.quant.base_q_idx,
         read_deltas: false,
+        active: coded.active,
+        superblock_active: true,
         tree: Tree::Shared,
         intra_region: false,
         chroma_row: 0,
@@ -215,7 +221,9 @@ pub(crate) fn parse_tile(
         saved: Default::default(),
     };
     parser.decode_tile()?;
-    parser.sym.finish()?;
+    if !h.inter.as_ref().is_some_and(|inter| inter.is_copy) {
+        parser.sym.finish()?;
+    }
     parser.out.scratch = Scratch { luma_tx: parser.luma_tx, tx_types: parser.tx_types };
     Ok(Cdfs { modes: parser.cdf, mvs: parser.mv_cdf, coefs: parser.coef_cdf })
 }
@@ -234,6 +242,7 @@ impl TileParser<'_> {
             for col in (self.col_start..self.col_end).step_by(self.sb4) {
                 self.read_deltas = self.h.delta_q_present;
                 self.clear_block_decoded_flags(row, col);
+                self.read_bru_mode(row, col);
                 self.tree = Tree::Shared;
                 let size = match self.sb4 {
                     16 => BlockSize::B64X64,
@@ -245,6 +254,19 @@ impl TileParser<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Reads bru_mode.
+    fn read_bru_mode(&mut self, row: usize, col: usize) {
+        /// BRU_ACTIVE. The others are BRU_INACTIVE and BRU_SUPPORT, which only differ in
+        /// the constraints on what is next to them.
+        const ACTIVE: usize = 2;
+        if self.h.inter.as_ref().is_none_or(|inter| inter.copied_ref.is_none()) {
+            return;
+        }
+        self.superblock_active = self.active && self.sym.symbol(&mut self.cdf.bru_mode) == ACTIVE;
+        let size = self.sb4 / 16;
+        self.out.active.fill((row / 16, col / 16), (size, size), self.superblock_active);
     }
 
     fn clear_block_decoded_flags(&mut self, row: usize, col: usize) {

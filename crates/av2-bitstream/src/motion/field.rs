@@ -273,7 +273,10 @@ impl Estimator<'_> {
         let mut record = |reference: usize, backward: bool, target: Option<usize>, max: usize| {
             let distance = relative_dist(hints[reference], self.order_hint);
             let backward = target.map_or(backward, |target| hints[reference] < hints[target]);
+            let updated = self.header.copied_ref.map(usize::from);
+            let replaced = updated.is_some_and(|i| i == reference || target == Some(i));
             if self.is_eligible(reference)
+                && !replaced
                 && distance.abs() <= MAX_FRAME_DISTANCE
                 && chosen.len() < max
                 && !checked[reference][usize::from(backward)]

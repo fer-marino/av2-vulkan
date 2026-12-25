@@ -1,5 +1,6 @@
 //! Blocks, and the mode information of intra blocks, sections 5.20.4, 5.20.5 and 5.20.8.
-use super::*;
+use super::{inter::MV_PRECISION_ONE_PEL, *};
+use crate::inter_header::interp_filter;
 use crate::tables::lookup::*;
 
 const FSC_BSIZE_GROUPS: [u8; BlockSize::COUNT] =
@@ -92,7 +93,9 @@ impl TileParser<'_> {
             inter: InterBlock::intra(self.h.inter.as_ref().map_or(3, |i| i.mv_precision)),
             first_tx: 0,
         };
-        if self.is_inter_frame() {
+        if !self.superblock_active {
+            self.copied_mode_info(&mut b);
+        } else if self.is_inter_frame() {
             self.inter_frame_mode_info(&mut b)?;
         } else {
             self.intra_frame_mode_info(&mut b)?;
@@ -150,6 +153,27 @@ impl TileParser<'_> {
             clear(&mut self.above[plane], col >> ss_x, (col + size.w4()) >> ss_x);
             clear(&mut self.left[plane], row >> ss_y, (row + size.h4()) >> ss_y);
         }
+    }
+
+    /// bru_mode_info(): the block is a copy of the same place in a reference.
+    fn copied_mode_info(&mut self, b: &mut Block) {
+        let (r, c) = (usize::from(b.mi_row), usize::from(b.mi_col));
+        let reference = self.h.inter.as_ref().and_then(|inter| inter.copied_ref);
+        self.current_q_index = self.h.quant.base_q_idx;
+        b.q_index = self.current_q_index as u16;
+        b.lossless = self.h.lossless[0];
+        b.skip = true;
+        b.is_inter = true;
+        b.y_mode = inter_mode::NEWMV;
+        b.inter = InterBlock {
+            ref_frame: [reference.unwrap_or(0) as i8, ref_frame::NONE],
+            interp_filter: interp_filter::SHARP,
+            ..InterBlock::intra(MV_PRECISION_ONE_PEL)
+        };
+        self.read_gdf(r, c);
+        self.read_ccso(r, c);
+        self.left_seg_pred[r..][..b.size.h4()].fill(false);
+        self.above_seg_pred[c..][..b.size.w4()].fill(false);
     }
 
     /// intra_frame_mode_info()

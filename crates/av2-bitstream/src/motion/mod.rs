@@ -194,6 +194,11 @@ pub fn derive_motion(frame: &CodedFrame, saved: &[Option<&SavedMotion>]) -> Resu
             superblock = Some(current);
             deriver.start_superblock(index, current.0 * deriver.sb4, current.1 * deriver.sb4);
         }
+        if !frame.parsed.active.at(row / 16, col / 16) {
+            // The motion vector is zero, and the banks do not change.
+            deriver.motion.blocks.push(BlockMotion { cwp: block.inter.cwp, ..Default::default() });
+            continue;
+        }
         let motion = if block.is_inter { deriver.derive(index)? } else { BlockMotion::default() };
         deriver.motion.blocks.push(motion);
         deriver.update_banks(index);

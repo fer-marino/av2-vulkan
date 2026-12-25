@@ -69,7 +69,7 @@ const int CELL_SIZE = 10;
 const int CELL_TILE = 0;    // x0, x1, y0, y1 of the tile; ends are exclusive
 const int CELL_REGION = 4;  // the same for the area that filters can read
 const int CELL_CDEF = 8;    // index of the strengths, or -1
-const int CELL_FLAGS = 9;   // CCSO for planes 0 to 2, then GDF
+const int CELL_FLAGS = 9;   // CCSO for planes 0 to 2, then GDF, then whether the cell is a copy
 
 int cellAt(int x, int y) {
     return cells + ((y >> 6) * cellCols + (x >> 6)) * CELL_SIZE;

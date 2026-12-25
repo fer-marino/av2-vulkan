@@ -493,6 +493,8 @@ pub struct ParsedFrame {
     pub ccso_blocks: [Grid<bool>; 3],
     /// use_gdf
     pub gdf_blocks: Grid<bool>,
+    /// Per 64x64 block: false if bru_mode is not BRU_ACTIVE, so that the block is a copy.
+    pub active: Grid<bool>,
     pub lr_units: [Grid<LrUnit>; 3],
     /// Memory for the parser of the tiles.
     pub(crate) scratch: Scratch,
@@ -560,6 +562,7 @@ impl ParsedFrame {
             self.lr_units[plane].copy(&other.lr_units[plane], area, |unit| unit);
         }
         self.cdef_idx.copy(&other.cdef_idx, units(16), |index| index);
+        self.active.copy(&other.active, units(16), |active| active);
         self.gdf_blocks.copy(&other.gdf_blocks, units(gdf_unit(h)), |on| on);
     }
 
@@ -589,6 +592,7 @@ impl ParsedFrame {
         self.cdef_idx.reset(cdef_rows, cdef_cols, -1);
         self.ccso_blocks.iter_mut().for_each(|blocks| blocks.reset(ccso_rows, ccso_cols, false));
         self.gdf_blocks.reset(gdf_rows, gdf_cols, true);
+        self.active.reset(cdef_rows, cdef_cols, true);
         for plane in 0..3 {
             let (x, y) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
             self.tx_map[plane].reset(rows >> y, cols >> x, TxInfo::default());
