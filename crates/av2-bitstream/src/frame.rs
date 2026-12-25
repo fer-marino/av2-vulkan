@@ -1,5 +1,5 @@
 //! Frame headers and tile groups, sections 5.18 to 5.20.1.
-use crate::sequence::{ceil_log2, parse_segmentation};
+use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
     BitReader, ChromaFormat, Error, Obu, ObuType, Result, SegmentationParams, SequenceHeader,
@@ -348,7 +348,10 @@ impl FrameHeader {
         let segmentation = if r.flag()? {
             Some(match &seq.segmentation {
                 Some(s) if !s.allow_change || r.flag()? => s.clone(),
-                _ => parse_segmentation(r, max_segments)?,
+                _ => SegmentationParams {
+                    allow_change: false,
+                    features: parse_segment_features(r, max_segments)?,
+                },
             })
         } else {
             None

@@ -11,5 +11,9 @@ license = "BSD-2-Clause"
 [workspace.lints.rust]
 unused_must_use = "deny"
 
+[workspace.lints.clippy]
+# Loops over planes, rows and columns often index several arrays.
+needless_range_loop = "allow"
+
 [profile.release]
 debug = 1

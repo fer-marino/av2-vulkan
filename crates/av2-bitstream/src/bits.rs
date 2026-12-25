@@ -87,7 +87,7 @@ impl<'a> BitReader<'a> {
 
     /// byte_alignment(): zeros up to the next byte boundary.
     pub fn byte_alignment(&mut self) -> Result<()> {
-        while self.position() % 8 != 0 {
+        while !self.position().is_multiple_of(8) {
             if self.flag()? {
                 return Err(Error::Invalid("byte_alignment"));
             }

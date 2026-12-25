@@ -286,7 +286,10 @@ impl SequenceHeader {
         // sequence_segment_config()
         let enable_ext_seg = r.flag()?;
         let segmentation = if r.flag()? {
-            Some(parse_segmentation(r, if enable_ext_seg { 16 } else { 8 })?)
+            Some(SegmentationParams {
+                allow_change: r.flag()?,
+                features: parse_segment_features(r, if enable_ext_seg { 16 } else { 8 })?,
+            })
         } else {
             None
         };
@@ -630,8 +633,11 @@ fn parse_tlayer_dependency(
     Ok(map)
 }
 
-pub(crate) fn parse_segmentation(r: &mut BitReader, segments: usize) -> Result<SegmentationParams> {
-    let allow_change = r.flag()?;
+/// seg_info()
+pub(crate) fn parse_segment_features(
+    r: &mut BitReader,
+    segments: usize,
+) -> Result<Vec<[Option<i32>; SEG_LVL_MAX]>> {
     let mut features = vec![[None; SEG_LVL_MAX]; segments];
     for segment in &mut features {
         for (level, feature) in segment.iter_mut().enumerate() {
@@ -642,5 +648,5 @@ pub(crate) fn parse_segmentation(r: &mut BitReader, segments: usize) -> Result<S
             }
         }
     }
-    Ok(SegmentationParams { allow_change, features })
+    Ok(features)
 }

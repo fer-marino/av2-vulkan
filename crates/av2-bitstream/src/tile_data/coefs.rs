@@ -1,0 +1,700 @@
+//! Coefficient and transform type syntax, sections 5.20.7.27 to 5.20.8.3, and
+//! dequantization, section 7.14.4.
+use super::*;
+use crate::tables::lookup::*;
+use av2_dsp::tables::quant::{QM_OFFSET, QUANTIZER_MATRIX};
+use av2_dsp::transform::TxSize;
+use std::sync::OnceLock;
+
+// Values of TxType that need special treatment.
+const DCT_DCT: u8 = 0;
+const ADST_ADST: u8 = 3;
+const IDTX: u8 = 9;
+
+const NUM_BASE_LEVELS: u8 = 2;
+const LF_NUM_BASE_LEVELS: u8 = 4;
+/// NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1
+const MAX_LEVEL: u8 = 6;
+/// PHTHRESH
+const PARITY_HIDING_THRESHOLD: usize = 4;
+/// Longest Golomb prefix that a conforming stream can contain.
+const MAX_GOLOMB_LENGTH: u32 = 20;
+
+const TCQ_NEXT_STATE: [[u8; 2]; 8] =
+    [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
+
+/// Tx_Type_Inv_Long[is_long_side_dct][tall]
+const TX_TYPE_INV_LONG: [[[u8; 4]; 2]; 2] =
+    [[[10, 12, 14, IDTX], [11, 13, 15, IDTX]], [[DCT_DCT, 1, 4, 11], [DCT_DCT, 2, 5, 10]]];
+
+/// Tx_Type_In_Set_Intra, one bit per transform type.
+const TX_TYPES_IN_SET: [u16; 7] = [0x0001, 0x0813, 0x0425, 0x5e13, 0xae25, 0xffff, 0xffff];
+
+/// Result of get_tx_set() for intra blocks, with the values of the specification.
+const TX_SET_DCTONLY: usize = 0;
+const TX_SET_WIDE_64: usize = 1;
+const TX_SET_HIGH_64: usize = 2;
+const TX_SET_WIDE_32: usize = 3;
+const TX_SET_HIGH_32: usize = 4;
+const TX_SET_INTRA_1: usize = 5;
+const TX_SET_INTRA_2: usize = 6;
+
+/// get_tx_class()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxClass {
+    TwoD = 0,
+    Horz = 1,
+    Vert = 2,
+}
+
+impl TxClass {
+    fn new(tx_type: u8) -> Self {
+        match tx_type {
+            10 | 12 | 14 => Self::Vert,
+            11 | 13 | 15 => Self::Horz,
+            _ => Self::TwoD,
+        }
+    }
+
+    /// Distance from the low frequencies, and the limit in luma and chroma.
+    fn is_low_frequency(self, row: usize, col: usize, plane: usize) -> bool {
+        match self {
+            Self::TwoD => row + col < if plane == 0 { 4 } else { 1 },
+            Self::Horz => col < if plane == 0 { 2 } else { 1 },
+            Self::Vert => row < if plane == 0 { 2 } else { 1 },
+        }
+    }
+}
+
+/// A parsed transform block.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Residual {
+    /// Start of the coefficients in [`ParsedFrame::coefs`]; `None` if all are zero.
+    pub coefs: Option<u32>,
+    pub tx_type: u8,
+    pub sec_tx_type: u8,
+    pub stx_set: u8,
+}
+
+/// The Level array, with a border of zeros below and to the right.
+pub(super) struct Levels([u8; Levels::STRIDE * Levels::STRIDE]);
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self([0; Self::STRIDE * Self::STRIDE])
+    }
+}
+
+impl Levels {
+    const STRIDE: usize = 32 + 4;
+
+    /// Sum of the neighbors at `offsets`, each limited to `max`.
+    #[inline]
+    fn sum(&self, row: usize, col: usize, offsets: &[[u8; 2]], max: u8) -> usize {
+        let at = |o: &[u8; 2]| {
+            let index = (row + usize::from(o[0])) * Self::STRIDE + col + usize::from(o[1]);
+            usize::from(self.0[index].min(max))
+        };
+        offsets.iter().map(at).sum()
+    }
+
+    /// Sum of the left and the above level, each limited to `max`.
+    fn sum_before(&self, row: usize, col: usize, max: u8) -> usize {
+        let at = |row: usize, col: usize| usize::from(self.get(row, col).min(max));
+        let left = if col > 0 { at(row, col - 1) } else { 0 };
+        left + if row > 0 { at(row - 1, col) } else { 0 }
+    }
+
+    #[inline]
+    fn get(&self, row: usize, col: usize) -> u8 {
+        self.0[row * Self::STRIDE + col]
+    }
+
+    #[inline]
+    fn set(&mut self, row: usize, col: usize, level: u8) {
+        self.0[row * Self::STRIDE + col] = level;
+    }
+
+    fn clear(&mut self, w: usize, h: usize) {
+        for row in self.0.chunks_mut(Self::STRIDE).take(h) {
+            row[..w].fill(0);
+        }
+    }
+}
+
+/// get_scan() for a block with the given log2 dimensions, at most 32x32.
+fn scan(w_log2: u32, h_log2: u32, class: TxClass) -> &'static [u16] {
+    static SCANS: [OnceLock<Box<[u16]>>; 48] = [const { OnceLock::new() }; 48];
+    let index = ((w_log2 - 2) * 4 + h_log2 - 2) as usize * 3 + class as usize;
+    SCANS[index].get_or_init(|| {
+        let (w, h) = (1u16 << w_log2, 1u16 << h_log2);
+        let mut scan: Vec<u16> = (0..w * h).collect();
+        match class {
+            TxClass::Vert => {}
+            TxClass::Horz => scan.sort_by_key(|pos| pos % w),
+            // Diagonals from the bottom left to the top right.
+            TxClass::TwoD => scan.sort_by_key(|pos| (pos % w + pos / w, pos % w)),
+        }
+        scan.into()
+    })
+}
+
+/// get_tx_set() for intra blocks.
+fn tx_set(size: TxSize, reduced: bool) -> usize {
+    let (sqr, sqr_up) = (TX_SIZE_SQR[size.index()], TX_SIZE_SQR_UP[size.index()]);
+    let (w, h) = size.dims();
+    match (sqr, sqr_up) {
+        (3.., 3..) => TX_SET_DCTONLY,
+        (_, 4..) if w > h => TX_SET_WIDE_64,
+        (_, 4..) => TX_SET_HIGH_64,
+        (_, 3) if w > h => TX_SET_WIDE_32,
+        (_, 3) => TX_SET_HIGH_32,
+        _ if reduced => TX_SET_INTRA_2,
+        _ => TX_SET_INTRA_1,
+    }
+}
+
+/// Reads the Golomb coded part of a coefficient, read_quant() without the base.
+fn read_high_range(sym: &mut SymbolDecoder, predicted: u32) -> Result<u32> {
+    let m = predicted.max(1).ilog2().clamp(1, 6);
+    let max = (m + 4).min(6);
+    let mut q = 0;
+    while q < max && !sym.bit() {
+        q += 1;
+    }
+    if q < max {
+        return Ok((q << m) + sym.literal(m));
+    }
+    let mut length = 0;
+    while !sym.bit() {
+        length += 1;
+        if length > MAX_GOLOMB_LENGTH {
+            return Err(Error::Invalid("golomb_length_bit"));
+        }
+    }
+    let k = m + 1;
+    let length = length + k;
+    Ok((q << m) + (1 << length) - (1 << k) + sym.literal(length))
+}
+
+impl TileParser<'_> {
+    /// coeffs() for the transform block at (`y4`, `x4`), in units of the plane.
+    pub(super) fn coeffs(
+        &mut self,
+        b: &Block,
+        plane: usize,
+        (y4, x4): (usize, usize),
+        size: TxSize,
+    ) -> Result<Residual> {
+        let (w, h) = size.dims();
+        let (ss_x, ss_y) = self.subsampling(plane);
+        // The parts of the edges inside the frame, then all of them.
+        let above = x4..(x4 + w / 4).min(self.mi_cols >> ss_x);
+        let left = y4..(y4 + h / 4).min(self.mi_rows >> ss_y);
+        let above_all = x4..(x4 + w / 4).min(self.above[plane].level.len());
+        let left_all = y4..(y4 + h / 4).min(self.left[plane].level.len());
+        let sqr = usize::from(TX_SIZE_SQR[size.index()]);
+        let size_ctx = (sqr + usize::from(TX_SIZE_SQR_UP[size.index()]) + 1) >> 1;
+
+        let any = |values: &[u8]| values.iter().fold(0, |a, b| a | b);
+        let above_level = any(&self.above[plane].level[above.clone()]);
+        let left_level = any(&self.left[plane].level[left.clone()]);
+        let all_zero = if plane == 0 {
+            let ctx = if b.fsc_mode && self.seq.enable_fsc {
+                9
+            } else if (b.size.width(), b.size.height()) == (w, h) {
+                0
+            } else {
+                usize::from(above_level.min(4) + left_level.min(4) + 3) >> 1
+            };
+            self.sym.flag(&mut self.coef_cdf.txb_skip[usize::from(b.fsc_mode)][size_ctx][ctx])
+        } else {
+            let above = above_level | any(&self.above[plane].dc[above.clone()]);
+            let left = left_level | any(&self.left[plane].dc[left.clone()]);
+            let ctx = usize::from(above != 0) + usize::from(left != 0);
+            if plane == 1 {
+                let fsc = usize::from(b.fsc_mode);
+                self.sym.flag(&mut self.coef_cdf.txb_skip[fsc][size_ctx][ctx + 6])
+            } else {
+                let block = b.chroma_mi_size.subsampled(self.ss);
+                let larger = block.is_some_and(|s| s.width() * s.height() > w * h);
+                let ctx = ctx + 3 * usize::from(larger) + 6 * usize::from(self.eob_u != 0);
+                self.sym.flag(&mut self.coef_cdf.v_txb_skip[ctx])
+            }
+        };
+        if all_zero {
+            if plane == 1 {
+                self.eob_u = 0;
+                self.saved.cctx_type = 0;
+            }
+            self.above[plane].level[above_all.clone()].fill(0);
+            self.above[plane].dc[above_all].fill(0);
+            self.left[plane].level[left_all.clone()].fill(0);
+            self.left[plane].dc[left_all].fill(0);
+            return Ok(Residual::default());
+        }
+
+        let mut eob = self.read_eob(plane, size);
+        let mut residual = Residual::default();
+        if plane == 0 {
+            self.transform_type(b, size, eob, &mut residual);
+        } else {
+            residual.tx_type = self.chroma_tx_type(b, size);
+        }
+        if plane == 1 {
+            let chroma = b.chroma_mi_size.subsampled(self.ss).unwrap_or(BlockSize::B4X4);
+            self.saved.cctx_type = if eob != 1 && self.is_cctx_allowed(b, chroma) {
+                self.sym.symbol(&mut self.cdf.cctx_type) as u8
+            } else {
+                0
+            };
+            self.eob_u = eob;
+        }
+
+        let tx_type = residual.tx_type;
+        let class = TxClass::new(tx_type);
+        let (tw, th) = size.coded_dims();
+        let scan = scan(tw.ilog2(), th.ilog2(), class);
+        let use_fsc = self.seq.enable_fsc && tx_type == IDTX && plane == 0 && b.fsc_mode;
+        let use_tcq =
+            self.h.allow_tcq && plane == 0 && !b.lossless && class == TxClass::TwoD && !use_fsc;
+        let start = self.out.coefs.len();
+        residual.coefs = Some(to_index(start)?);
+        self.out.coefs.resize(start + tw * th, 0);
+
+        let (cul_level, dc_category) = if use_fsc {
+            let bob = scan.len() - eob;
+            eob = scan.len();
+            self.fsc_coefs(size_ctx.min(2), scan, bob, tw, start)?
+        } else {
+            let count = |values: &[u8], n| values.iter().filter(|&&v| v == n).count();
+            let edges = [&self.above[plane].dc[above], &self.left[plane].dc[left]];
+            let sum = |n| edges.iter().map(|e| count(e, n)).sum::<usize>();
+            let dc_sign_ctx = match sum(1).cmp(&sum(2)) {
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => 2,
+            };
+            let hiding = self.h.allow_parity_hiding && !b.lossless && plane == 0 && tx_type != IDTX;
+            let block = Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start };
+            self.regular_coefs(&block, &scan[..eob])?
+        };
+        self.level.clear(tw, th);
+        self.above[plane].level[above_all.clone()].fill(cul_level);
+        self.above[plane].dc[above_all].fill(dc_category);
+        self.left[plane].level[left_all.clone()].fill(cul_level);
+        self.left[plane].dc[left_all].fill(dc_category);
+        self.dequantize(b, plane, size, tx_type, use_tcq, &scan[..eob], start);
+        Ok(residual)
+    }
+
+    fn read_eob(&mut self, plane: usize, size: TxSize) -> usize {
+        let ctx = if plane > 0 { 2 } else { 0 };
+        let (w, h) = size.coded_dims();
+        let (sym, cdf) = (&mut self.sym, &mut self.coef_cdf);
+        // The last symbol of the large sizes covers several classes.
+        let extended = |sym: &mut SymbolDecoder, symbol: usize, bits: u32| {
+            if symbol == 7 {
+                8 + sym.literal(bits) as usize
+            } else {
+                symbol + 1
+            }
+        };
+        let class = match (w * h).ilog2() {
+            4 => sym.symbol(&mut cdf.eob_pt_16[ctx]) + 1,
+            5 => sym.symbol(&mut cdf.eob_pt_32[ctx]) + 1,
+            6 => sym.symbol(&mut cdf.eob_pt_64[ctx]) + 1,
+            7 => sym.symbol(&mut cdf.eob_pt_128[ctx]) + 1,
+            8 => {
+                let symbol = sym.symbol(&mut cdf.eob_pt_256[ctx]);
+                extended(sym, symbol, 1)
+            }
+            9 => {
+                let symbol = sym.symbol(&mut cdf.eob_pt_512[ctx]);
+                extended(sym, symbol, 2)
+            }
+            _ => {
+                let symbol = sym.symbol(&mut cdf.eob_pt_1024[ctx]);
+                extended(sym, symbol, 2)
+            }
+        };
+        let mut eob = if class < 2 { class } else { (1 << (class - 2)) + 1 };
+        if class >= 3 {
+            eob += usize::from(sym.flag(&mut cdf.eob_extra)) << (class - 3);
+            eob += sym.literal(class as u32 - 3) as usize;
+        }
+        // Some values of the extra bits lie outside the block.
+        eob.min(w * h)
+    }
+
+    /// transform_type()
+    fn transform_type(&mut self, b: &Block, size: TxSize, eob: usize, out: &mut Residual) {
+        let (w, h) = size.dims();
+        let sqr = usize::from(TX_SIZE_SQR[size.index()]);
+        let set = tx_set(size, self.h.reduced_tx_set != 0);
+        let cdf = &mut self.cdf;
+        out.tx_type = if b.fsc_mode {
+            IDTX
+        } else if eob == 1 || b.lossless || self.h.reduced_tx_set == 2 {
+            DCT_DCT
+        } else {
+            match set {
+                TX_SET_DCTONLY => DCT_DCT,
+                TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32 => {
+                    let short = matches!(set, TX_SET_WIDE_32 | TX_SET_HIGH_32);
+                    let long_side_dct = !short || self.sym.flag(&mut cdf.is_long_side_dct[0]);
+                    let index = self.sym.symbol(&mut cdf.intra_tx_type_long[sqr]);
+                    TX_TYPE_INV_LONG[usize::from(long_side_dct)][usize::from(h > w)][index]
+                }
+                _ => {
+                    let index = if set == TX_SET_INTRA_1 {
+                        self.sym.symbol(&mut cdf.intra_tx_type_set1[sqr])
+                    } else {
+                        self.sym.symbol(&mut cdf.intra_tx_type_set2[sqr])
+                    };
+                    let delta = [0, 1, -1, 0][usize::from(b.mrl_index)];
+                    let dir = mode::angle(b.y_mode, b.angle_delta_y).map_or(b.y_mode, |angle| {
+                        mode::wide_angle(b.y_mode, (w, h), angle + delta).0
+                    });
+                    MD_IDX_TO_TYPE[usize::from(SIZE_CLASS[size.index()])][usize::from(dir)][index]
+                }
+            }
+        };
+        let large = w >= 8 && h >= 8;
+        let max_eob = match (large, w * h, out.tx_type) {
+            (false, ..) => 8,
+            (true, 64, _) | (true, _, ADST_ADST) => 20,
+            _ => 32,
+        };
+        if self.seq.enable_intra_ist
+            && eob != 1
+            && eob <= max_eob
+            && !b.lossless
+            && matches!(out.tx_type, ADST_ADST | DCT_DCT)
+            && b.y_mode != mode::PAETH
+        {
+            out.sec_tx_type = self.sym.symbol(&mut cdf.sec_tx_type[0][sqr]) as u8;
+            if out.sec_tx_type != 0 {
+                out.stx_set = if out.tx_type == ADST_ADST && large {
+                    self.sym.symbol(&mut cdf.most_probable_stx_set_adst) as u8
+                } else {
+                    self.sym.symbol(&mut cdf.most_probable_stx_set) as u8
+                };
+            }
+        }
+    }
+
+    /// compute_tx_type() for chroma planes.
+    fn chroma_tx_type(&self, b: &Block, size: TxSize) -> u8 {
+        if b.lossless {
+            let fsc = if b.has_luma {
+                b.fsc_mode
+            } else {
+                self.luma_block(self.chroma_row, self.chroma_col).fsc_mode
+            };
+            return if fsc { IDTX } else { DCT_DCT };
+        }
+        if self.seq.enable_chroma_dctonly {
+            return DCT_DCT;
+        }
+        let dir = mode::angle(b.uv_mode, b.angle_delta_uv)
+            .map_or(b.uv_mode, |angle| mode::wide_angle(b.uv_mode, size.dims(), angle).0);
+        let tx_type = MODE_TO_TXFM[usize::from(dir)];
+        let allowed = TX_TYPES_IN_SET[tx_set(size, false)] >> tx_type & 1 != 0;
+        if allowed {
+            tx_type
+        } else {
+            DCT_DCT
+        }
+    }
+
+    /// The part of coeffs() for useFsc. Returns culLevel and dcCategory.
+    fn fsc_coefs(
+        &mut self,
+        size_ctx: usize,
+        scan: &[u16],
+        bob: usize,
+        tw: usize,
+        start: usize,
+    ) -> Result<(u8, u8)> {
+        let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
+        let quants = &mut self.out.coefs[start..];
+        let split = |pos: u16| (usize::from(pos) / tw, usize::from(pos) % tw);
+        for (i, &pos) in scan[bob..].iter().enumerate() {
+            let (row, col) = split(pos);
+            let mut value = if i == 0 {
+                let ctx = usize::from(bob > scan.len() >> 3) + usize::from(bob > scan.len() >> 2);
+                sym.symbol(&mut cdf.coeff_base_bob[size_ctx][ctx]) as u8 + 1
+            } else {
+                let ctx = level.sum_before(row, col, 3);
+                sym.symbol(&mut cdf.coeff_base_idtx[size_ctx][ctx]) as u8
+            };
+            if value > NUM_BASE_LEVELS {
+                let ctx = level.sum_before(row, col, 5).min(6);
+                value += sym.symbol(&mut cdf.coeff_br_idtx[size_ctx][ctx]) as u8;
+            }
+            level.set(row, col, value);
+        }
+        let mut average = 0;
+        let mut cul_level = 0;
+        let mut dc_category = 0;
+        for &pos in scan {
+            let (row, col) = split(pos);
+            let value = level.get(row, col);
+            if value == 0 {
+                continue;
+            }
+            let pos = usize::from(pos);
+            let sign_at = |available: bool, back: usize| {
+                if available {
+                    quants[pos - back].signum()
+                } else {
+                    0
+                }
+            };
+            let sum =
+                sign_at(col > 0, 1) + sign_at(row > 0, tw) + sign_at(row > 0 && col > 0, tw + 1);
+            let mut ctx = match sum {
+                3 => 5,
+                -3 => 6,
+                1.. => 1,
+                0 => 0,
+                _ => 2,
+            };
+            if value > 3 && ctx != 0 {
+                ctx += 2;
+            }
+            let sign = sym.flag(&mut cdf.idtx_sign[size_ctx][ctx]);
+            let mut quant = u32::from(value);
+            if value >= MAX_LEVEL {
+                let high = read_high_range(sym, average)?;
+                average = (high + average) >> 1;
+                quant += high;
+            }
+            if pos == 0 {
+                dc_category = if sign { 1 } else { 2 };
+            }
+            cul_level = (cul_level + quant).min(4);
+            quants[pos] = if sign { -(quant as i32) } else { quant as i32 };
+        }
+        Ok((cul_level as u8, dc_category))
+    }
+
+    /// The part of coeffs() without useFsc. Returns culLevel and dcCategory.
+    fn regular_coefs(&mut self, block: &Regular, scan: &[u16]) -> Result<(u8, u8)> {
+        let &Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start } = block;
+        let area = self.out.coefs.len() - start;
+        let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
+        let w_log2 = tw.ilog2();
+        let split = |pos: u16| (usize::from(pos >> w_log2), usize::from(pos) & (tw - 1));
+        let two_d = class == TxClass::TwoD;
+        let offsets = &SIG_REF_DIFF_OFFSET[class as usize];
+        // The first offsets are the same for both kinds of context.
+        let br_offsets = &offsets[..if two_d || plane == 0 { 3 } else { 2 }];
+
+        let mut tcq_state = 0;
+        let mut non_zero = 0;
+        let mut parity = 0;
+        let mut hidden = false;
+        for (c, &pos) in scan.iter().enumerate().rev() {
+            let (row, col) = split(pos);
+            let low = class.is_low_frequency(row, col, plane);
+            let mut value = if c == scan.len() - 1 {
+                let ctx = if c == 0 {
+                    0
+                } else {
+                    1 + usize::from(c > area / 8) + usize::from(c > area / 4)
+                };
+                1 + match (plane > 0, low) {
+                    (true, true) => sym.symbol(&mut cdf.coeff_base_lf_eob_uv[ctx]),
+                    (true, false) => sym.symbol(&mut cdf.coeff_base_eob_uv[ctx]),
+                    (false, true) => sym.symbol(&mut cdf.coeff_base_lf_eob[size_ctx][ctx]),
+                    (false, false) => sym.symbol(&mut cdf.coeff_base_eob[size_ctx][ctx]),
+                }
+            } else {
+                let parity_coded = hidden && c == 0;
+                let limit = if low && !parity_coded { 5 } else { 3 };
+                let mag = if plane > 0 {
+                    level.sum(row, col, br_offsets, limit)
+                } else if two_d {
+                    level.sum(row, col, offsets, limit)
+                } else {
+                    level.sum(row, col, &offsets[..2], limit)
+                        + level.sum(row, col, &offsets[2..], 3)
+                };
+                let ctx = (mag + 1) >> 1;
+                let tcq = usize::from(tcq_state >> 1 & 1);
+                if parity_coded {
+                    sym.symbol(&mut cdf.coeff_base_ph[ctx.min(4)])
+                } else if plane > 0 {
+                    let ctx = ctx.min(3)
+                        + if !two_d {
+                            8
+                        } else if plane == 1 {
+                            0
+                        } else {
+                            4
+                        };
+                    if low {
+                        sym.symbol(&mut cdf.coeff_base_lf_uv[ctx])
+                    } else {
+                        sym.symbol(&mut cdf.coeff_base_uv[ctx])
+                    }
+                } else if low {
+                    let ctx = match (class, row + col) {
+                        (TxClass::TwoD, _) if c == 0 => ctx.min(8),
+                        (TxClass::TwoD, ..2) => ctx.min(6) + 9,
+                        (TxClass::TwoD, _) => ctx.min(4) + 16,
+                        (TxClass::Horz, _) if col == 0 => 21 + ctx.min(6),
+                        (TxClass::Vert, _) if row == 0 => 21 + ctx.min(6),
+                        _ => 28 + ctx.min(4),
+                    };
+                    sym.symbol(&mut cdf.coeff_base_lf[size_ctx][ctx][tcq])
+                } else {
+                    let base = match row + col {
+                        _ if !two_d => 15,
+                        ..6 => 0,
+                        6..8 => 5,
+                        _ => 10,
+                    };
+                    sym.symbol(&mut cdf.coeff_base[size_ctx][ctx.min(4) + base][tcq])
+                }
+            } as u8;
+            let base_levels = if low { LF_NUM_BASE_LEVELS } else { NUM_BASE_LEVELS };
+            if value > base_levels && !(low && plane > 0) {
+                let mag = ((level.sum(row, col, br_offsets, 5) + 1) >> 1).min(6);
+                value += if plane > 0 {
+                    sym.symbol(&mut cdf.coeff_br_uv[mag.min(3)])
+                } else if low {
+                    let ctx = if pos == 0 && two_d { mag } else { mag + 7 };
+                    sym.symbol(&mut cdf.coeff_br_lf[ctx])
+                } else {
+                    sym.symbol(&mut cdf.coeff_br[mag])
+                } as u8;
+            }
+            if use_tcq {
+                tcq_state = TCQ_NEXT_STATE[usize::from(tcq_state)][usize::from(value & 1)];
+            }
+            if hiding && c > 0 && value != 0 {
+                parity ^= u32::from(value.min(MAX_LEVEL) & 1);
+                non_zero += 1;
+                hidden = non_zero >= PARITY_HIDING_THRESHOLD;
+            }
+            level.set(row, col, value);
+        }
+
+        let quants = &mut self.out.coefs[start..];
+        let mut tcq_state = 0;
+        let mut average = 0;
+        let mut cul_level = 0;
+        let mut dc_category = 0;
+        for (c, &pos) in scan.iter().enumerate().rev() {
+            let (row, col) = split(pos);
+            let value = level.get(row, col);
+            let parity_coded = hidden && c == 0;
+            let mut quant = u32::from(value);
+            let mut sign = false;
+            if value != 0 || parity_coded && parity > 0 {
+                let on_edge = match class {
+                    TxClass::TwoD => false,
+                    TxClass::Horz => col == 0,
+                    TxClass::Vert => row == 0,
+                };
+                sign = if plane == 0 && pos == 0 {
+                    sym.flag(&mut cdf.dc_sign[0][usize::from(hidden)][dc_sign_ctx])
+                } else if plane == 0 && on_edge {
+                    sym.flag(&mut cdf.dc_sign[0][usize::from(hidden)][0])
+                } else {
+                    sym.bit()
+                };
+                let max_level = if parity_coded {
+                    NUM_BASE_LEVELS + 1
+                } else if !class.is_low_frequency(row, col, plane) {
+                    MAX_LEVEL
+                } else if plane == 0 {
+                    MAX_LEVEL + LF_NUM_BASE_LEVELS - NUM_BASE_LEVELS
+                } else {
+                    LF_NUM_BASE_LEVELS + 1
+                };
+                if value >= max_level - u8::from(use_tcq) {
+                    let shift = u32::from(pos == 0 && hidden);
+                    let high = read_high_range(sym, average >> shift)?;
+                    average = ((high << shift) + average) >> 1;
+                    quant += high << u32::from(use_tcq);
+                }
+                if parity_coded {
+                    quant = 2 * quant + parity;
+                }
+                if pos == 0 {
+                    dc_category = if sign { 1 } else { 2 };
+                }
+                cul_level = (cul_level + quant).min(4);
+            }
+            if use_tcq {
+                let q0 = u32::from(tcq_state >> 1 & 1);
+                tcq_state = TCQ_NEXT_STATE[usize::from(tcq_state)][(quant & 1) as usize];
+                quant = (quant * 2).saturating_sub(q0);
+            }
+            quants[usize::from(pos)] = if sign { -(quant as i32) } else { quant as i32 };
+        }
+        Ok((cul_level as u8, dc_category))
+    }
+
+    /// The dequantization process, section 7.14.4, in place.
+    #[allow(clippy::too_many_arguments)]
+    fn dequantize(
+        &mut self,
+        b: &Block,
+        plane: usize,
+        size: TxSize,
+        tx_type: u8,
+        use_tcq: bool,
+        scan: &[u16],
+        start: usize,
+    ) {
+        let quant = &self.h.quant;
+        let segment = usize::from(b.segment_id);
+        let qindex = self.h.qindex(segment, Some(b.q_index.into()));
+        let dc = quant.quantizer(qindex, quant.dc_delta[plane]) as u32;
+        let ac = quant.quantizer(qindex, quant.ac_delta[plane]) as u32;
+        let (w, h) = size.dims();
+        let shift = u32::from(w * h > 256) + u32::from(w * h > 1024) + u32::from(use_tcq);
+        let matrix = self.h.qm.as_ref().filter(|_| tx_type < IDTX).and_then(|qm| {
+            let level = if w > 8 || h > 8 {
+                qm.large_level[plane]
+            } else {
+                qm.segment_level[plane][segment]
+            };
+            let matrix = QUANTIZER_MATRIX.get(usize::from(level))?;
+            Some(&matrix[usize::from(plane > 0)][usize::from(QM_OFFSET[size.index()])..])
+        });
+        let max = 1i32 << (7 + self.seq.bit_depth);
+        let coefs = &mut self.out.coefs[start..];
+        for &pos in scan {
+            let pos = usize::from(pos);
+            let value = coefs[pos];
+            if value == 0 {
+                continue;
+            }
+            let mut q = if pos == 0 { dc } else { ac };
+            if let Some(matrix) = matrix {
+                q = (q * u32::from(matrix[pos]) + 16) >> 5;
+            }
+            let product = value.unsigned_abs().wrapping_mul(q) & 0xff_ffff;
+            let magnitude = (((product + 4) >> 3) >> shift) as i32;
+            coefs[pos] = (if value < 0 { -magnitude } else { magnitude }).clamp(-max, max - 1);
+        }
+    }
+}
+
+/// Properties of a block for [`TileParser::regular_coefs`].
+struct Regular {
+    plane: usize,
+    class: TxClass,
+    size_ctx: usize,
+    dc_sign_ctx: usize,
+    use_tcq: bool,
+    hiding: bool,
+    tw: usize,
+    start: usize,
+}

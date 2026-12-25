@@ -5,17 +5,22 @@
 #![forbid(unsafe_code)]
 
 mod bits;
+mod block;
 mod frame;
 mod obu;
 mod sequence;
+mod symbol;
 pub mod tables;
 mod tile;
+mod tile_data;
 
 pub use bits::BitReader;
+pub use block::*;
 pub use frame::*;
 pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
 pub use sequence::{ChromaFormat, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize};
 pub use tile::TileInfo;
+pub use tile_data::parse_tile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
