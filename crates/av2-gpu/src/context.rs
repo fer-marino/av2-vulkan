@@ -68,8 +68,11 @@ impl std::error::Error for Error {}
 
 /// Timestamps that a submission can write, see [`Context::write_timestamp`].
 const TIMESTAMPS: usize = 16;
+const MAX_QUEUES: usize = 4;
 
-/// A Vulkan device with one compute queue.
+/// A Vulkan device with its compute queues.
+///
+/// `AV2_QUEUES` sets how many queues are used at most.
 ///
 /// Set `AV2_VALIDATION=1` to enable the Khronos validation layer; its errors
 /// are printed and counted in [`Context::validation_errors`].
@@ -84,10 +87,8 @@ pub struct Context {
     /// Whether a workgroup can wait for others that started earlier.
     pub(crate) runs_all_workgroups: bool,
     pub(crate) device: ash::Device,
-    queue: Mutex<Queue>,
+    queues: Vec<Queue>,
     queue_family: u32,
-    /// Counts the submissions that are complete.
-    timeline: vk::Semaphore,
     pipelines: Mutex<Pipelines>,
     timestamp_bits: u32,
 }
@@ -131,7 +132,11 @@ impl Context {
         };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let priorities = [1.0];
+        // More queues than the device has share some, which is only useful for tests.
+        let count = std::env::var("AV2_QUEUES").ok().and_then(|count| count.parse().ok());
+        let available = families[family as usize].queue_count as usize;
+        let count = count.unwrap_or(available.min(MAX_QUEUES)).max(1);
+        let priorities = vec![1.0; available.min(count)];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
@@ -152,7 +157,8 @@ impl Context {
                 return Err(e.into());
             }
         };
-        let queue = unsafe { device.get_device_queue(family, 0) };
+        let shared = |i| Arc::new(Mutex::new(unsafe { device.get_device_queue(family, i) }));
+        let raw: Vec<_> = (0..priorities.len() as u32).map(shared).collect();
         let mut context = Self {
             memory: unsafe { instance.get_physical_device_memory_properties(physical) },
             limits: properties.limits,
@@ -163,9 +169,8 @@ impl Context {
             debug: None,
             validation_errors,
             device,
-            queue: Mutex::new(Queue { raw: queue, last: 0 }),
+            queues: Vec::new(),
             queue_family: family,
-            timeline: vk::Semaphore::null(),
             pipelines: Mutex::default(),
             timestamp_bits: families[family as usize].timestamp_valid_bits,
         };
@@ -180,10 +185,14 @@ impl Context {
             let messenger = unsafe { debug.create_debug_utils_messenger(&info, None)? };
             context.debug = Some((debug, messenger));
         }
-        let mut kind =
-            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
-        context.timeline = unsafe { context.device.create_semaphore(&info, None)? };
+        for i in 0..count {
+            let mut kind =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+            let timeline = unsafe { context.device.create_semaphore(&info, None)? };
+            let raw = raw[i % raw.len()].clone();
+            context.queues.push(Queue { raw, last: Mutex::new(0), timeline });
+        }
         Ok(Arc::new(context))
     }
 
@@ -231,23 +240,41 @@ impl Context {
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
     }
 
-    /// Records commands, submits them and waits until they finish. Returns the
+    /// Records commands, submits them after `after`, and waits until they finish. Returns the
     /// host time from the submission until then, and the times between the timestamps
     /// 0 to `N` if the queue supports them. The commands must have written these.
     pub(crate) fn run<const N: usize>(
         self: &Arc<Self>,
+        after: Option<Point>,
         record: impl FnOnce(Commands),
     ) -> Result<(Duration, Option<[Duration; N]>)> {
         let mut submission = Submission::new(self)?;
         let start = Instant::now();
-        let number = submission.submit(record)?;
-        self.wait(number)?;
+        submission.submit(self.choose_queue(after), after, record)?;
+        submission.wait()?;
         Ok((start.elapsed(), submission.timestamp_deltas()?))
     }
 
-    /// Waits until the submission with this number and all before it are complete.
-    pub(crate) fn wait(&self, number: u64) -> Result<()> {
-        let (semaphores, values) = ([self.timeline], [number]);
+    /// The best queue for commands that need the result of `after`: the same queue as the
+    /// last of these that is not complete, or else the one with the least work.
+    pub(crate) fn choose_queue(&self, after: impl IntoIterator<Item = Point>) -> usize {
+        // An error shows up again when submitting.
+        let waiting = |queue: &Queue| {
+            let done = unsafe { self.device.get_semaphore_counter_value(queue.timeline) };
+            queue.last().saturating_sub(done.unwrap_or(0))
+        };
+        let is_pending = |point: &Point| {
+            let queue = &self.queues[point.queue];
+            queue.last().saturating_sub(waiting(queue)) < point.number
+        };
+        let pending = after.into_iter().filter(is_pending).last();
+        let least = || (0..self.queues.len()).min_by_key(|&i| waiting(&self.queues[i]));
+        pending.map(|point| point.queue).or_else(least).unwrap_or(0)
+    }
+
+    /// Waits until this submission and all before it on its queue are complete.
+    pub(crate) fn wait(&self, point: Point) -> Result<()> {
+        let (semaphores, values) = ([self.queues[point.queue].timeline], [point.number]);
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
         unsafe { self.device.wait_semaphores(&info, u64::MAX)? };
         Ok(())
@@ -257,7 +284,9 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_semaphore(self.timeline, None);
+            for queue in &self.queues {
+                self.device.destroy_semaphore(queue.timeline, None);
+            }
             self.pipelines().destroy(&self.device);
             self.device.destroy_device(None);
             if let Some((debug, messenger)) = &self.debug {
@@ -275,10 +304,25 @@ pub(crate) struct Commands {
     queries: vk::QueryPool,
 }
 
-/// The queue with the number of the last submission.
+/// A queue with the number of its last submission.
 struct Queue {
-    raw: vk::Queue,
-    last: u64,
+    raw: Arc<Mutex<vk::Queue>>,
+    last: Mutex<u64>,
+    /// The number of the last submission that is complete.
+    timeline: vk::Semaphore,
+}
+
+impl Queue {
+    fn last(&self) -> u64 {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The end of a submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Point {
+    queue: usize,
+    number: u64,
 }
 
 /// Command buffers whose memory is used again when they are complete.
@@ -289,8 +333,7 @@ pub(crate) struct Submission {
     queries: vk::QueryPool,
     buffers: [vk::CommandBuffer; Self::PARTS],
     used: usize,
-    /// Number of the last submission.
-    last: u64,
+    last: Point,
 }
 
 impl Submission {
@@ -304,7 +347,7 @@ impl Submission {
             queries: vk::QueryPool::null(),
             buffers: Default::default(),
             used: 0,
-            last: 0,
+            last: Point::default(),
         };
         let device = &context.device;
         let info = vk::CommandPoolCreateInfo::default()
@@ -333,14 +376,20 @@ impl Submission {
         Ok(())
     }
 
-    /// Waits until everything that was submitted is complete.
+    /// Waits until everything that was submitted since the last reset is complete. All of
+    /// it must be on one queue.
     pub fn wait(&self) -> Result<()> {
         self.context.wait(self.last)
     }
 
-    /// Records and submits commands. They start after all commands of earlier
-    /// submissions and see their writes. Returns the number for [`Context::wait`].
-    pub fn submit(&mut self, record: impl FnOnce(Commands)) -> Result<u64> {
+    /// Records and submits commands. They start after all commands of earlier submissions
+    /// to the same queue and of those in `after`, and see their writes.
+    pub fn submit(
+        &mut self,
+        queue: usize,
+        after: impl IntoIterator<Item = Point>,
+        record: impl FnOnce(Commands),
+    ) -> Result<Point> {
         let device = &self.context.device;
         let commands = Commands { raw: self.buffers[self.used], queries: self.queries };
         let begin = vk::CommandBufferBeginInfo::default()
@@ -355,18 +404,35 @@ impl Submission {
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
 
-        let mut queue = self.context.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let (signal, buffers) = ([self.context.timeline], [commands.raw]);
-        let values = [queue.last + 1];
-        let mut timeline =
-            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        // The last submission of each other queue.
+        let mut numbers = vec![0; self.context.queues.len()];
+        for point in after.into_iter().filter(|point| point.queue != queue) {
+            numbers[point.queue] = point.number.max(numbers[point.queue]);
+        }
+        let waits = self.context.queues.iter().zip(numbers).filter(|&(_, number)| number > 0);
+        let (waits, wait_values): (Vec<_>, Vec<_>) =
+            waits.map(|(queue, number)| (queue.timeline, number)).unzip();
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+
+        let target = &self.context.queues[queue];
+        let mut last = target.last.lock().unwrap_or_else(|e| e.into_inner());
+        let (signal, buffers) = ([target.timeline], [commands.raw]);
+        let values = [*last + 1];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&values);
         let submits = [vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stages)
             .command_buffers(&buffers)
             .signal_semaphores(&signal)
             .push_next(&mut timeline)];
-        unsafe { device.queue_submit(queue.raw, &submits, vk::Fence::null())? };
-        queue.last += 1;
-        self.last = queue.last;
+        {
+            let raw = target.raw.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { device.queue_submit(*raw, &submits, vk::Fence::null())? };
+        }
+        *last += 1;
+        self.last = Point { queue, number: *last };
         Ok(self.last)
     }
 
@@ -440,7 +506,17 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let family = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE));
+        // More queues let independent frames overlap. If there are as many, one without
+        // graphics does not compete with the desktop.
+        let has_compute = |f: &vk::QueueFamilyProperties| {
+            f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+        };
+        let family = (0..families.len()).filter(|&i| has_compute(&families[i])).max_by_key(|&i| {
+            let family = &families[i];
+            let graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+            let count = (family.queue_count as usize).min(MAX_QUEUES);
+            (family.timestamp_valid_bits > 0, count, !graphics, std::cmp::Reverse(i))
+        });
         let Some(family) = family else { continue };
         let rank = match properties.device_type {
             vk::PhysicalDeviceType::DISCRETE_GPU => 3,

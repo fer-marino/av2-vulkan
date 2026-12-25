@@ -12,11 +12,11 @@ use std::{
 };
 
 /// Frames that the device can work on at the same time.
-const FRAMES_IN_FLIGHT: usize = 4;
+const FRAMES_IN_FLIGHT: usize = 6;
 /// OBUs that wait for the parser.
 const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode symbols and motion vectors. Each needs memory for a frame.
-const MAX_FRAME_THREADS: usize = 8;
+const MAX_FRAME_THREADS: usize = 16;
 
 type Prepared = Result<PreparedFrame>;
 
@@ -37,7 +37,8 @@ impl Decoder {
         let mut grain_pass = GrainPass::new(context, FRAMES_IN_FLIGHT)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let frame_threads = cores.min(MAX_FRAME_THREADS);
+        // Many of them wait for the symbols or motion vectors of earlier frames.
+        let frame_threads = (2 * cores).min(MAX_FRAME_THREADS);
         // This also limits how many frames wait for the reconstruction.
         let (parsed, parts) = sync_channel(frame_threads);
         let (pictures, output) = channel();
@@ -122,7 +123,7 @@ impl Decoder {
 
     /// Takes one OBU. Returns the pictures that became ready to show, which can belong
     /// to earlier OBUs. The same holds for errors. The device may still work on the
-    /// pictures, but commands that are submitted from now on see them complete.
+    /// pictures, but [`Picture::read`] waits for it.
     ///
     /// Waits if the decoder is too far behind.
     pub fn decode(&mut self, obu: &Obu) -> Result<Vec<Arc<Picture>>> {

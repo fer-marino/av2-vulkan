@@ -1,6 +1,6 @@
 //! Decoding of whole frames.
 use crate::{
-    context::{barrier, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
+    context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     filters::{FilterInput, FilterPass},
     inter::{InterInput, InterPass, RefinedMotion},
     predict::{PredictInput, PredictPass, PreparedBlocks},
@@ -49,6 +49,8 @@ pub struct Picture {
     context: Arc<Context>,
     pub(crate) samples: Buffer<u16>,
     pub(crate) layouts: Vec<PlaneLayout>,
+    /// When the samples are complete.
+    pub(crate) ready: Point,
     /// The size to show. The planes contain the coded area.
     pub width: u32,
     pub height: u32,
@@ -58,9 +60,9 @@ pub struct Picture {
 
 impl Picture {
     /// A picture of the same format with other samples.
-    pub(crate) fn with_samples(&self, samples: Buffer<u16>) -> Self {
+    pub(crate) fn with_samples(&self, samples: Buffer<u16>, ready: Point) -> Self {
         let Self { context, layouts, .. } = self;
-        Self { context: context.clone(), samples, layouts: layouts.clone(), ..*self }
+        Self { context: context.clone(), samples, layouts: layouts.clone(), ready, ..*self }
     }
 
     /// Copies the samples to the host.
@@ -68,7 +70,7 @@ impl Picture {
         let count = self.layouts.last().map_or(0, |plane| plane.offset + plane.len);
         let copy = Buffer::<u16>::new(&self.context, count, MemoryUse::Readback)?;
         let context = &self.context;
-        context.run::<0>(|commands| {
+        context.run::<0>(Some(self.ready), |commands| {
             context.copy_buffer(commands, self.samples.raw, copy.raw, count as u64 * 2);
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
@@ -180,8 +182,8 @@ struct SaveTask {
     context: Arc<Context>,
     frame: Arc<CodedFrame>,
     motion: FrameMotion,
-    /// Number of the submission that writes `refined`.
-    submission: u64,
+    /// The submission that writes `refined`.
+    submission: Point,
     refined: RefinedMotion,
     time: Arc<OnceLock<Duration>>,
 }
@@ -306,9 +308,11 @@ impl Slot {
             times,
         });
         pending.times.prepare += start.elapsed();
+        let ready: Vec<_> = pending.pictures.iter().map(|picture| picture.ready).collect();
+        let queue = context.choose_queue(ready.iter().copied());
         // Later frames need the refined motion vectors early.
         if input.stores_mvs {
-            let submission = self.submission.submit(|commands| {
+            let submission = self.submission.submit(queue, ready.iter().copied(), |commands| {
                 record_inter(commands);
                 barrier(device, commands, SHADER_ACCESS, HOST_READ);
             })?;
@@ -341,7 +345,7 @@ impl Slot {
         pending.times.levels = predict.level_count();
 
         let mut result = 0;
-        self.submission.submit(|commands| {
+        let ready = self.submission.submit(queue, ready, |commands| {
             if !input.stores_mvs {
                 record_inter(commands);
             }
@@ -359,6 +363,7 @@ impl Slot {
             context: context.clone(),
             samples: filters.take(result),
             layouts,
+            ready,
             width: header.width,
             height: header.height,
             bit_depth: seq.bit_depth,
@@ -436,7 +441,8 @@ impl FramePass {
     /// the reference frames in the order of `ref_frame_idx`, which this object must have
     /// returned.
     ///
-    /// Commands that are submitted later see the complete picture.
+    /// The device may still work on the picture. Other frames and [`Picture::read`] wait for
+    /// it.
     pub fn start(
         &mut self,
         frame: &Arc<CodedFrame>,

@@ -132,7 +132,8 @@ impl GrainPass {
         };
         let program = &slot.program;
         program.set_buffers(&[picture.samples.raw, samples.raw, tables.raw]);
-        slot.submission.submit(|commands| {
+        let after = Some(picture.ready);
+        let ready = slot.submission.submit(context.choose_queue(after), after, |commands| {
             program.bind(commands, 0);
             for plane in &planes {
                 program.push(commands, 0, &plane.words());
@@ -140,7 +141,7 @@ impl GrainPass {
                 program.dispatch(commands, (w.div_ceil(16), h.div_ceil(8)));
             }
         })?;
-        let result = Arc::new(picture.with_samples(samples));
+        let result = Arc::new(picture.with_samples(samples, ready));
         slot.source = Some(picture.clone());
         slot.result = Some(result.clone());
         Ok(result)

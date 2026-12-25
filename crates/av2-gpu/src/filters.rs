@@ -709,7 +709,7 @@ impl FilterPass {
         }
         times.upload += start.elapsed();
 
-        (times.submit, times.gpu) = context.run(|commands| {
+        (times.submit, times.gpu) = context.run(None, |commands| {
             context.write_timestamp(commands, 0);
             let current = self.record(commands, &frame.header, last, 1);
             let current = self.samples(current);

@@ -291,7 +291,7 @@ impl TransformPass {
         samples.write(0, plane);
         times.upload += start.elapsed();
 
-        let (submit, gpu) = context.run(|commands| {
+        let (submit, gpu) = context.run(None, |commands| {
             context.write_timestamp(commands, 0);
             self.record(commands, batch, bit_depth, target);
             context.write_timestamp(commands, 1);
