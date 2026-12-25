@@ -8,7 +8,11 @@ license.workspace = true
 
 [dependencies]
 ash = "0.38"
+av2-bitstream = { path = "../av2-bitstream" }
 av2-dsp = { path = "../av2-dsp" }
+
+[dev-dependencies]
+av2-decoder = { path = "../av2-decoder" }
 
 [lints]
 workspace = true

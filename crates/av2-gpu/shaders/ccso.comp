@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Cross component sample offset, AV2 specification section 7.19. An invocation
+// adds offsets to a 4x4 unit of B, based on the luma samples of A.
+#include "filters.glsl"
+
+Plane plane;
+ivec4 region;
+
+int score(int x, int y, int center) {
+    int diff = sampleA(position(0, clamp(x, region.x, region.y - 1),
+        clamp(y, region.z, region.w - 1))) - center;
+    if (diff > plane.ccsoStep && plane.ccsoClassifier == 0) return 2;
+    return int(diff >= -plane.ccsoStep);
+}
+
+int filterSample(int x, int y, int value) {
+    int lumaX = x << plane.ssX, lumaY = y << plane.ssY;
+    int center = sampleA(position(0, lumaX, lumaY));
+    int index = (center >> plane.ccsoBandShift) * 9;
+    if (plane.ccsoBandOnly == 0) {
+        index += score(lumaX + plane.ccsoDx, lumaY + plane.ccsoDy, center) * 3;
+        index += score(lumaX - plane.ccsoDx, lumaY - plane.ccsoDy, center);
+    }
+    return clip(value + side[plane.ccsoOffsets + index]);
+}
+
+void main() {
+    plane = planes[planeIndex];
+    ivec2 unit = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(unit * 4, ivec2(plane.width, plane.height)))) return;
+    int cell = cellAt(unit.x * 4 << plane.ssX, unit.y * 4 << plane.ssY);
+    if ((side[cell + CELL_FLAGS] >> planeIndex & 1) == 0) return;
+    if ((unitAt(planeIndex, unit.x, unit.y) & LOSSLESS) != 0u) return;
+    region = bounds(cell + CELL_REGION);
+    for (int y = unit.y * 4; y < unit.y * 4 + 4; y++) {
+        for (int x = unit.x * 4; x < unit.x * 4 + 4; x += 2) {
+            int at = position(planeIndex, x, y) >> 1;
+            int first = filterSample(x, y, int(b[at] & 0xffffu));
+            int second = filterSample(x + 1, y, int(b[at] >> 16));
+            b[at] = uint(first | second << 16);
+        }
+    }
+}

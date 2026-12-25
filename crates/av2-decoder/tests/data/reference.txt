@@ -14,6 +14,7 @@ odd_size a8ada1e4f50374a4
 quant_matrix 8c7fd3d7b682358b
 reduced_tx fdb4587546f20d5e
 reduced_tx_partitions 0c84f2f36567ea9f
+rows 2634cfa2db04bfcf
 screen cd70da61b438dba2
 segments a40ec25b01de860b
 superblock256 997536fb9ddaede5

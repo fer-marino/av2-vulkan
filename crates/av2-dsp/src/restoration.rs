@@ -113,16 +113,49 @@ pub fn wiener_ns(
     round2(sum, 7).clamp(0, (1 << bit_depth) - 1) as u16
 }
 
-/// Frame level inputs of the pixel classified Wiener filter.
-#[derive(Clone, Copy, Debug)]
+/// The pixel classified Wiener filter with its frame level inputs.
+#[derive(Clone, Debug)]
 pub struct Classifier {
-    pub qindex: i32,
-    /// get_q( qindex, 0 )
-    pub quantizer: i32,
+    /// Which of the four sets of filters is used.
+    pub filter_set: usize,
+    /// What is added to each feature, for each number of skipped samples.
+    pub bias: [[i32; 4]; 37],
     pub bit_depth: u32,
 }
 
 impl Classifier {
+    /// `quantizer` is get_q( qindex, 0 ).
+    pub fn new(qindex: i32, quantizer: i32, bit_depth: u32) -> Self {
+        const MODE_WEIGHTS: [[i64; 3]; 4] =
+            [[-527, 15325, 321], [26436, -17705, 17905], [366, -147, -194], [202, -267, -179]];
+        const MODE_OFFSETS: [i64; 4] = [-547, -21565, -573, -680];
+        const QSTEP_SHIFT: u32 = 13;
+        // get_filter_set_index()
+        let filter_set = match qindex {
+            ..130 => 0,
+            130..190 => 1,
+            190..220 => 2,
+            _ => 3,
+        };
+        // get_qval_given_tskip()
+        let qstep = i64::from(round2(quantizer, bit_depth - 8));
+        let bias = std::array::from_fn(|skipped| {
+            let skipped = 7 * skipped as i64;
+            let product = (skipped * qstep + 128) >> 8;
+            std::array::from_fn(|i| {
+                let [skip_weight, step_weight, product_weight] = MODE_WEIGHTS[i];
+                let value = skip_weight * (skipped << (QSTEP_SHIFT - 8))
+                    + step_weight * qstep
+                    + product_weight * product;
+                let value = 255 * (MODE_OFFSETS[i] + round2_signed(value, QSTEP_SHIFT));
+                // Features are below 2^29 and results above 2^22 all count as the
+                // largest one, so this limit changes nothing. It avoids overflow.
+                value.clamp(-(1 << 30), 1 << 30) as i32
+            })
+        });
+        Self { filter_set, bias, bit_depth }
+    }
+
     /// The class of the 4x4 block at (`x`, `y`). `block_end` is the last column
     /// of the 64x64 block inside the tile, `skip` returns LrTxSkip.
     pub fn class(
@@ -132,11 +165,8 @@ impl Classifier {
         block_end: isize,
         skip: impl Fn(isize, isize) -> bool,
     ) -> usize {
-        const NORMALIZER: [i64; 3] = [3739, 3273, 3074];
-        const MODE_WEIGHTS: [[i64; 3]; 4] =
-            [[-527, 15325, 321], [26436, -17705, 17905], [366, -147, -194], [202, -267, -179]];
-        const MODE_OFFSETS: [i64; 4] = [-547, -21565, -573, -680];
-        let mut features = [0i64; 4];
+        const NORMALIZER: [i32; 3] = [3739, 3273, 3074];
+        let mut features = [0; 4];
         let mut skipped = 0;
         for dy in -1..=4 {
             for dx in -1..=4 {
@@ -144,49 +174,29 @@ impl Classifier {
                 let center = 2 * source.at(col, row);
                 let second = |dx: isize, dy: isize| {
                     let sum = source.at(col + dx, row + dy) + source.at(col - dx, row - dy);
-                    i64::from((sum - center).abs())
+                    (sum - center).abs()
                 };
                 features[1] += second(0, 1);
                 features[2] += second(1, -1);
                 features[3] += second(1, 1);
-                skipped += i64::from(skip(col, row));
+                skipped += usize::from(skip(col, row));
             }
         }
         for (feature, normalizer) in features[1..].iter_mut().zip(NORMALIZER) {
             let shift = self.bit_depth - 8;
             *feature = (*feature * normalizer + (1 << shift >> 1)) >> shift;
         }
-        let skipped = skipped * 7;
-        // get_qval_given_tskip()
-        const QSTEP_SHIFT: u32 = 13;
-        let qstep = i64::from(round2(self.quantizer, self.bit_depth - 8));
-        let product = (skipped * qstep + 128) >> 8;
         let mut lut_index = 0;
-        for i in 0..4 {
-            let [skip_weight, step_weight, product_weight] = MODE_WEIGHTS[i];
-            let value = skip_weight * (skipped << (QSTEP_SHIFT - 8))
-                + step_weight * qstep
-                + product_weight * product;
-            let value = 255 * (MODE_OFFSETS[i] + round2_signed(value, QSTEP_SHIFT));
-            let value = round2_signed(features[i] + value, 14).clamp(0, 255) >> 5;
+        for (feature, bias) in features.iter().zip(self.bias[skipped]) {
+            let value = round2_signed(i64::from(feature + bias), 14).clamp(0, 255) >> 5;
             lut_index = lut_index << 3 | value as usize;
         }
         PC_WIENER_LUT_TO_CLASS[lut_index].into()
     }
 
-    /// get_filter_set_index()
-    fn filter_set(&self) -> usize {
-        match self.qindex {
-            ..130 => 0,
-            130..190 => 1,
-            190..220 => 2,
-            _ => 3,
-        }
-    }
-
     /// Filters one sample with the filter of its class.
     pub fn filter(&self, source: &Padded, (x, y): (isize, isize), class: usize) -> u16 {
-        let set = self.filter_set();
+        let set = self.filter_set;
         let filter = &PC_WIENER_FILTERS[set][usize::from(PC_WIENER_SUB_CLASSIFY[set][class])];
         let mut sum = source.at(x, y) << 7;
         // The first 24 taps are those of the non-separable filter; then the center.

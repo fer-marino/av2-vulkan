@@ -35,6 +35,8 @@ name = "av2-gpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "av2-bitstream",
+ "av2-decoder",
  "av2-dsp",
 ]
 

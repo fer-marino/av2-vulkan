@@ -51,8 +51,8 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Timestamps that every submission writes, see [`Context::write_timestamp`].
-pub(crate) const TIMESTAMPS: usize = 3;
+/// Timestamps that a submission can write, see [`Context::write_timestamp`].
+const TIMESTAMPS: usize = 16;
 
 /// A Vulkan device with one compute queue.
 ///
@@ -175,8 +175,8 @@ impl Context {
         self.validation_errors.load(Ordering::Relaxed)
     }
 
-    /// Records the time at which all earlier commands have finished. The commands
-    /// passed to [`Context::run`] must write each of the `TIMESTAMPS` once.
+    /// Records the time at which all earlier commands have finished. Each index
+    /// below `TIMESTAMPS` can be used once in a call of [`Context::run`].
     pub(crate) fn write_timestamp(&self, commands: vk::CommandBuffer, index: u32) {
         if self.queries != vk::QueryPool::null() {
             let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -184,15 +184,15 @@ impl Context {
         }
     }
 
-    /// The times between the timestamps of the last submission, if the queue
-    /// supports timestamps.
-    pub(crate) fn timestamp_deltas(&self) -> Result<Option<[Duration; TIMESTAMPS - 1]>> {
+    /// The times between timestamps 0 to `N` of the last submission, which must
+    /// have written them, if the queue supports timestamps.
+    pub(crate) fn timestamp_deltas<const N: usize>(&self) -> Result<Option<[Duration; N]>> {
         if self.queries == vk::QueryPool::null() {
             return Ok(None);
         }
-        let mut ticks = [0u64; TIMESTAMPS];
+        let mut ticks = vec![0u64; N + 1];
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
-        unsafe { self.device.get_query_pool_results(self.queries, 0, &mut ticks, flags)? };
+        unsafe { self.device.get_query_pool_results(self.queries, 0, &mut ticks[..], flags)? };
         // Timestamps wrap at their number of valid bits.
         let mask = u64::MAX >> (64 - self.timestamp_bits);
         Ok(Some(std::array::from_fn(|i| {
@@ -289,12 +289,30 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
     best.map(|(_, physical, family)| (physical, family)).ok_or(too_old.unwrap_or(Error::NoDevice))
 }
 
+/// Makes writes of earlier commands visible to later ones.
+pub(crate) fn barrier(
+    device: &ash::Device,
+    commands: vk::CommandBuffer,
+    from: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    to: (vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let memory = [vk::MemoryBarrier2::default()
+        .src_stage_mask(from.0)
+        .src_access_mask(from.1)
+        .dst_stage_mask(to.0)
+        .dst_access_mask(to.1)];
+    let info = vk::DependencyInfo::default().memory_barriers(&memory);
+    unsafe { device.cmd_pipeline_barrier2(commands, &info) };
+}
+
 /// What a [`Buffer`] is for, which decides its memory type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryUse {
     /// Written by the host and used by shaders. Device memory where that is
     /// mappable. The host must not read it: such memory is usually uncached.
     Upload,
+    /// Used by the device only.
+    Device,
     /// Written by the device and read by the host, in cached memory if the
     /// device has any.
     Readback,
@@ -310,12 +328,14 @@ impl MemoryUse {
         const BOTH: P = P::from_raw(COHERENT.as_raw() | CACHED.as_raw());
         match self {
             Self::Upload => &[MAPPED, COHERENT],
+            Self::Device => &[P::DEVICE_LOCAL],
             Self::Readback => &[BOTH, CACHED, COHERENT],
         }
     }
 }
 
-/// A mapped storage buffer with room for `capacity` values of `T`.
+/// A storage buffer with room for `capacity` values of `T`. It is mapped unless
+/// it is for [`MemoryUse::Device`].
 pub struct Buffer<T: Copy> {
     context: Arc<Context>,
     pub(crate) raw: vk::Buffer,
@@ -375,6 +395,9 @@ impl<T: Copy> Buffer<T> {
         unsafe {
             buffer.memory = result?;
             device.bind_buffer_memory(raw, buffer.memory, 0)?;
+            if memory_use == MemoryUse::Device {
+                return Ok(buffer);
+            }
             buffer.data = device
                 .map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
                 .cast();
@@ -409,22 +432,23 @@ impl<T: Copy> Buffer<T> {
 
     /// Copies `data` to the buffer, starting at element `at`.
     pub fn write(&mut self, at: usize, data: &[T]) {
-        assert!(self.coherent, "upload memory is coherent");
+        assert!(!self.data.is_null() && self.coherent, "this is an upload buffer");
         assert!(at <= self.capacity && data.len() <= self.capacity - at);
         // The memory is mapped, and no GPU work is pending because Context::run waits.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(at), data.len()) };
     }
 
-    /// Copies the first values of the buffer to `out`. They must have been written
-    /// by the device or the host, and made available to the host by a barrier.
-    pub fn read(&self, out: &mut [T]) -> Result<()> {
-        assert!(out.len() <= self.capacity);
+    /// Copies values from element `at` on to `out`. They must have been written by
+    /// the device or the host, and made available to the host by a barrier.
+    pub fn read(&self, at: usize, out: &mut [T]) -> Result<()> {
+        assert!(!self.data.is_null());
+        assert!(at <= self.capacity && out.len() <= self.capacity - at);
         if !self.coherent {
             let range = [vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)];
             unsafe { self.context.device.invalidate_mapped_memory_ranges(&range)? };
         }
         // The memory is mapped, and no GPU work is pending because Context::run waits.
-        unsafe { std::ptr::copy_nonoverlapping(self.data, out.as_mut_ptr(), out.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
         Ok(())
     }
 }

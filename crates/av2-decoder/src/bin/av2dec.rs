@@ -18,13 +18,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = std::fs::File::create(output)?;
     let mut decoder = Decoder::default();
     for obu in ObuIter::new(&data) {
+        let Some(coded) = decoder.parse(&obu?)? else { continue };
         let mut stages: Vec<(Stage, Vec<Plane>)> = Vec::new();
         let mut inspect = |stage, planes: &[Plane]| {
             if dump.is_some() {
                 stages.push((stage, planes.to_vec()));
             }
         };
-        let Some(frame) = decoder.decode(&obu?, &mut inspect)? else { continue };
+        let frame = coded.reconstruct(&mut inspect);
         for (stage, planes) in &stages {
             let name = match stage {
                 Stage::Reconstruction => "recon",

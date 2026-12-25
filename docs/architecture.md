@@ -64,6 +64,18 @@ detected at run time and must have a fallback.
 - `Context::run` waits for the queue and buffers are allocated per call. That is
   fine for tests, not for playback. Frames in flight need a buffer ring.
 
+## Filter stage
+
+- The planes go through three buffers: reconstructed and deblocked in place, then
+  after CDEF and CCSO, then after loop restoration.
+- The CPU gives the shaders one word per 4x4 unit of each plane (transform edges
+  and size, quantizer index, skip) and one record per 64x64 luma area (tile
+  limits, CDEF index, on/off flags). They derive the rest.
+- All edges of one deblocking pass run in parallel. This is safe because a filter
+  never reads samples that another edge of the same pass changes.
+- Samples are fetched one at a time from 32-bit words. Reading each neighborhood
+  once per workgroup is the first thing to try if loop restoration is too slow.
+
 ## Testing
 
 AVM v1.0.0 is the reference. Each stage has a scalar model checked against AVM,

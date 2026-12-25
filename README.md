@@ -12,8 +12,8 @@ no inter frames.**
 | Headers, symbol decoding, block parsing | done for intra frames, except intra block copy and user-defined quantizer matrices |
 | Dequantization, transforms, intra prediction | done on the CPU, bit-exact with the reference decoder |
 | Deblocking, CDEF, CCSO, loop restoration, guided detail filter | done on the CPU for intra frames, bit-exact with the reference decoder |
-| Inverse primary transforms on the GPU | done, bit-exact with the CPU |
-| Other reconstruction stages on the GPU | not started |
+| Inverse primary transforms and in-loop filters on the GPU | done for intra frames, bit-exact with the CPU |
+| Intra prediction and the rest of reconstruction on the GPU | not started |
 | Inter frames, film grain | not started |
 | Encoder | not started |
 
@@ -46,11 +46,16 @@ To decode a stream of key frames to raw planar video:
 - `AV2_VALIDATION=1` enables the Khronos validation layer.
 
 `glslangValidator` is used if installed; otherwise the build uses the checked-in
-SPIR-V. After a shader change, update that file too:
+SPIR-V. After a shader change, update those files too:
 
-    glslangValidator -V --target-env vulkan1.3 \
-      crates/av2-gpu/shaders/inverse_transform.comp \
-      -o crates/av2-gpu/shaders/inverse_transform.spv
+    cd crates/av2-gpu/shaders
+    for s in *.comp; do glslangValidator -V --target-env vulkan1.3 $s -o ${s%.comp}.spv; done
+
+To time the filters on a frame, encode a large picture and run the benchmark:
+
+    cargo run --release -p av2-decoder --example test_clip -- 3840 2160 10 clip.y4m
+    avmenc --obu --limit=1 --cpu-used=9 --enable-intrabc=0 --end-usage=q --qp=120 clip.y4m -o clip.obu
+    cargo run --release -p av2-gpu --example bench_filters -- clip.obu
 
 ## License
 

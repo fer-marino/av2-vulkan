@@ -1,0 +1,148 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Constrained directional enhancement filter, AV2 specification section 7.18.
+// An invocation filters all planes of an 8x8 luma block from A to B.
+#include "filters.glsl"
+
+const int DIV_TABLE[9] = int[](0, 840, 420, 280, 210, 168, 140, 120, 105);
+// (column, row) of the taps.
+const ivec2 DIRECTIONS[16] = ivec2[](
+    ivec2(1, -1), ivec2(2, -2), ivec2(1, 0), ivec2(2, -1),
+    ivec2(1, 0), ivec2(2, 0), ivec2(1, 0), ivec2(2, 1),
+    ivec2(1, 1), ivec2(2, 2), ivec2(0, 1), ivec2(1, 2),
+    ivec2(0, 1), ivec2(0, 2), ivec2(0, 1), ivec2(-1, 2));
+const int DIRECTIONS_422[8] = int[](7, 0, 2, 4, 5, 6, 6, 6);
+
+// Returns the direction and the variance.
+ivec2 findDirection(ivec2 origin) {
+    int partial[8][15];
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 15; j++) partial[i][j] = 0;
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            int x = (sampleA(position(0, origin.x + j, origin.y + i)) >> (bitDepth - 8)) - 128;
+            partial[0][i + j] += x;
+            partial[1][i + j / 2] += x;
+            partial[2][i] += x;
+            partial[3][3 + i - j / 2] += x;
+            partial[4][7 + i - j] += x;
+            partial[5][3 - i / 2 + j] += x;
+            partial[6][j] += x;
+            partial[7][i / 2 + j] += x;
+        }
+    }
+    int cost[8];
+    for (int i = 0; i < 8; i++) {
+        int sum = 0;
+        if ((i & 3) == 2) {
+            for (int j = 0; j < 8; j++) sum += partial[i][j] * partial[i][j];
+            sum *= DIV_TABLE[8];
+        } else if ((i & 3) == 0) {
+            for (int j = 0; j < 7; j++) {
+                int p = partial[i][j], q = partial[i][14 - j];
+                sum += (p * p + q * q) * DIV_TABLE[j + 1];
+            }
+            sum += partial[i][7] * partial[i][7] * DIV_TABLE[8];
+        } else {
+            for (int j = 3; j < 8; j++) sum += partial[i][j] * partial[i][j];
+            sum *= DIV_TABLE[8];
+            for (int j = 0; j < 3; j++) {
+                int p = partial[i][j], q = partial[i][10 - j];
+                sum += (p * p + q * q) * DIV_TABLE[2 * j + 2];
+            }
+        }
+        cost[i] = sum;
+    }
+    int best = 0;
+    for (int i = 1; i < 8; i++)
+        if (cost[i] > cost[best]) best = i;
+    return ivec2(best, (cost[best] - cost[(best + 4) & 7]) >> 10);
+}
+
+int constrain(int diff, int threshold, int shift) {
+    if (threshold == 0) return 0;
+    int size = abs(diff);
+    return clamp(threshold - (size >> shift), 0, size) * sign(diff);
+}
+
+int planeId;
+ivec4 region;
+int center, low, high;
+
+int taps(ivec2 at, int direction, int k, int strength, int shift) {
+    ivec2 offset = DIRECTIONS[(direction & 7) * 2 + k];
+    int sum = 0;
+    for (int side = -1; side <= 1; side += 2) {
+        ivec2 from = at + side * offset;
+        if (from.x >= region.x && from.x < region.y && from.y >= region.z && from.y < region.w) {
+            int value = sampleA(position(planeId, from.x, from.y));
+            sum += constrain(value - center, strength, shift);
+            low = min(low, value);
+            high = max(high, value);
+        }
+    }
+    return sum;
+}
+
+int shiftFor(int damping, int strength) {
+    return strength == 0 ? 0 : max(damping - findMSB(strength), 0);
+}
+
+int filterSample(ivec2 at, int direction, int primary, int secondary, int damping) {
+    center = sampleA(position(planeId, at.x, at.y));
+    low = high = center;
+    ivec2 weights = (primary >> (bitDepth - 8) & 1) == 0 ? ivec2(4, 2) : ivec2(3, 3);
+    int shiftP = shiftFor(damping, primary), shiftS = shiftFor(damping, secondary);
+    int sum = 0;
+    for (int k = 0; k < 2; k++) {
+        sum += weights[k] * taps(at, direction, k, primary, shiftP);
+        sum += (2 - k) * taps(at, direction + 6, k, secondary, shiftS);
+        sum += (2 - k) * taps(at, direction + 2, k, secondary, shiftS);
+    }
+    return clamp(center + ((8 + sum - int(sum < 0)) >> 4), low, high);
+}
+
+bool lossless(int plane, ivec2 block) {
+    ivec2 ss = ivec2(planes[plane].ssX, planes[plane].ssY);
+    ivec2 unit = block * 2 >> ss, last = (block * 2 + 1) >> ss;
+    for (int y = unit.y; y <= last.y; y++)
+        for (int x = unit.x; x <= last.x; x++)
+            if ((unitAt(plane, x, y) & LOSSLESS) != 0u) return true;
+    return false;
+}
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(block * 2, ivec2(miCols, miRows)))) return;
+    int cell = cellAt(block.x * 8, block.y * 8);
+    int index = side[cell + CELL_CDEF];
+    if (index < 0 || lossless(0, block)) return;
+    ivec2 found = findDirection(block * 8);
+    int planeCount = planeIndex;
+    for (planeId = 0; planeId < planeCount; planeId++) {
+        if (planeId == 1 && lossless(1, block)) return;
+        int strengths = cdefStrengths + index * 4 + (planeId > 0 ? 2 : 0);
+        int primary = side[strengths] << (bitDepth - 8);
+        int secondary = side[strengths + 1] << (bitDepth - 8);
+        ivec2 ss = ivec2(planes[planeId].ssX, planes[planeId].ssY);
+        int direction = found.x;
+        if (primary == 0) direction = 0;
+        else if (planeId > 0 && ss == ivec2(1, 0)) direction = DIRECTIONS_422[direction];
+        if (planeId == 0) {
+            int log2 = min(findMSB(max(found.y >> 6, 1)), 12);
+            primary = found.y != 0 ? (primary * (4 + log2) + 8) >> 4 : 0;
+        }
+        int damping = cdefDamping + bitDepth - 8 - (planeId > 0 ? 1 : 0);
+        region = bounds(cell + CELL_REGION) >> ivec4(ss.xx, ss.yy);
+        ivec2 origin = block * 8 >> ss, size = ivec2(8) >> ss;
+        for (int y = 0; y < size.y; y++) {
+            for (int x = 0; x < size.x; x += 2) {
+                ivec2 at = origin + ivec2(x, y);
+                int first = filterSample(at, direction, primary, secondary, damping);
+                int next =
+                    filterSample(at + ivec2(1, 0), direction, primary, secondary, damping);
+                b[position(planeId, at.x, at.y) >> 1] = uint(first | next << 16);
+            }
+        }
+    }
+}

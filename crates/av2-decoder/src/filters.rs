@@ -385,11 +385,8 @@ impl Stripe<'_> {
         let source = Padded::new(origin, size, |x, y| self.sample(plane, &limits, x, y));
         let luma =
             (plane > 0).then(|| Padded::new(origin, size, |x, y| self.luma_sample(&limits, x, y)));
-        let classifier = Classifier {
-            qindex: h.quant.base_q_idx,
-            quantizer: h.quant.quantizer(h.quant.base_q_idx, 0),
-            bit_depth,
-        };
+        let base_q = h.quant.base_q_idx;
+        let classifier = Classifier::new(base_q, h.quant.quantizer(base_q, 0), bit_depth);
         let gdf = h.gdf.as_ref().filter(|_| plane == 0);
 
         // The restoration unit of a position relative to the tile.

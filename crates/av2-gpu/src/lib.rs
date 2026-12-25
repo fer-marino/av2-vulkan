@@ -4,9 +4,11 @@
 //! vendor specific. The device is chosen by type, or by name with `AV2_GPU`.
 
 mod context;
+mod filters;
 mod transform;
 
 pub use context::{Buffer, Context, Error, MemoryUse};
+pub use filters::{FilterPass, FilterStage, FilterTimes};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 pub type Result<T> = std::result::Result<T, Error>;
