@@ -216,7 +216,7 @@ impl TileParser<'_> {
             return Ok(Residual::default());
         }
 
-        let mut eob = self.read_eob(plane, b.is_inter, size);
+        let eob = self.read_eob(plane, b.is_inter, size);
         let mut residual = Residual::default();
         if plane == 0 {
             self.transform_type(b, size, eob, &mut residual);
@@ -243,12 +243,20 @@ impl TileParser<'_> {
         let use_tcq =
             self.h.allow_tcq && plane == 0 && !b.lossless && class == TxClass::TwoD && !use_fsc;
         let start = self.out.coefs.len();
-        self.out.coefs.resize(start + tw * th, 0);
+        let quant = self.dequantizer(b, plane, size, tx_type, use_tcq);
 
+        // Large blocks rarely have coefficients in the lower rows, so only the others are
+        // stored.
         let (cul_level, dc_category) = if use_fsc {
+            self.out.coefs.resize(start + tw * th, 0);
             let bob = scan.len() - eob;
-            eob = scan.len();
-            self.fsc_coefs(size_ctx.min(2), scan, bob, tw, start)?
+            let result = self.fsc_coefs(size_ctx.min(2), scan, bob, tw, start)?;
+            for (pos, value) in self.out.coefs[start..].iter_mut().enumerate() {
+                if *value != 0 {
+                    *value = quant.apply(pos, value.unsigned_abs(), *value < 0);
+                }
+            }
+            result
         } else {
             let count = |values: &[u8], n| values.iter().filter(|&&v| v == n).count();
             let edges = [&self.above[plane].dc[above], &self.left[plane].dc[left]];
@@ -259,20 +267,18 @@ impl TileParser<'_> {
                 std::cmp::Ordering::Less => 2,
             };
             let hiding = self.h.allow_parity_hiding && !b.lossless && plane == 0 && tx_type != IDTX;
-            let block = Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start };
+            let area = tw * th;
+            let block =
+                Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, area, quant };
             self.regular_coefs(&block, &scan[..eob])?
         };
         self.above[plane].level[above_all.clone()].fill(cul_level);
         self.above[plane].dc[above_all].fill(dc_category);
         self.left[plane].level[left_all.clone()].fill(cul_level);
         self.left[plane].dc[left_all].fill(dc_category);
-        self.dequantize(b, plane, size, tx_type, use_tcq, &scan[..eob], start);
-        // Large blocks rarely have coefficients in the lower rows.
-        let last = scan[..eob].iter().copied().max().unwrap_or(0);
-        let rows = usize::from(last) / tw + 1;
-        self.level.clear(tw, rows);
-        self.out.coefs.truncate(start + rows * tw);
-        residual.coefs = Some(CoefRange { start: to_index(start)?, len: (rows * tw) as u16 });
+        let len = self.out.coefs.len() - start;
+        self.level.clear(tw, len / tw);
+        residual.coefs = Some(CoefRange { start: to_index(start)?, len: len as u16 });
         Ok(residual)
     }
 
@@ -559,11 +565,13 @@ impl TileParser<'_> {
         block: &Regular,
         scan: &[u16],
     ) -> Result<(u8, u8)> {
-        let &Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start } = block;
+        let &Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, area, .. } = block;
         let plane = if LUMA { 0 } else { plane.max(1) };
         let class = if TWO_D { TxClass::TwoD } else { class };
-        let area = self.out.coefs.len() - start;
         let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
+        let found = &mut *self.found;
+        let mut count = 0;
+        let mut last = 0;
         let w_log2 = tw.ilog2();
         let split = |pos: u16| (usize::from(pos >> w_log2), usize::from(pos) & (tw - 1));
         let two_d = class == TxClass::TwoD;
@@ -651,6 +659,8 @@ impl TileParser<'_> {
                     sym.symbol(&mut cdf.coeff_br[mag])
                 } as u8;
             }
+            // The remaining bits of a coefficient do not change whether it is even.
+            let q0 = use_tcq && tcq_state >> 1 & 1 != 0;
             if use_tcq {
                 tcq_state = TCQ_NEXT_STATE[usize::from(tcq_state)][usize::from(value & 1)];
             }
@@ -660,20 +670,26 @@ impl TileParser<'_> {
                 hidden = non_zero >= PARITY_HIDING_THRESHOLD;
             }
             level.set(row, col, value);
+            if value != 0 || c == 0 && hidden && parity > 0 {
+                found[count] = Found { pos, value, low, q0 };
+                count += 1;
+                last = last.max(pos);
+            }
         }
 
+        // Signs and the rest of large coefficients
+        let start = self.out.coefs.len();
+        self.out.coefs.resize(start + ((usize::from(last) >> w_log2) + 1) * tw, 0);
         let quants = &mut self.out.coefs[start..];
-        let mut tcq_state = 0;
         let mut average = 0;
         let mut cul_level = 0;
         let mut dc_category = 0;
-        for (c, &pos) in scan.iter().enumerate().rev() {
+        for &Found { pos, value, low, q0 } in &found[..count] {
             let (row, col) = split(pos);
-            let value = level.get(row, col);
-            let parity_coded = hidden && c == 0;
+            let parity_coded = hidden && pos == 0;
             let mut quant = u32::from(value);
-            let mut sign = false;
-            if value != 0 || parity_coded && parity > 0 {
+            let sign;
+            {
                 let on_edge = match class {
                     TxClass::TwoD => false,
                     TxClass::Horz => col == 0,
@@ -688,7 +704,7 @@ impl TileParser<'_> {
                 };
                 let max_level = if parity_coded {
                     NUM_BASE_LEVELS + 1
-                } else if !class.is_low_frequency(row, col, plane) {
+                } else if !low {
                     MAX_LEVEL
                 } else if plane == 0 {
                     MAX_LEVEL + LF_NUM_BASE_LEVELS - NUM_BASE_LEVELS
@@ -710,34 +726,29 @@ impl TileParser<'_> {
                 cul_level = (cul_level + quant).min(4);
             }
             if use_tcq {
-                let q0 = u32::from(tcq_state >> 1 & 1);
-                tcq_state = TCQ_NEXT_STATE[usize::from(tcq_state)][(quant & 1) as usize];
-                quant = (quant * 2).saturating_sub(q0);
+                quant = (quant * 2).saturating_sub(u32::from(q0));
             }
-            quants[usize::from(pos)] = if sign { -(quant as i32) } else { quant as i32 };
+            quants[usize::from(pos)] = block.quant.apply(usize::from(pos), quant, sign);
         }
         Ok((cul_level as u8, dc_category))
     }
 
-    /// The dequantization process, section 7.14.4, in place.
-    #[allow(clippy::too_many_arguments)]
-    fn dequantize(
-        &mut self,
+    /// The parameters of the dequantization process, section 7.14.4.
+    fn dequantizer(
+        &self,
         b: &Block,
         plane: usize,
         size: TxSize,
         tx_type: u8,
         use_tcq: bool,
-        scan: &[u16],
-        start: usize,
-    ) {
+    ) -> Dequantizer {
         let quant = &self.h.quant;
         let segment = usize::from(b.segment_id);
         let qindex = self.h.qindex(segment, Some(b.q_index.into()));
         let dc = quant.quantizer(qindex, quant.dc_delta[plane]) as u32;
         let ac = quant.quantizer(qindex, quant.ac_delta[plane]) as u32;
         let (w, h) = size.dims();
-        let shift = u32::from(w * h > 256) + u32::from(w * h > 1024) + u32::from(use_tcq);
+        let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024) + u32::from(use_tcq);
         let matrix = self.h.qm.as_ref().filter(|_| tx_type < IDTX).and_then(|qm| {
             let level = if w > 8 || h > 8 {
                 qm.large_level[plane]
@@ -747,24 +758,51 @@ impl TileParser<'_> {
             let matrix = QUANTIZER_MATRIX.get(usize::from(level))?;
             Some(&matrix[usize::from(plane > 0)][usize::from(QM_OFFSET[size.index()])..])
         });
-        let max = 1i32 << (7 + self.seq.bit_depth);
-        let coefs = &mut self.out.coefs[start..];
-        for &pos in scan {
-            let pos = usize::from(pos);
-            let value = coefs[pos];
-            if value == 0 {
-                continue;
-            }
-            let mut q = if pos == 0 { dc } else { ac };
-            if let Some(matrix) = matrix {
-                q = (q * u32::from(matrix[pos]) + 16) >> 5;
-            }
-            let product = value.unsigned_abs().wrapping_mul(q) & 0xff_ffff;
-            let magnitude = (((product + 4) >> 3) >> shift) as i32;
-            coefs[pos] = (if value < 0 { -magnitude } else { magnitude }).clamp(-max, max - 1);
+        Dequantizer { dc, ac, shift, matrix, max: 1 << (7 + self.seq.bit_depth) }
+    }
+}
+
+struct Dequantizer {
+    dc: u32,
+    ac: u32,
+    shift: u32,
+    matrix: Option<&'static [u8]>,
+    /// The limit of the results
+    max: i32,
+}
+
+impl Dequantizer {
+    #[inline]
+    fn apply(&self, pos: usize, value: u32, negative: bool) -> i32 {
+        let mut q = if pos == 0 { self.dc } else { self.ac };
+        if let Some(matrix) = self.matrix {
+            q = (q * u32::from(matrix[pos]) + 16) >> 5;
+        }
+        let product = value.wrapping_mul(q) & 0xff_ffff;
+        let magnitude = ((product + 4) >> self.shift) as i32;
+        if negative {
+            (-magnitude).max(-self.max)
+        } else {
+            magnitude.min(self.max - 1)
         }
     }
 }
+
+/// A coefficient that is not zero, between the two passes of
+/// [`TileParser::regular_coefs`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct Found {
+    pos: u16,
+    /// Level
+    value: u8,
+    /// Whether it belongs to the low frequencies.
+    low: bool,
+    /// Whether the trellis coded quantization uses the quantizer with odd multiples.
+    q0: bool,
+}
+
+/// Memory for the coefficients of the largest block.
+pub(super) type FoundList = [Found; 32 * 32];
 
 /// Properties of a block for [`TileParser::regular_coefs`].
 struct Regular {
@@ -775,5 +813,7 @@ struct Regular {
     use_tcq: bool,
     hiding: bool,
     tw: usize,
-    start: usize,
+    /// Number of coefficients that the block can have.
+    area: usize,
+    quant: Dequantizer,
 }

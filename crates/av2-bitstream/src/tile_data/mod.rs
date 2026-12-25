@@ -142,6 +142,7 @@ struct TileParser<'a> {
     /// TxTypes
     tx_types: Grid<u8>,
     level: Box<coefs::Levels>,
+    found: Box<coefs::FoundList>,
     /// EobU
     eob_u: usize,
     /// Residuals of chroma blocks that are reconstructed after parsing.
@@ -220,6 +221,7 @@ pub(crate) fn parse_tile(
         luma_tx,
         tx_types,
         level: Default::default(),
+        found: Box::new([Default::default(); 32 * 32]),
         eob_u: 0,
         saved: Default::default(),
     };
