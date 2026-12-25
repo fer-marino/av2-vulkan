@@ -4,9 +4,14 @@ description = "AV2 bitstream parsing (OBUs and headers)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 av2-dsp = { path = "../av2-dsp" }
 
 [lints]
 workspace = true
+
+[features]
+# Prints every decoded symbol, to compare with a traced reference decoder.
+trace = []

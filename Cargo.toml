@@ -6,6 +6,7 @@ members = ["crates/av2-bitstream", "crates/av2-dsp", "crates/av2-gpu"]
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "BSD-2-Clause"
 
 [workspace.lints.rust]
 unused_must_use = "deny"
