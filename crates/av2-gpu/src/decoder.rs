@@ -212,14 +212,15 @@ type OutputPart = (Vec<PendingPicture>, Vec<Shown<PendingPicture>>);
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         // For measurements
-        let in_flight = std::env::var("AV2_FRAMES").ok().and_then(|frames| frames.parse().ok());
-        let in_flight = in_flight.unwrap_or(FRAMES_IN_FLIGHT).max(1);
+        let setting = |name| std::env::var(name).ok().and_then(|value| value.parse().ok());
+        let in_flight = setting("AV2_FRAMES").unwrap_or(FRAMES_IN_FLIGHT).max(1);
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
-        let frame_threads = (2 * cores).min(MAX_FRAME_THREADS);
+        let frame_threads = setting("AV2_FRAME_THREADS");
+        let frame_threads = frame_threads.unwrap_or((2 * cores).min(MAX_FRAME_THREADS)).max(1);
         // This also limits how many frames wait for a thread.
         let (parts, waiting) = sync_channel::<Result<OutputPart>>(frame_threads);
         let (pictures, output) = channel();
