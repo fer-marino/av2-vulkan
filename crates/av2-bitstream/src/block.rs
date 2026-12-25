@@ -340,6 +340,10 @@ impl<T: Copy> Grid<T> {
         self.data[row * self.cols + col]
     }
 
+    pub fn row(&self, row: usize) -> &[T] {
+        &self.data[row * self.cols..][..self.cols]
+    }
+
     pub fn set(&mut self, row: usize, col: usize, value: T) {
         debug_assert!(col < self.cols);
         self.data[row * self.cols + col] = value;
