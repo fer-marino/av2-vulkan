@@ -72,7 +72,8 @@ const MAX_QUEUES: usize = 4;
 
 /// A Vulkan device with its compute queues.
 ///
-/// `AV2_QUEUES` sets how many queues are used at most.
+/// `AV2_QUEUES` sets how many queues are used, and `AV2_QUEUE_FAMILY` the index of their
+/// family.
 ///
 /// Set `AV2_VALIDATION=1` to enable the Khronos validation layer; its errors
 /// are printed and counted in [`Context::validation_errors`].
@@ -511,7 +512,9 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
         let has_compute = |f: &vk::QueueFamilyProperties| {
             f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
         };
-        let family = (0..families.len()).filter(|&i| has_compute(&families[i])).max_by_key(|&i| {
+        let wanted = std::env::var("AV2_QUEUE_FAMILY").ok().and_then(|i| i.parse::<usize>().ok());
+        let is_usable = |&i: &usize| has_compute(&families[i]) && wanted.is_none_or(|w| w == i);
+        let family = (0..families.len()).filter(is_usable).max_by_key(|&i| {
             let family = &families[i];
             let graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);
             let count = (family.queue_count as usize).min(MAX_QUEUES);

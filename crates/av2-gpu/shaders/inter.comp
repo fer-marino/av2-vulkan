@@ -68,12 +68,14 @@ const uint WARP = 1u << 12;  // and the next one for the second reference
 const uint WEDGE = 1u << 14, DIFFERENCE = 1u << 15, INVERSE = 1u << 16;
 const uint STORE = 1u << 17;
 
-// Whether all parts are simple, see Part::is_simple() in src/inter.rs. Without the code and
-// memory for the others, more workgroups run at the same time.
-layout(constant_id = 0) const bool SIMPLE = false;
-const uint NOT_SIMPLE =
-    WARP | WARP << 1 | WEDGE | DIFFERENCE | SEARCH | FLOW | BUILD_TIP | STORE;
-const uint POSSIBLE = SIMPLE ? ~NOT_SIMPLE : ~0u;
+// The kind of all parts, see Kind in src/inter.rs. Without the code and memory for the
+// others, more workgroups run at the same time.
+layout(constant_id = 0) const int KIND = 0;
+const bool SIMPLE = KIND == 1;
+const bool REFINED = KIND == 2;
+const uint SPECIAL = WARP | WARP << 1 | WEDGE | DIFFERENCE | BUILD_TIP;
+const uint POSSIBLE =
+    ~(KIND == 0 ? 0u : SIMPLE ? SPECIAL | SEARCH | FLOW | STORE : SPECIAL);
 
 const int SHARP = 2;
 const int UNSCALED = 1 << 14;
@@ -82,14 +84,18 @@ Part part;
 bool has(uint flag) { return (part.flags & flag & POSSIBLE) != 0u; }
 
 // Samples after the horizontal filter, in rows of 16, for each reference.
-const int MAX_ROWS = SIMPLE ? 23 : 52;
+const int MAX_ROWS = SIMPLE ? 23 : REFINED ? 15 : 52;
 shared int filtered[2][MAX_ROWS * 16];
 // Predictions with the bilinear filter, for the search and for optical flow.
-const int WIDE = 24;
+const int WIDE = REFINED ? 16 : 24;
 const int ROUGH_SIZE = SIMPLE ? 1 : WIDE * WIDE;
-const int MASK_SIZE = SIMPLE ? 1 : 256;
+const int MASK_SIZE = SIMPLE || REFINED ? 1 : 256;
 shared int rough[2][ROUGH_SIZE];
 shared int mask[MASK_SIZE];
+// For refined parts, all samples that they can read from the current plane of each
+// reference: up to 15 rows of 8 words. The first word contains the sample at limits.xy.
+const int WINDOW_SIZE = REFINED ? 15 * 8 : 1;
+shared uint window[2][WINDOW_SIZE];
 shared int sads[25];
 shared ivec4 refinedMvs;    // like Part.mvs
 shared ivec4 flowMvs[16];   // for each 4x4 block, in units of 1/16 sample
@@ -154,9 +160,28 @@ ivec4 areaOf(int list, int plane, ivec2 at, ivec2 size, ivec2 mv) {
         mix(ivec2(3), ivec2(1), four), mix(ivec2(4), ivec2(2), four));
 }
 
+// Fills the window with the samples inside the limits.
+void loadWindow(int id, int list, int plane, ivec4 limits) {
+    int index = referenceIndex(list), first = limits.x >> 1;
+    int columns = (limits.z >> 1) - first + 1, rows = limits.w - limits.y + 1;
+    int offset = references[index].planes[plane].offset
+        + limits.y * references[index].planes[plane].stride >> 1;
+    Picture picture = Picture(references[index].address);
+    for (int i = id; i < rows * 8; i += 64) {
+        int column = i & 7;
+        if (column >= columns) continue;
+        int line = offset + (i >> 3) * (references[index].planes[plane].stride >> 1);
+        window[list][i] = picture.words[line + first + column];
+    }
+}
+
 int referenceSample(int list, int plane, ivec2 at, ivec4 limits) {
     int index = referenceIndex(list);
     at = clamp(at, limits.xy, limits.zw);
+    if (REFINED) {
+        int word = (at.y - limits.y) * 8 + (at.x >> 1) - (limits.x >> 1);
+        return int(window[list][word] >> ((at.x & 1) * 16) & 0xffffu);
+    }
     int i = references[index].planes[plane].offset
         + at.y * references[index].planes[plane].stride + at.x;
     return int(Picture(references[index].address).words[i >> 1] >> ((i & 1) * 16) & 0xffffu);
@@ -560,6 +585,15 @@ void preparePlain(int list) {
 // index 3.
 int plainHorizontal(int list, int x, int row) {
     ivec2 at = plains[list].start + ivec2(x, row - 3);
+    if (REFINED) {
+        if (plains[list].phase.x == 0) return referenceSample(list, plane, at, limits[list]) << 4;
+        int sum = 0;
+        for (int t = 0; t < 8; t++) {
+            sum += plains[list].across[t]
+                * referenceSample(list, plane, at + ivec2(t - 3, 0), limits[list]);
+        }
+        return round2(sum, 3);
+    }
     int line = plains[list].offset
         + clamp(at.y, limits[list].y, limits[list].w) * plains[list].stride;
     Picture picture = Picture(references[referenceIndex(list)].address);
@@ -600,7 +634,7 @@ int plainVertical(int list, ivec2 at) {
 }
 
 int predicted(int list, ivec2 at) {
-    return SIMPLE || plain[list] ? plainVertical(list, at) : vertical(list, at);
+    return SIMPLE || REFINED || plain[list] ? plainVertical(list, at) : vertical(list, at);
 }
 
 // Whether the sample at `at` moves to a position inside the reference frame.
@@ -681,7 +715,7 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
         plain[list] = false;
         if (list >= listCount) continue;
         ivec2 scale = references[referenceIndex(list)].scale;
-        bool scaled = !SIMPLE && scale != ivec2(UNSCALED);
+        bool scaled = KIND == 0 && scale != ivec2(UNSCALED);
         if (isWarped(list)) {
             bool shear = !scaled && all(greaterThanEqual(originSize, ivec2(8)))
                 && warps[part.warp + uint(list)].hasShear != 0;
@@ -696,13 +730,17 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
                 ivec2 mv = list == 0 ? limitMvs.xy : limitMvs.zw;
                 limits[list] = areaOf(list, plane, position, size, mv);
             }
-            plain[list] = !flow && !scaled;
+            plain[list] = !scaled && (!flow || ownSize == size && !ownLimits);
             if (plain[list]) preparePlain(list);
         }
     }
 
+    if (REFINED && plane > 0) {
+        for (int list = 0; list < 2; list++) loadWindow(id, list, plane, limits[list]);
+        barrier();
+    }
     for (int list = 0; list < listCount; list++) {
-        if (SIMPLE || plain[list]) {
+        if (SIMPLE || REFINED || plain[list]) {
             // Without a vertical filter, only the rows of the part itself.
             bool only = plains[list].phase.y == 0;
             int first = only ? 3 : 0, count = (only ? size.y : size.y + 7) * size.x;
@@ -745,9 +783,12 @@ void main() {
         ivec4 areas[2];
         for (int list = 0; list < 2 && has(SEARCH | FLOW); list++) {
             ivec2 mv = list == 0 ? part.mvs.xy : part.mvs.zw;
-            areas[list] = has(SEARCH) ? areaOf(list, 0, lumaPosition, lumaSize, mv)
-                                      : wholePlane(list, 0);
+            // Refined parts read nothing outside this area even without a search.
+            areas[list] = REFINED || has(SEARCH) ? areaOf(list, 0, lumaPosition, lumaSize, mv)
+                                                 : wholePlane(list, 0);
+            if (REFINED) loadWindow(id, list, 0, areas[list]);
         }
+        if (REFINED) barrier();
         if (has(SEARCH)) search(id, lumaPosition, lumaSize, areas);
         if (has(FLOW | STORE)) {
             if (id < 16) {

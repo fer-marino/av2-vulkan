@@ -44,15 +44,36 @@ impl Part {
             mvs: [a[1], a[0], b[1], b[0]],
         }
     }
+}
 
-    /// Whether the part moves as a whole by motion vectors that are final, without scaling.
-    fn is_simple(part: &PlannedPart, scales: &[[i32; 2]]) -> bool {
-        const OTHERS: u32 =
-            WARP[0] | WARP[1] | WEDGE | DIFFERENCE | SEARCH | FLOW | BUILD_TIP | STORE;
+/// Kinds of parts that have their own variant of the shader, as in shaders/inter.comp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Other,
+    /// Moves as a whole by motion vectors that are final, without scaling.
+    Simple,
+    /// 8x8 luma samples of a TIP block with a refined motion vector, without scaling.
+    Refined,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Other, Self::Simple, Self::Refined];
+
+    fn of(part: &PlannedPart, scales: &[[i32; 2]]) -> Self {
+        const SPECIAL: u32 = WARP[0] | WARP[1] | WEDGE | DIFFERENCE | BUILD_TIP;
+        const REFINED: u32 = IN_TIP | REFINE | FLOW | LUMA | COMPOUND | CHROMA_COMPOUND;
         let is_scaled = |reference: i8| {
             usize::try_from(reference).is_ok_and(|i| scales.get(i).is_some_and(|&s| s != UNSCALED))
         };
-        part.flags & OTHERS == 0 && !part.refs.iter().any(|&reference| is_scaled(reference))
+        if part.flags & SPECIAL != 0 || part.refs.iter().any(|&reference| is_scaled(reference)) {
+            Self::Other
+        } else if part.flags & (SEARCH | FLOW | STORE) == 0 {
+            Self::Simple
+        } else if part.flags & REFINED == REFINED && (part.w, part.h) == (8, 8) {
+            Self::Refined
+        } else {
+            Self::Other
+        }
     }
 }
 
@@ -122,9 +143,10 @@ impl RefinedMotion {
 
 /// The input of the shader for a frame, apart from the reference frames.
 pub(crate) struct InterInput {
-    /// The simple ones come first, see [`Part::is_simple`].
+    /// One kind after the other
     parts: Vec<Part>,
-    simple_count: usize,
+    /// The end of each kind in `parts`
+    ends: [usize; Kind::ALL.len()],
     warps: Vec<Warp>,
     /// Whether the refined motion vectors matter for later frames.
     pub stores_mvs: bool,
@@ -143,14 +165,15 @@ impl InterInput {
             }
         };
         let scales = header.inter.as_ref().map_or(&[][..], |inter| &inter.scales);
-        let is_simple = |part: &&PlannedPart| Part::is_simple(part, scales);
         let mut parts = Vec::with_capacity(plan.parts.len());
-        parts.extend(plan.parts.iter().filter(is_simple).map(Part::new));
-        let simple_count = parts.len();
-        parts.extend(plan.parts.iter().filter(|part| !is_simple(part)).map(Part::new));
+        let ends = Kind::ALL.map(|kind| {
+            let is_kind = |part: &&PlannedPart| Kind::of(part, scales) == kind;
+            parts.extend(plan.parts.iter().filter(is_kind).map(Part::new));
+            parts.len()
+        });
         Self {
             parts,
-            simple_count,
+            ends,
             warps: plan.warps.iter().map(warp).collect(),
             stores_mvs: plan.stores_mvs,
         }
@@ -167,8 +190,7 @@ pub(crate) struct InterPass {
     warps: Option<Buffer<Warp>>,
     references: Buffer<Reference>,
     refined: RefinedMotion,
-    part_count: usize,
-    simple_count: usize,
+    ends: [usize; Kind::ALL.len()],
     push: [i32; PUSH_WORDS],
 }
 
@@ -179,8 +201,8 @@ impl InterPass {
             return Err(Error::Limit("maxComputeSharedMemorySize"));
         }
         let mut program = Program::new(context, 6, PUSH_WORDS * 4, &[])?;
-        for is_simple in [false, true] {
-            program.add(shader!("inter"), &[is_simple.into()])?;
+        for kind in Kind::ALL {
+            program.add(shader!("inter"), &[kind as u32])?;
         }
         Ok(Self {
             context: context.clone(),
@@ -190,8 +212,7 @@ impl InterPass {
             warps: None,
             references: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
             refined: RefinedMotion::default(),
-            part_count: 0,
-            simple_count: 0,
+            ends: Default::default(),
             push: [0; PUSH_WORDS],
         })
     }
@@ -206,9 +227,8 @@ impl InterPass {
         refs: &[Arc<Picture>],
         layouts: &[PlaneLayout],
     ) -> Result<()> {
-        let InterInput { parts, simple_count, warps, stores_mvs } = input;
-        self.simple_count = *simple_count;
-        self.part_count = parts.len();
+        let InterInput { parts, ends, warps, stores_mvs } = input;
+        self.ends = *ends;
         let Some(inter) = &h.inter else { return Ok(()) };
         let mut references = [Reference::default(); REFS_PER_FRAME];
         for (i, (reference, picture)) in references.iter_mut().zip(refs).enumerate() {
@@ -255,7 +275,7 @@ impl InterPass {
 
     /// Records the prediction of the prepared frame into `samples`.
     pub fn record(&self, commands: Commands, samples: vk::Buffer) {
-        if self.part_count == 0 {
+        if self.ends.iter().all(|&end| end == 0) {
             return;
         }
         let refined = self.refined.lock();
@@ -266,13 +286,14 @@ impl InterPass {
         let buffers =
             [parts.raw, samples, warps.raw, self.references.raw, self.tables.raw, refined.raw];
         self.program.set_buffers(&buffers);
-        for (shader, parts) in [(1, 0..self.simple_count), (0, self.simple_count..self.part_count)]
-        {
-            if !parts.is_empty() {
+        let mut start = 0;
+        for (shader, &end) in self.ends.iter().enumerate() {
+            if start < end {
                 self.program.bind(commands, shader);
                 self.program.push(commands, 0, &self.push);
-                self.program.dispatch_range(commands, parts);
+                self.program.dispatch_range(commands, start..end);
             }
+            start = end;
         }
     }
 
