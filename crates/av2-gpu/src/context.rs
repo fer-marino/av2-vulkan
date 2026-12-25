@@ -14,6 +14,11 @@ pub enum Error {
     /// The Vulkan loader is not installed.
     Loader(ash::LoadingError),
     NoDevice,
+    /// The best device that matches is older than Vulkan 1.3.
+    Version {
+        device: String,
+        version: u32,
+    },
     /// No memory type has the required properties.
     NoMemoryType,
     /// The size of a request exceeds a limit of the device.
@@ -32,6 +37,11 @@ impl std::fmt::Display for Error {
         match self {
             Self::Loader(e) => write!(f, "cannot load Vulkan: {e}"),
             Self::NoDevice => f.write_str("no suitable Vulkan device"),
+            Self::Version { device, version } => {
+                let (major, minor) =
+                    (vk::api_version_major(*version), vk::api_version_minor(*version));
+                write!(f, "Vulkan 1.3 is required, but {device} supports only {major}.{minor}")
+            }
             Self::NoMemoryType => f.write_str("no suitable Vulkan memory type"),
             Self::Limit(what) => write!(f, "device limit exceeded: {what}"),
             Self::Vulkan(e) => write!(f, "Vulkan error: {e}"),
@@ -84,7 +94,7 @@ impl Context {
         let validation = std::env::var_os("AV2_VALIDATION").is_some_and(|v| v != "0");
         let app = vk::ApplicationInfo::default()
             .application_name(c"av2-vulkan")
-            .api_version(vk::API_VERSION_1_1);
+            .api_version(vk::API_VERSION_1_3);
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
         let extensions = [ext::debug_utils::NAME.as_ptr()];
         let mut info = vk::InstanceCreateInfo::default().application_info(&app);
@@ -107,7 +117,10 @@ impl Context {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        // Every Vulkan 1.3 device has this feature, but it must be enabled.
+        let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let device_info =
+            vk::DeviceCreateInfo::default().queue_create_infos(&queues).push_next(&mut features);
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
             Ok(device) => device,
             Err(e) => {
@@ -166,8 +179,8 @@ impl Context {
     /// passed to [`Context::run`] must write each of the `TIMESTAMPS` once.
     pub(crate) fn write_timestamp(&self, commands: vk::CommandBuffer, index: u32) {
         if self.queries != vk::QueryPool::null() {
-            let stage = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
-            unsafe { self.device.cmd_write_timestamp(commands, stage, self.queries, index) };
+            let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
+            unsafe { self.device.cmd_write_timestamp2(commands, stage, self.queries, index) };
         }
     }
 
@@ -246,12 +259,18 @@ fn device_name(p: &vk::PhysicalDeviceProperties) -> String {
 /// choice to devices whose name contains its value.
 fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> {
     let wanted = std::env::var("AV2_GPU").unwrap_or_default().to_lowercase();
+    let mut too_old = None;
     let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
     for physical in unsafe { instance.enumerate_physical_devices()? } {
         let properties = unsafe { instance.get_physical_device_properties(physical) };
-        if properties.api_version < vk::API_VERSION_1_1
-            || !device_name(&properties).to_lowercase().contains(&wanted)
-        {
+        if !device_name(&properties).to_lowercase().contains(&wanted) {
+            continue;
+        }
+        if properties.api_version < vk::API_VERSION_1_3 {
+            let (device, version) = (device_name(&properties), properties.api_version);
+            if !matches!(too_old, Some(Error::Version { version: v, .. }) if v >= version) {
+                too_old = Some(Error::Version { device, version });
+            }
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
@@ -267,7 +286,7 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
             best = Some((rank, physical, family as u32));
         }
     }
-    best.map(|(_, physical, family)| (physical, family)).ok_or(Error::NoDevice)
+    best.map(|(_, physical, family)| (physical, family)).ok_or(too_old.unwrap_or(Error::NoDevice))
 }
 
 /// What a [`Buffer`] is for, which decides its memory type.

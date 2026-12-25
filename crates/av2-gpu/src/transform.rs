@@ -300,16 +300,19 @@ impl TransformPass {
             context.write_timestamp(commands, 1);
 
             let barrier = |from: (_, _), to: (_, _)| {
-                let access =
-                    [vk::MemoryBarrier::default().src_access_mask(from.1).dst_access_mask(to.1)];
-                let flags = vk::DependencyFlags::empty();
-                device.cmd_pipeline_barrier(commands, from.0, to.0, flags, &access, &[], &[]);
+                let memory = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(from.0)
+                    .src_access_mask(from.1)
+                    .dst_stage_mask(to.0)
+                    .dst_access_mask(to.1)];
+                let info = vk::DependencyInfo::default().memory_barriers(&memory);
+                device.cmd_pipeline_barrier2(commands, &info);
             };
-            use vk::{AccessFlags as A, PipelineStageFlags as S};
-            barrier((S::COMPUTE_SHADER, A::SHADER_WRITE), (S::TRANSFER, A::TRANSFER_READ));
+            use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+            barrier((S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE), (S::COPY, A::TRANSFER_READ));
             let region = [vk::BufferCopy::default().size(size_of_val(plane) as u64)];
             device.cmd_copy_buffer(commands, samples.raw, result.raw, &region);
-            barrier((S::TRANSFER, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
+            barrier((S::COPY, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
             context.write_timestamp(commands, 2);
         })?;
         if let Some([gpu, gpu_copy]) = context.timestamp_deltas()? {

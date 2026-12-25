@@ -9,7 +9,7 @@ fn main() {
     let out = Path::new(&env::var("OUT_DIR").unwrap()).join("inverse_transform.spv");
     let source = "shaders/inverse_transform.comp";
     match Command::new(compiler)
-        .args(["-V", "--target-env", "vulkan1.1", source, "-o"])
+        .args(["-V", "--target-env", "vulkan1.3", source, "-o"])
         .arg(&out)
         .output()
     {
