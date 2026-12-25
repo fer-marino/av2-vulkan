@@ -693,6 +693,8 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
     // See predict_refined() and predict_part() of the model.
     bool limited = has(REFINE) ? has(SEARCH) || plane > 0 && has(FLOW)
                                : has(LIMIT_CHROMA) && plane > 0;
+    // The limits of the window. Without a search, all samples are inside anyway.
+    if (REFINED) limited = true;
     ivec4 limitMvs = part.mvs;
     flow = has(FLOW) && (plane > 0 || flowDone);
     ivec2 ownSize = size;
