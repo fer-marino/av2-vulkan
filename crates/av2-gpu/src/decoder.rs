@@ -1,5 +1,6 @@
 use crate::{
     Context, DecodedFrame, Error, FramePass, FrameTimes, GrainPass, Picture, PreparedFrame, Result,
+    Waits,
 };
 use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
 use av2_decoder::{FrameStore, ParsedPart, Shown, Stage};
@@ -9,6 +10,7 @@ use std::{
         Arc, Mutex,
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 /// Frames that the device can work on at the same time.
@@ -28,13 +30,16 @@ pub struct Decoder {
     input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
     output: Receiver<Result<Vec<Arc<Picture>>>>,
     threads: Vec<JoinHandle<()>>,
-    times: Arc<Mutex<FrameTimes>>,
+    times: Arc<Mutex<(FrameTimes, Waits)>>,
 }
 
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
-        let mut pass = FramePass::new(context, FRAMES_IN_FLIGHT)?;
-        let mut grain_pass = GrainPass::new(context, FRAMES_IN_FLIGHT)?;
+        // For measurements
+        let in_flight = std::env::var("AV2_FRAMES").ok().and_then(|frames| frames.parse().ok());
+        let in_flight = in_flight.unwrap_or(FRAMES_IN_FLIGHT);
+        let mut pass = FramePass::new(context, in_flight)?;
+        let mut grain_pass = GrainPass::new(context, in_flight)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
@@ -82,18 +87,23 @@ impl Decoder {
             // The other thread ends early only if nobody waits for its output.
             let _ = parsed.send(read(None));
         };
-        let times = Arc::new(Mutex::new(FrameTimes::default()));
+        let times = Arc::new(Mutex::new(Default::default()));
         let shared_times = times.clone();
         let reconstruct = move || {
             let mut store = FrameStore::<DecodedFrame>::default();
+            let mut waited = Duration::ZERO;
+            let mut start = Instant::now();
             for part in parts {
                 let wait =
                     |result: Receiver<Prepared>| result.recv().map_err(|_| Error::Stopped)?;
                 let part = part.map_err(Error::from).and_then(|part| part.try_map(wait));
+                waited += start.elapsed();
                 let shown = part.and_then(|part| {
                     store.apply(part, |frame, refs| pass.submit(frame, refs, Stage::Restoration))
                 });
-                *shared_times.lock().unwrap_or_else(|e| e.into_inner()) = pass.times();
+                let mut waits = pass.waits();
+                waits.host += waited;
+                *shared_times.lock().unwrap_or_else(|e| e.into_inner()) = (pass.times(), waits);
                 let shown = shown.and_then(|frames| {
                     let mut finish = |(frame, grain): Shown<DecodedFrame>| match grain {
                         Some(grain) => grain_pass.start(&frame.picture, &grain),
@@ -104,6 +114,7 @@ impl Decoder {
                 if pictures.send(shown).is_err() {
                     return;
                 }
+                start = Instant::now();
             }
             if let Err(error) = pass.finish() {
                 let _ = pictures.send(Err(error));
@@ -158,7 +169,12 @@ impl Decoder {
 
     /// The times of the last frame that is complete.
     pub fn times(&self) -> FrameTimes {
-        *self.times.lock().unwrap_or_else(|e| e.into_inner())
+        self.times.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// How long the thread that submits frames has waited so far.
+    pub fn waits(&self) -> Waits {
+        self.times.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 }
 

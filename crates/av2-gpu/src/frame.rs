@@ -231,6 +231,14 @@ struct Pending {
     times: FrameTimes,
 }
 
+/// How long the thread that submits frames had to wait. A wait for the device shows that
+/// the device limits the speed, one for the host that the preparation of the frames does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Waits {
+    pub device: Duration,
+    pub host: Duration,
+}
+
 /// Everything for one frame in flight.
 struct Slot {
     context: Arc<Context>,
@@ -268,8 +276,9 @@ impl Slot {
         refs: Vec<Arc<Picture>>,
         last: Stage,
         saver: &Sender<SaveTask>,
+        waited: &mut Duration,
     ) -> Result<DecodedFrame> {
-        let decoded = self.try_start(frame, refs, last, saver);
+        let decoded = self.try_start(frame, refs, last, saver, waited);
         if decoded.is_err() {
             // The device can already work on a part of the frame.
             self.submission.wait()?;
@@ -285,6 +294,7 @@ impl Slot {
         refs: Vec<Arc<Picture>>,
         last: Stage,
         saver: &Sender<SaveTask>,
+        waited: &mut Duration,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         self.submission.reset()?;
@@ -334,6 +344,7 @@ impl Slot {
 
         let start = Instant::now();
         let rest = rest.recv().map_err(|_| Error::Stopped)?;
+        *waited += start.elapsed();
         pending.times.wait += start.elapsed();
         let start = Instant::now();
         let batch = &rest.predict.transforms;
@@ -409,6 +420,7 @@ pub struct FramePass {
     slots: Vec<Slot>,
     next: usize,
     times: FrameTimes,
+    waits: Waits,
     /// `None` when dropped
     saver: Option<(Sender<SaveTask>, JoinHandle<()>)>,
 }
@@ -436,12 +448,17 @@ impl FramePass {
         };
         let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(save);
         let saver = Some((sender, thread.map_err(Error::Thread)?));
-        Ok(Self { slots, next: 0, times: FrameTimes::default(), saver })
+        Ok(Self { slots, next: 0, times: FrameTimes::default(), waits: Waits::default(), saver })
     }
 
     /// The times of the last frame that is complete.
     pub fn times(&self) -> FrameTimes {
         self.times
+    }
+
+    /// The waits of all frames so far.
+    pub fn waits(&self) -> Waits {
+        self.waits
     }
 
     /// Lets the device decode a frame up to and including the stage `last`. `refs` are
@@ -477,9 +494,11 @@ impl FramePass {
         if let Some(times) = slot.finish()? {
             self.times = times;
         }
-        frame.times.wait += start.elapsed();
+        let waited = start.elapsed();
+        self.waits.device += waited;
+        frame.times.wait += waited;
         let (saver, _) = self.saver.as_ref().expect("only drop() removes it");
-        slot.start(frame, refs, last, saver)
+        slot.start(frame, refs, last, saver, &mut self.waits.host)
     }
 
     /// Waits until all frames are complete.

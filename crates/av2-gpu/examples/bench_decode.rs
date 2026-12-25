@@ -40,6 +40,7 @@ const COPIES_IN_FLIGHT: usize = 4;
 /// to host memory.
 fn throughput(context: &Arc<Context>, data: &[u8], copy: bool) -> Result<f64, Error> {
     let mut decoder = Decoder::new(context)?;
+    let start = Instant::now();
     let downloader = Downloader::new(context);
     let mut copies = VecDeque::new();
     let mut measure = |time: Duration| {
@@ -62,6 +63,10 @@ fn throughput(context: &Arc<Context>, data: &[u8], copy: bool) -> Result<f64, Er
     };
     measure(Duration::from_secs(1))?;
     let (count, time) = measure(Duration::from_secs(2))?;
+    let share = |wait: Duration| 100.0 * wait.as_secs_f64() / start.elapsed().as_secs_f64();
+    let waits = decoder.waits();
+    let (device, host) = (share(waits.device), share(waits.host));
+    println!("the submitting thread waits {device:.0}% for the device, {host:.0}% for the host");
     decoder.finish()?;
     Ok(count as f64 / time.as_secs_f64())
 }

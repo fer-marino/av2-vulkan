@@ -20,7 +20,7 @@ pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::Decoder;
 pub use download::{Downloader, HostPicture, HostPlane};
 pub use filters::{FilterPass, FilterTimes};
-pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture, PreparedFrame};
+pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture, PreparedFrame, Waits};
 pub use grain::GrainPass;
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
