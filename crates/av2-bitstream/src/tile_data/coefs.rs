@@ -63,11 +63,11 @@ pub(super) struct Residual {
 }
 
 /// The Level array, with a border of zeros below and to the right.
-pub(super) struct Levels([u8; Levels::STRIDE * Levels::STRIDE]);
+pub(super) struct Levels([u8; Levels::STRIDE * Levels::STRIDE + 1]);
 
 impl Default for Levels {
     fn default() -> Self {
-        Self([0; Self::STRIDE * Self::STRIDE])
+        Self([0; Self::STRIDE * Self::STRIDE + 1])
     }
 }
 
@@ -77,11 +77,12 @@ impl Levels {
     /// Sum of the neighbors at `offsets`, each limited to `max`.
     #[inline]
     fn sum(&self, row: usize, col: usize, offsets: &[[u8; 2]], max: u8) -> usize {
-        let at = |o: &[u8; 2]| {
-            let index = (row + usize::from(o[0])) * Self::STRIDE + col + usize::from(o[1]);
-            usize::from(self.0[index].min(max))
-        };
-        offsets.iter().map(at).sum()
+        // One check of the position is enough, because offsets are at most 4.
+        let start = row * Self::STRIDE + col;
+        let near: &[u8; 4 * Self::STRIDE + 1] =
+            self.0[start..][..4 * Self::STRIDE + 1].try_into().expect("same length");
+        let at = |o: &[u8; 2]| near[usize::from(o[0]) * Self::STRIDE + usize::from(o[1])].min(max);
+        offsets.iter().map(at).sum::<u8>().into()
     }
 
     /// Sum of the left and the above level, each limited to `max`.
@@ -540,7 +541,23 @@ impl TileParser<'_> {
 
     /// The part of coeffs() without useFsc. Returns culLevel and dcCategory.
     fn regular_coefs(&mut self, block: &Regular, scan: &[u16]) -> Result<(u8, u8)> {
+        // Separate code for the most common kinds of blocks saves many branches.
+        match (block.plane, block.class) {
+            (0, TxClass::TwoD) => self.coefs_of_kind::<true, true>(block, scan),
+            (_, TxClass::TwoD) => self.coefs_of_kind::<false, true>(block, scan),
+            (0, _) => self.coefs_of_kind::<true, false>(block, scan),
+            _ => self.coefs_of_kind::<false, false>(block, scan),
+        }
+    }
+
+    fn coefs_of_kind<const LUMA: bool, const TWO_D: bool>(
+        &mut self,
+        block: &Regular,
+        scan: &[u16],
+    ) -> Result<(u8, u8)> {
         let &Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start } = block;
+        let plane = if LUMA { 0 } else { plane.max(1) };
+        let class = if TWO_D { TxClass::TwoD } else { class };
         let area = self.out.coefs.len() - start;
         let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
         let w_log2 = tw.ilog2();
