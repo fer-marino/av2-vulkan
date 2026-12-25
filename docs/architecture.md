@@ -49,7 +49,13 @@ barrier between levels. All residuals are computed before that, in parallel.
 Test streams have about 40 levels for each step along the diagonal of 64x64
 blocks in detailed pictures, and fewer in smooth ones. If that also holds at
 3840x2160, a detailed key frame needs a few thousand small dispatches, so the cost
-of a barrier decides its speed. This is an estimate; measure it on the real device.
+of a level decides its speed.
+
+Measured on a Radeon RX 7900 XT with one synthetic 10-bit 3840x2160 key frame:
+1708 levels take 60 ms, or 35 microseconds per level. A 1920x1088 frame has the
+same cost per level with a quarter of the blocks, so most of the GPU is idle.
+Transforms and all filters together take about 5.5 ms. Preparing and uploading the
+input takes 52 ms on one CPU thread. These two are the parts to improve.
 
 There is no AV2 profile in Vulkan Video at the time of writing, so there is no
 fixed-function path to use instead.

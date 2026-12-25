@@ -12,7 +12,7 @@ the GPU. Inter frames are missing, so it cannot play video yet.**
 | Headers, symbol decoding, block parsing | done for intra frames, except intra block copy and user-defined quantizer matrices |
 | Dequantization, transforms, intra prediction | done on the CPU, bit-exact with the reference decoder |
 | Deblocking, CDEF, CCSO, loop restoration, guided detail filter | done on the CPU for intra frames, bit-exact with the reference decoder |
-| Transforms, intra prediction and in-loop filters on the GPU | done for intra frames, bit-exact with the CPU on a software Vulkan driver |
+| Transforms, intra prediction and in-loop filters on the GPU | done for intra frames, bit-exact with the CPU on a Radeon RX 7900 XT and on a software driver |
 | Inter frames, film grain | not started |
 | Encoder | not started |
 
