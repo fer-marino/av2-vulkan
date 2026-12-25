@@ -220,7 +220,8 @@ impl TileParser<'_> {
             have_above: r > base_r || usize::from(b.chroma_mi_row) > self.row_start,
             above_right,
             below_left,
-            tx_type: own.tx_type,
+            // Both planes have the same type, but it is only known with coefficients.
+            tx_type: if own.coefs.is_some() { own.tx_type } else { u.tx_type },
             sec_tx_type: 0,
             stx_set: 0,
             cctx_type,

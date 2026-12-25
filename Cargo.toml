@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/av2-bitstream", "crates/av2-dsp", "crates/av2-gpu"]
+members = ["crates/av2-bitstream", "crates/av2-decoder", "crates/av2-dsp", "crates/av2-gpu"]
 
 [workspace.package]
 version = "0.1.0"

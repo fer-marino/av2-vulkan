@@ -2,6 +2,7 @@
 use crate::frame::WienerNs;
 use crate::tables::lookup::*;
 use crate::{FrameHeader, SequenceHeader};
+pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
 
 /// MiSize, in the order of the specification.
@@ -71,53 +72,6 @@ impl BlockSize {
         }
         let (w, h) = (w.saturating_sub(ss_x), h.saturating_sub(ss_y));
         (0..Self::COUNT as u8).map(Self).find(|s| s.w4_log2() == w && s.h4_log2() == h)
-    }
-}
-
-/// Values of YMode and UVMode.
-pub mod mode {
-    pub const DC: u8 = 0;
-    pub const V: u8 = 1;
-    pub const H: u8 = 2;
-    pub const D45: u8 = 3;
-    pub const D135: u8 = 4;
-    pub const D113: u8 = 5;
-    pub const D157: u8 = 6;
-    pub const D203: u8 = 7;
-    pub const D67: u8 = 8;
-    pub const SMOOTH: u8 = 9;
-    pub const SMOOTH_V: u8 = 10;
-    pub const SMOOTH_H: u8 = 11;
-    pub const PAETH: u8 = 12;
-    pub const UV_CFL: u8 = 13;
-
-    pub fn is_directional(mode: u8) -> bool {
-        (V..=D67).contains(&mode)
-    }
-
-    /// Mode_To_Angle plus the angle delta; `None` if the mode is not directional.
-    pub fn angle(mode: u8, delta: i8) -> Option<i32> {
-        const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
-        is_directional(mode).then(|| ANGLES[usize::from(mode - V)] + 3 * i32::from(delta))
-    }
-
-    /// wide_angle_mapping()
-    pub fn wide_angle(mode: u8, (w, h): (usize, usize), angle: i32) -> (u8, i32) {
-        // The threshold for each ratio between the longer and the shorter side.
-        let limit = match w.max(h) / w.min(h) {
-            2 => 61,
-            4 => 73,
-            8 => 82,
-            16 => 86,
-            _ => return (mode, angle),
-        };
-        if h > w && angle < limit {
-            (D203, 180 + angle)
-        } else if w > h && angle > 270 - limit {
-            (D45, angle - 180)
-        } else {
-            (mode, angle)
-        }
     }
 }
 

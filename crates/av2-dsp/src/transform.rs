@@ -1,5 +1,6 @@
 //! Inverse primary transforms, section 7.15.
 
+use crate::math::round2;
 pub use crate::tables::kernels;
 use kernels::*;
 
@@ -157,10 +158,6 @@ impl TxKind {
     }
 }
 
-fn round2(v: i32, shift: u32) -> i32 {
-    (v + (1 << shift >> 1)) >> shift
-}
-
 /// 1D transform of `src`, clamped to `range` signed bits.
 fn inverse_1d(kind: Tx1d, src: &[i32], shift: u32, range: u32, out: &mut [i32]) {
     let n = src.len();
@@ -249,7 +246,34 @@ pub fn inverse_add(
     dst: &mut [u16],
     stride: usize,
 ) {
-    let residual = inverse_2d(size, kind, bit_depth, coefs);
+    add_residual(size, &inverse_2d(size, kind, bit_depth, coefs), bit_depth, dst, stride);
+}
+
+/// The residual of a lossless block without a transform, in coded_dims().
+pub fn lossless_identity(size: TxSize, coefs: &[i32]) -> Vec<i32> {
+    let (w, h) = size.coded_dims();
+    let shift = 3 - u32::from(w * h > 256) - u32::from(w * h > 1024);
+    coefs.iter().map(|v| v >> shift).collect()
+}
+
+/// Undoes DPCM: each residual is the difference to the one before it.
+pub fn accumulate(residual: &mut [i32], w: usize, vertical: bool) {
+    for i in 0..residual.len() {
+        if vertical && i >= w {
+            residual[i] += residual[i - w];
+        } else if !vertical && i % w > 0 {
+            residual[i] += residual[i - 1];
+        }
+    }
+}
+
+pub fn add_residual(
+    size: TxSize,
+    residual: &[i32],
+    bit_depth: u32,
+    dst: &mut [u16],
+    stride: usize,
+) {
     let (w, h) = size.dims();
     let (coded_w, coded_h) = size.coded_dims();
     let max = (1 << bit_depth) - 1;
