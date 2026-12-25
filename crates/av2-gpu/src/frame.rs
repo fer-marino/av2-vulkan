@@ -120,15 +120,16 @@ pub(crate) struct RestTask {
     layouts: Vec<PlaneLayout>,
     blocks: PreparedBlocks,
     plan: InterPlan,
+    can_wait: bool,
     result: SyncSender<Rest>,
 }
 
 impl RestTask {
     pub fn run(self) {
-        let Self { frame, layouts, blocks, plan, result } = self;
+        let Self { frame, layouts, blocks, plan, can_wait, result } = self;
         let start = Instant::now();
         let (predict, filters) = rayon::join(
-            || PredictInput::new(&frame, blocks, &plan.blends, &layouts),
+            || PredictInput::new(&frame, blocks, &plan.blends, &layouts, can_wait),
             || FilterInput::new(&frame, &plan.sub_pus, &layouts),
         );
         // Fails only if nobody needs the frame any more.
@@ -139,8 +140,8 @@ impl RestTask {
 impl PreparedFrame {
     /// Waits for the motion vectors of earlier frames. If the device refines these, the
     /// frames must be passed to [`FramePass::submit`] in the meantime.
-    pub fn new(frame: Arc<CodedFrame>) -> Result<Self> {
-        let (frame, rest) = Self::start(frame)?;
+    pub fn new(context: &Context, frame: Arc<CodedFrame>) -> Result<Self> {
+        let (frame, rest) = Self::start(context, frame)?;
         rest.run();
         Ok(frame)
     }
@@ -148,7 +149,7 @@ impl PreparedFrame {
     /// Like [`PreparedFrame::new`], but leaves a task that another thread can run while
     /// the device already works on the frame. Later frames can need motion vectors that
     /// the device refines, so it should start early.
-    pub(crate) fn start(frame: Arc<CodedFrame>) -> Result<(Self, RestTask)> {
+    pub(crate) fn start(context: &Context, frame: Arc<CodedFrame>) -> Result<(Self, RestTask)> {
         let mut times = FrameTimes::default();
         let start = Instant::now();
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
@@ -171,8 +172,14 @@ impl PreparedFrame {
             times.save = start.elapsed();
         }
         let (result, rest) = sync_channel(1);
-        let task =
-            RestTask { frame: frame.clone(), layouts: layouts.clone(), blocks, plan, result };
+        let task = RestTask {
+            frame: frame.clone(),
+            layouts: layouts.clone(),
+            blocks,
+            plan,
+            can_wait: context.runs_all_workgroups,
+            result,
+        };
         Ok((Self { frame, motion, layouts, inter, rest, times }, task))
     }
 }
@@ -449,7 +456,8 @@ impl FramePass {
         refs: &[Option<DecodedFrame>],
         last: Stage,
     ) -> Result<DecodedFrame> {
-        self.submit(PreparedFrame::new(frame.clone())?, refs, last)
+        let context = &self.slots[0].context;
+        self.submit(PreparedFrame::new(context, frame.clone())?, refs, last)
     }
 
     /// Like [`FramePass::start`] for a frame that is already prepared.

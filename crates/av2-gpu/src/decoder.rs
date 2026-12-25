@@ -44,13 +44,14 @@ impl Decoder {
         let (pictures, output) = channel();
         let (tasks, waiting) = channel::<(FrameTask, SyncSender<Prepared>)>();
         let waiting = Arc::new(Mutex::new(waiting));
+        let context = context.clone();
         let prepare = move || loop {
             // Threads take the tasks in order, see FrameTask::run().
             let next = waiting.lock().unwrap_or_else(|e| e.into_inner()).recv();
             let Ok((task, result)) = next else { return };
             // Nobody waits for the result after an error or the end of the decoder.
             let frame = task.run().map_err(Error::from);
-            match frame.and_then(|frame| PreparedFrame::start(frame.into())) {
+            match frame.and_then(|frame| PreparedFrame::start(&context, frame.into())) {
                 Ok((frame, rest)) => {
                     let _ = result.send(Ok(frame));
                     rest.run();

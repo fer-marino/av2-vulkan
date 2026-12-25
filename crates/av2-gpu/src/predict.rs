@@ -93,6 +93,7 @@ const CORNER: u32 = 1 << 17;
 const SECOND: u32 = 1 << 18;
 const TRANSPOSE: u32 = 1 << 19;
 const INTERINTRA: u32 = 1 << 20;
+const AWAITED: u32 = 1 << 21;
 
 /// The tables of the shader, in the order of its constants.
 fn table_data() -> Vec<i32> {
@@ -405,32 +406,83 @@ impl Blocks {
         self.blocks.push(block);
     }
 
-    /// Sorts the blocks by level. Returns them with the contents of `Waits` in the shader.
-    fn sorted(&self, level_sizes: &[usize]) -> (Vec<Block>, Vec<u32>) {
-        let Dependencies { levels, ends, lists, .. } = &self.dependencies;
+    /// The indices of the blocks, sorted by level.
+    fn order(&self, level_sizes: &[usize]) -> Vec<u32> {
         let mut next: Vec<usize> = level_sizes
             .iter()
             .scan(0, |sum, size| Some(std::mem::replace(sum, *sum + size)))
             .collect();
-        let count = self.blocks.len();
-        let mut positions = vec![0; count];
-        let mut order = vec![0; count];
-        for (i, &level) in levels.iter().enumerate() {
+        let mut order = vec![0; self.blocks.len()];
+        for (i, &level) in self.dependencies.levels.iter().enumerate() {
             let position = &mut next[level as usize];
-            positions[i] = *position as u32;
-            order[*position] = i;
+            order[*position] = i as u32;
             *position += 1;
         }
-        let mut waits = Vec::with_capacity(count + 1 + lists.len());
-        waits.resize(count + 1, 0);
-        for (position, &i) in order.iter().enumerate() {
-            waits[position] = waits.len() as u32;
+        order
+    }
+
+    /// Splits the blocks into runs for the shader. Returns the blocks in their order with
+    /// the contents of `Waits`, and the number of runs.
+    fn runs(&self, order: &[u32]) -> (Vec<Block>, Vec<u32>, usize) {
+        let Dependencies { ends, lists, .. } = &self.dependencies;
+        let list = |i: usize| {
             let start = if i > 0 { ends[i - 1] } else { 0 };
-            let list = &lists[start as usize..ends[i] as usize];
-            waits.extend(list.iter().map(|&other| positions[other as usize]));
+            &lists[start as usize..ends[i] as usize]
+        };
+        let count = self.blocks.len();
+        let mut run_of = vec![0u32; count];
+        // The last block and the length of each run
+        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(count / 2);
+        for &i in order {
+            let own = list(i as usize);
+            // A block can only wait for its own and earlier runs. It is best in the last one
+            // of these if it needs the end of that run.
+            let last = own.iter().map(|&other| run_of[other as usize]).max();
+            let run = last.filter(|&run| own.contains(&runs[run as usize].0));
+            run_of[i as usize] = match run {
+                Some(run) => {
+                    let (end, length) = &mut runs[run as usize];
+                    (*end, *length) = (i, *length + 1);
+                    run
+                }
+                None => {
+                    runs.push((i, 1));
+                    runs.len() as u32 - 1
+                }
+            };
         }
-        waits[count] = waits.len() as u32;
-        (order.into_iter().map(|i| self.blocks[i]).collect(), waits)
+
+        let mut waits = Vec::with_capacity(runs.len() + count + 2 + lists.len());
+        let mut start = 0;
+        for &(_, length) in &runs {
+            waits.push(start);
+            start += length;
+        }
+        waits.push(start);
+        let first_list = waits.len();
+        waits.resize(first_list + count + 1, 0);
+        let mut next = waits[..runs.len()].to_vec();
+        let mut positions = vec![0u32; count];
+        let mut sorted = vec![0u32; count];
+        for &i in order {
+            let position = &mut next[run_of[i as usize] as usize];
+            positions[i as usize] = *position;
+            sorted[*position as usize] = i;
+            *position += 1;
+        }
+        let mut blocks: Vec<_> = sorted.iter().map(|&i| self.blocks[i as usize]).collect();
+        for (position, &i) in sorted.iter().enumerate() {
+            waits[first_list + position] = waits.len() as u32;
+            for &other in list(i as usize) {
+                if run_of[other as usize] != run_of[i as usize] {
+                    let other = positions[other as usize];
+                    waits.push(other);
+                    blocks[other as usize].info |= AWAITED;
+                }
+            }
+        }
+        waits[first_list + count] = waits.len() as u32;
+        (blocks, waits, runs.len())
     }
 
     /// Adds the steps that finish the prediction of an inter block.
@@ -605,6 +657,8 @@ impl PreparedBlocks {
 pub(crate) struct PredictInput {
     blocks: Vec<Block>,
     waits: Vec<u32>,
+    /// Zero if blocks cannot wait for each other. Then they are sorted by level.
+    run_count: usize,
     bawps: Vec<Bawp>,
     raw: Vec<i32>,
     /// Number of blocks of each level.
@@ -614,12 +668,14 @@ pub(crate) struct PredictInput {
 }
 
 impl PredictInput {
-    /// `blends` are steps of inter blocks.
+    /// `blends` are steps of inter blocks. `can_wait` tells whether blocks can wait for
+    /// each other on the device.
     pub fn new(
         frame: &CodedFrame,
         prepared: PreparedBlocks,
         blends: &[BlendStep],
         layouts: &[PlaneLayout],
+        can_wait: bool,
     ) -> Self {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let reconstruction = Reconstruction::new(seq, header, parsed);
@@ -661,8 +717,13 @@ impl PredictInput {
         }
         let levels = blocks.dependencies.level_sizes();
         let bawps = std::mem::take(&mut blocks.bawps);
-        let (blocks, waits) = blocks.sorted(&levels);
-        Self { blocks, waits, bawps, raw, levels, transforms }
+        let order = blocks.order(&levels);
+        let (blocks, waits, run_count) = if can_wait {
+            blocks.runs(&order)
+        } else {
+            (order.iter().map(|&i| blocks.blocks[i as usize]).collect(), Vec::new(), 0)
+        };
+        Self { blocks, waits, run_count, bawps, raw, levels, transforms }
     }
 }
 
@@ -680,6 +741,7 @@ pub(crate) struct PredictPass {
     color_maps: Option<Buffer<u8>>,
     /// Number of blocks of each level.
     levels: Vec<usize>,
+    run_count: usize,
     push: [i32; PUSH_WORDS],
 }
 
@@ -703,6 +765,7 @@ impl PredictPass {
             raw_residuals: None,
             color_maps: None,
             levels: Vec::new(),
+            run_count: 0,
             push: [0; PUSH_WORDS],
         })
     }
@@ -715,7 +778,8 @@ impl PredictPass {
         layouts: &[PlaneLayout],
     ) -> Result<()> {
         let CodedFrame { sequence: seq, parsed, .. } = frame;
-        let PredictInput { blocks, waits, bawps, raw, levels, .. } = input;
+        let PredictInput { blocks, waits, run_count, bawps, raw, levels, .. } = input;
+        self.run_count = *run_count;
         self.levels.clone_from(levels);
         let ss = seq.chroma_format.subsampling();
         let context = &self.context;
@@ -735,7 +799,7 @@ impl PredictPass {
             ss.0 as i32,
             ss.1 as i32,
             seq.cfl_ds_filter_index.into(),
-            self.context.runs_all_workgroups.into(),
+            *run_count as i32,
         ]);
         for (values, plane) in self.push[6..].chunks_mut(4).zip(layouts) {
             values.copy_from_slice(&plane.words());
@@ -781,10 +845,9 @@ impl PredictPass {
         self.program.set_buffers(&buffers);
         self.program.bind(commands, 0);
         self.program.push(commands, 0, &self.push);
-        if self.context.runs_all_workgroups {
-            let count = self.levels.iter().sum();
+        if self.run_count > 0 {
             self.context.clear_buffer(commands, progress.raw);
-            self.program.dispatch_range(commands, 0..count);
+            self.program.dispatch_range(commands, 0..self.run_count);
             return;
         }
         let mut first = 0;

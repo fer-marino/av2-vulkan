@@ -1,16 +1,18 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Intra prediction and reconstruction, AV2 specification sections 7.13 and
-// 7.14. A workgroup handles one transform block: it predicts the block from its
+// 7.14. A workgroup handles transform blocks one after the other: it predicts the block from its
 // neighbours and adds the residual. For inter blocks, whose prediction is already in
 // the frame, it changes the prediction or adds the residual. Requires buffer device
 // addresses and the Vulkan memory model, which are part of Vulkan 1.3.
 //
-// Without `waits`, the blocks of a dispatch do not depend on each other. With it, one
-// dispatch handles all blocks, and each waits until the blocks it reads are complete.
-// Workgroups take the blocks in order, and a block only waits for earlier ones. So this
-// needs a device that keeps running every workgroup that it has started, which most do
-// but Vulkan does not promise.
+// Without `runCount`, a workgroup handles one block, and the blocks of a dispatch do not
+// depend on each other. With it, one dispatch handles all blocks, and each waits until the
+// blocks it reads are complete. A workgroup handles a run of blocks that mostly need the one
+// before them, because waiting for another workgroup takes much longer. Workgroups take the
+// runs in order, and a block only waits for its own and earlier runs. So this needs a device
+// that keeps running every workgroup that it has started, which most do but Vulkan does not
+// promise.
 #pragma use_vulkan_memory_model
 #include "atomics.glsl"
 #include "references.glsl"
@@ -61,9 +63,10 @@ layout(std430, binding = 5) readonly buffer Tables { int tables[]; };
 
 layout(std430, binding = 6) readonly buffer Bawps { Bawp bawps[]; };
 layout(std430, binding = 7) readonly buffer References { Reference references[]; };
-// For each block and the end: where its list of blocks to wait for starts. Then the lists.
+// For each run and the end: its first block. Then for each block and the end: where its list
+// of blocks to wait for starts. Then the lists, without the blocks of the same run.
 layout(std430, binding = 8) readonly buffer Waits { uint waitLists[]; };
-// All zero before the dispatch. The number of blocks that were taken, then a flag for
+// All zero before the dispatch. The number of runs that were taken, then a flag for
 // each block that is complete.
 layout(std430, binding = 9) buffer Progress { uint taken; uint complete[]; };
 
@@ -72,7 +75,7 @@ layout(push_constant) uniform Push {
     int bitDepth;
     int ssX, ssY;
     int lumaFilter;
-    int waits;
+    int runCount;
     Plane planes[3];
 };
 
@@ -95,6 +98,7 @@ const uint CORNER = 1u << 17;    // filter the corner
 const uint SECOND = 1u << 18;    // average with the prediction from the nearest line
 const uint TRANSPOSE = 1u << 19; // DIP
 const uint INTERINTRA = 1u << 20;
+const uint AWAITED = 1u << 21;   // other runs wait for the block
 const uint WEDGE = 1u << 16;     // in Block.map
 
 Block block;
@@ -118,7 +122,7 @@ shared int small[64];  // DIP
 shared int average;
 shared int alpha;
 shared int params[3];
-shared uint blockIndex;
+shared uint runIndex;
 
 int edgeIndex(int set, int i) { return set * EDGE_SIZE + EDGE_START + i; }
 int edge(int set, int i) { return edges[edgeIndex(set, i)]; }
@@ -667,25 +671,37 @@ int residualAt(int x, int y) {
     return bitfieldExtract(int(residuals[at >> 1]), (at & 1) * 16, 16);
 }
 
-// Takes the next block and waits for the blocks that it reads.
-uint takeBlock(uint id) {
+// Takes the next run of blocks: the first one and the end.
+uvec2 takeRun(uint id) {
     if (id == 0) {
-        blockIndex = atomicAdd(taken, 1u, gl_ScopeQueueFamily, gl_StorageSemanticsNone,
+        runIndex = atomicAdd(taken, 1u, gl_ScopeQueueFamily, gl_StorageSemanticsNone,
             gl_SemanticsRelaxed);
     }
     barrier();
-    uint index = blockIndex, end = waitLists[index + 1];
-    for (uint i = waitLists[index] + id; i < end; i += 64) {
+    return uvec2(waitLists[runIndex], waitLists[runIndex + 1]);
+}
+
+// Waits for the blocks of other runs that a block reads.
+void waitForBlocks(uint id, uint index) {
+    uint list = uint(runCount) + 1 + index;
+    uint start = waitLists[list], end = waitLists[list + 1];
+    if (start == end) return;
+    for (uint i = start + id; i < end; i += 64) {
         uint other = waitLists[i];
         while (atomicLoad(complete[other], gl_ScopeQueueFamily, gl_StorageSemanticsNone,
             gl_SemanticsRelaxed) == 0) {}
     }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-    return index;
 }
 
 void completeBlock(uint id, uint index) {
+    if (!has(AWAITED)) {
+        // Only for the rest of the run.
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        return;
+    }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
     if (id == 0) {
@@ -694,9 +710,7 @@ void completeBlock(uint id, uint index) {
     }
 }
 
-void main() {
-    uint id = gl_LocalInvocationID.x;
-    uint index = waits != 0 ? takeBlock(id) : firstBlock + gl_WorkGroupID.x;
+void reconstruct(uint id, uint index) {
     block = blocks[index];
     log2W = int(block.info & 7u);
     log2H = int(block.info >> 3 & 7u);
@@ -805,5 +819,18 @@ void main() {
         samples[at >> 1] =
             uint(clamp(first, 0, maxSample()) | clamp(second, 0, maxSample()) << 16);
     }
-    if (waits != 0) completeBlock(id, index);
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    if (runCount == 0) {
+        reconstruct(id, firstBlock + gl_WorkGroupID.x);
+        return;
+    }
+    uvec2 run = takeRun(id);
+    for (uint index = run.x; index < run.y; index++) {
+        waitForBlocks(id, index);
+        reconstruct(id, index);
+        completeBlock(id, index);
+    }
 }
