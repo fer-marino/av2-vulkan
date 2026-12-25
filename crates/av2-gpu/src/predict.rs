@@ -17,6 +17,7 @@ use av2_dsp::{
     intra::{DirectionalSetup, Prediction, Site, DR_INTERP_FILTER},
     tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE},
 };
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Mirrors `Block` in shaders/predict.comp.
@@ -378,6 +379,75 @@ impl Blocks {
     }
 }
 
+/// Which earlier blocks a block reads, apart from its own area.
+#[derive(Clone, Copy)]
+enum Reads {
+    Nothing,
+    /// The blocks around it.
+    Plane,
+    /// The blocks around it, and luma at the same position.
+    PlaneAndLuma,
+}
+
+/// What some transform blocks need, without their order.
+struct Piece {
+    /// `None` if there is nothing to do.
+    blocks: Vec<Option<(Block, Reads)>>,
+    transforms: TransformBatch,
+    /// Residuals that need no transform. `Block::raw_residual` is a position in it.
+    raw: Vec<i32>,
+}
+
+impl Piece {
+    fn new(reconstruction: &Reconstruction, layouts: &[PlaneLayout], txs: &[TxBlock]) -> Self {
+        let blocks = Vec::with_capacity(txs.len());
+        let mut piece = Self { blocks, transforms: TransformBatch::default(), raw: Vec::new() };
+        for tx in txs {
+            let block = piece.block(reconstruction, &layouts[usize::from(tx.plane)], tx);
+            piece.blocks.push(block);
+        }
+        piece
+    }
+
+    fn block(
+        &mut self,
+        reconstruction: &Reconstruction,
+        layout: &PlaneLayout,
+        tx: &TxBlock,
+    ) -> Option<(Block, Reads)> {
+        let site = reconstruction.site(tx);
+        let (mut block, reads) = if reconstruction.is_inter(tx) {
+            if tx.coefs == [None, None] {
+                return None;
+            }
+            let block = Block::inter(INTER, tx.plane, (site.x, site.y), (site.w, site.h));
+            (block, Reads::Nothing)
+        } else {
+            let step = reconstruction.step(tx);
+            let reads = match step {
+                Step::Palette { .. } => Reads::Nothing,
+                Step::Cfl { .. } | Step::CflMulti { .. } => Reads::PlaneAndLuma,
+                Step::Intra(_) => Reads::Plane,
+            };
+            (Block::new(tx.plane, &site, &step, layout), reads)
+        };
+        match reconstruction.residual(tx) {
+            None => {}
+            Some(Residual::Transform(kind, coefs)) => {
+                block.info |= RESIDUAL;
+                let start = layout.offset + site.y * layout.stride + site.x;
+                self.transforms.push_at(start, layout.stride, tx.size, kind, &coefs);
+            }
+            Some(Residual::Lossless(residual)) => {
+                block.info |= RAW_RESIDUAL;
+                block.raw_residual = self.raw.len() as u32;
+                self.raw.extend(residual);
+            }
+        }
+        Some((block, reads))
+    }
+}
+
 /// Predicts all blocks of a frame that need their neighbors, and adds all residuals.
 pub(crate) struct PredictPass {
     context: Arc<Context>,
@@ -431,50 +501,42 @@ impl PredictPass {
     ) -> Result<TransformBatch> {
         let reconstruction = Reconstruction::new(seq, h, parsed);
         let ss = seq.chroma_format.subsampling();
+        // Everything that needs no other block, on all cores.
+        let mut pieces: Vec<Piece> = parsed
+            .tx_blocks
+            .par_chunks(512)
+            .map(|txs| Piece::new(&reconstruction, layouts, txs))
+            .collect();
+
         let mut transforms = TransformBatch::default();
         let mut raw = Vec::new();
+        for piece in &mut pieces {
+            for (block, _) in piece.blocks.iter_mut().flatten() {
+                block.raw_residual += raw.len() as u32;
+            }
+            raw.append(&mut piece.raw);
+            transforms.append(std::mem::take(&mut piece.transforms));
+        }
+
         let mut blocks = Blocks {
             blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
             bawps: Vec::new(),
             dependencies: Dependencies::new(layouts, ss),
         };
         let mut blends = blends.iter().peekable();
-        for tx in &parsed.tx_blocks {
-            let layout = &layouts[usize::from(tx.plane)];
+        let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
+        for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
             while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
                 blocks.push_blend(step, &layouts[usize::from(step.plane)]);
             }
+            let Some((block, reads)) = prepared else { continue };
             let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
-            let (at, size) = ((site.x, site.y), (site.w, site.h));
-            let mut block = if parsed.blocks[tx.block as usize].is_inter {
-                if tx.coefs == [None, None] {
-                    continue;
-                }
-                blocks.dependencies.read_nothing();
-                Block::inter(INTER, tx.plane, at, size)
-            } else {
-                let step = reconstruction.step(tx);
-                let uses_luma = matches!(step, Step::Cfl { .. } | Step::CflMulti { .. });
-                match step {
-                    Step::Palette { .. } => blocks.dependencies.read_nothing(),
-                    _ => blocks.dependencies.read_around(plane, &site, uses_luma),
-                }
-                Block::new(tx.plane, &site, &step, layout)
-            };
-            match reconstruction.residual(tx) {
-                None => {}
-                Some(Residual::Transform(kind, coefs)) => {
-                    block.info |= RESIDUAL;
-                    let start = layout.offset + site.y * layout.stride + site.x;
-                    transforms.push_at(start, layout.stride, tx.size, kind, &coefs);
-                }
-                Some(Residual::Lossless(residual)) => {
-                    block.info |= RAW_RESIDUAL;
-                    block.raw_residual = raw.len() as u32;
-                    raw.extend(residual);
-                }
+            match reads {
+                Reads::Nothing => blocks.dependencies.read_nothing(),
+                Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
+                Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
             }
-            blocks.push(plane, at, size, block);
+            blocks.push(plane, (site.x, site.y), (site.w, site.h), *block);
         }
         for step in blends {
             blocks.push_blend(step, &layouts[usize::from(step.plane)]);

@@ -18,10 +18,12 @@ const _: () = assert!(cfg!(target_endian = "little"));
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct Block {
+    /// First of the coefficients, `nonzero` columns by rows.
     coefs: u32,
     dst: u32,
     /// Row type, column type (4 bits each) and stride.
     types: u32,
+    /// Columns and rows from the first one to the last with a value.
     nonzero: u32,
 }
 
@@ -78,11 +80,13 @@ impl TransformBatch {
                 (0, true)
             }
         };
-        // Lets the shader skip the zero high frequencies that most blocks have.
+        // Leave out the high frequencies, which are zero in most blocks.
         let (mut columns, mut rows) = (0, 0);
-        for (i, _) in coefs.iter().enumerate().filter(|(_, &c)| c != 0) {
-            columns = columns.max(i % w + 1);
-            rows = rows.max(i / w + 1);
+        for (y, row) in coefs.chunks(w).enumerate() {
+            if let Some(last) = row.iter().rposition(|&c| c != 0) {
+                columns = columns.max(last + 1);
+                rows = y + 1;
+            }
         }
         let block = Block {
             coefs: self.coefs.len() as u32,
@@ -90,8 +94,25 @@ impl TransformBatch {
             types: types | (stride as u32) << 8,
             nonzero: columns as u32 | (rows as u32) << 16,
         };
-        self.coefs.extend_from_slice(coefs);
+        if lossless {
+            (columns, rows) = (w, h);
+        }
+        for row in coefs.chunks(w).take(rows) {
+            self.coefs.extend_from_slice(&row[..columns]);
+        }
         self.blocks.entry((size.index(), lossless)).or_default().push(block);
+    }
+
+    /// Adds the blocks of another batch for the same plane.
+    pub(crate) fn append(&mut self, other: Self) {
+        let start = self.coefs.len() as u32;
+        self.coefs.extend(other.coefs);
+        for (key, blocks) in other.blocks {
+            let moved = blocks.into_iter().map(|b| Block { coefs: b.coefs + start, ..b });
+            self.blocks.entry(key).or_default().extend(moved);
+        }
+        let (w, h) = other.extent;
+        self.extent = (self.extent.0.max(w), self.extent.1.max(h));
     }
 }
 

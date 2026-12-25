@@ -137,6 +137,11 @@ impl<'a> Reconstruction<'a> {
         }
     }
 
+    /// Whether a transform block belongs to an inter block.
+    pub fn is_inter(&self, tx: &TxBlock) -> bool {
+        self.parsed.blocks[tx.block as usize].is_inter
+    }
+
     /// The decisions of make_intra_prediction().
     pub fn step(&self, tx: &TxBlock) -> Step {
         let b = &self.parsed.blocks[tx.block as usize];

@@ -33,10 +33,10 @@ const uint IDENTITY = 1;
 const uint FDDT = 5;
 
 struct Block {
-    uint coefs;    // first coefficient; W * H of them, row by row
+    uint coefs;    // first coefficient; `nonzero` of them, row by row
     uint dst;      // first sample, even
     uint types;    // row type | column type << 4 | stride << 8
-    uint nonzero;  // columns | rows << 16 that can hold non-zero coefficients
+    uint nonzero;  // columns | rows << 16; the coefficients after them are zero
 };
 
 layout(std430, binding = 0) readonly buffer Blocks { Block blocks[]; };
@@ -83,7 +83,8 @@ int coefficient(uint at) {
 }
 
 int row_transform(Block b, uint x, uint y) {
-    uint line = b.coefs + y * W;
+    uint count = b.nonzero & 0xffffu;
+    uint line = b.coefs + y * count;
     if (LOSSLESS != 0) {
         return wht(ivec4(coefs[line], coefs[line + 1], coefs[line + 2], coefs[line + 3]), 3, x);
     }
@@ -91,10 +92,9 @@ int row_transform(Block b, uint x, uint y) {
     uint log2_n = LOG2_CW;
     int sum = 0;
     if (type == IDENTITY) {
-        sum = coefficient(line + x) * identity_scale(log2_n);
+        sum = x >= count ? 0 : coefficient(line + x) * identity_scale(log2_n);
     } else {
         uint k = kernel_offset(type, log2_n) + (type == FDDT ? W - 1 - x : x);
-        uint count = b.nonzero & 0xffffu;
         for (uint j = 0; j < count; j++) {
             sum += kernels[k + j * W] * coefficient(line + j);
         }
