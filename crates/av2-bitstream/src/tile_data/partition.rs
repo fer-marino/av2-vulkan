@@ -278,6 +278,36 @@ impl TileParser<'_> {
         }
     }
 
+    /// One bit for each allowed partition; at least one is set.
+    fn allowed_partitions(
+        &mut self,
+        (r, c): (usize, usize),
+        size: B,
+        chroma_offset: bool,
+        has_chroma: bool,
+    ) -> u16 {
+        let find = |parser: &Self| {
+            let bit = |p| {
+                let allowed =
+                    parser.is_partition_allowed((r, c), p, size, chroma_offset, has_chroma);
+                u16::from(allowed) << p as u32
+            };
+            PARTITIONS.into_iter().map(bit).sum::<u16>().max(1)
+        };
+        // The position only matters at the edges of the frame.
+        if r + size.h4() > self.mi_rows || c + size.w4() > self.mi_cols {
+            return find(self);
+        }
+        let state = self.tree as usize * 8
+            + usize::from(self.intra_region) * 4
+            + usize::from(chroma_offset) * 2
+            + usize::from(has_chroma);
+        if self.partitions[size.index()][state] == 0 {
+            self.partitions[size.index()][state] = find(self);
+        }
+        self.partitions[size.index()][state]
+    }
+
     fn is_partition_allowed(
         &self,
         (r, c): (usize, usize),
@@ -382,20 +412,14 @@ impl TileParser<'_> {
         chroma_offset: bool,
         has_chroma: bool,
     ) -> Result<Partition> {
-        let mut allowed = PARTITIONS
-            .map(|p| self.is_partition_allowed((r, c), p, size, chroma_offset, has_chroma));
-        let mut count = allowed.iter().filter(|&&a| a).count();
-        if count == 0 {
-            allowed[0] = true;
-            count = 1;
-        }
-        let allows = |p: Partition| allowed[p as usize];
+        let allowed = self.allowed_partitions((r, c), size, chroma_offset, has_chroma);
+        let allows = |p: Partition| allowed >> p as u32 & 1 != 0;
         if let Some(implied) = self.implied_partition(r, c, size) {
             if allows(implied) {
                 return Ok(implied);
             }
         }
-        if count == 1 {
+        if allowed.is_power_of_two() {
             return PARTITIONS.into_iter().find(|&p| allows(p)).ok_or(Error::Invalid("partition"));
         }
 

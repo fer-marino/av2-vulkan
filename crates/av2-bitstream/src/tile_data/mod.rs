@@ -118,6 +118,8 @@ struct TileParser<'a> {
     chroma_size: BlockSize,
     /// State shared by the luma and chroma trees of a 64x64 block.
     sdp: partition::SdpState,
+    /// Known results of `allowed_partitions`, or 0, by size and state of the parser.
+    partitions: [[u16; 24]; BlockSize::COUNT],
 
     /// LumaTxSizes, LumaTxMiddle and LumaTxScanOrder.
     luma_tx: Grid<tx_size::LumaTx>,
@@ -186,6 +188,7 @@ pub(crate) fn parse_tile(
         chroma_col: 0,
         chroma_size: BlockSize::B4X4,
         sdp: Default::default(),
+        partitions: [[0; 24]; BlockSize::COUNT],
         luma_tx: Grid::new(padded_rows, padded_cols, Default::default()),
         tx_types: Grid::new(padded_rows, padded_cols, 0),
         level: Default::default(),

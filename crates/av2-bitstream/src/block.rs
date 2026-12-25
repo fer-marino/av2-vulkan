@@ -65,14 +65,34 @@ impl BlockSize {
 
     /// Subsampled_Size
     pub fn subsampled(self, (ss_x, ss_y): (u32, u32)) -> Option<Self> {
-        let (w, h) = (self.w4_log2(), self.h4_log2());
-        // A dimension of 4 samples can only be halved together with the other one.
-        if self != Self::B4X4 && (ss_x > ss_y && w == 0 || ss_y > ss_x && h == 0) {
-            return None;
-        }
-        let (w, h) = (w.saturating_sub(ss_x), h.saturating_sub(ss_y));
-        (0..Self::COUNT as u8).map(Self).find(|s| s.w4_log2() == w && s.h4_log2() == h)
+        Self::from_index(SUBSAMPLED[ss_x as usize][ss_y as usize][self.index()])
     }
+}
+
+/// The indices for [`BlockSize::subsampled`], by the shifts of both dimensions.
+static SUBSAMPLED: [[[u8; BlockSize::COUNT]; 2]; 2] = [
+    [subsampled_sizes(0, 0), subsampled_sizes(0, 1)],
+    [subsampled_sizes(1, 0), subsampled_sizes(1, 1)],
+];
+
+const fn subsampled_sizes(ss_x: u8, ss_y: u8) -> [u8; BlockSize::COUNT] {
+    let mut sizes = [u8::MAX; BlockSize::COUNT];
+    let mut i = 0;
+    while i < sizes.len() {
+        let (w, h) = (MI_WIDTH_LOG2[i], MI_HEIGHT_LOG2[i]);
+        // A dimension of 4 samples can only be halved together with the other one.
+        let invalid = i != 0 && (ss_x > ss_y && w == 0 || ss_y > ss_x && h == 0);
+        let (w, h) = (w.saturating_sub(ss_x), h.saturating_sub(ss_y));
+        let mut s = 0;
+        while s < sizes.len() && !invalid {
+            if MI_WIDTH_LOG2[s] == w && MI_HEIGHT_LOG2[s] == h {
+                sizes[i] = s as u8;
+            }
+            s += 1;
+        }
+        i += 1;
+    }
+    sizes
 }
 
 /// cfl_index with its parameters.
