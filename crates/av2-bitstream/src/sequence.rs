@@ -52,8 +52,9 @@ pub enum DrlReorder {
 }
 
 /// enable_opfl_refine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpflRefine {
+    #[default]
     None,
     Switchable,
     All,

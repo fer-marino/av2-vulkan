@@ -2,7 +2,7 @@
 //!
 //! The list has everything about a part that does not depend on samples. It makes the
 //! same decisions as [`InterPredictor`], which is the model for the shader.
-use super::*;
+use super::{copy::BlockCopy, *};
 
 /// What the prediction of a part does, as bits of [`Part::flags`].
 pub mod part_flags {
@@ -83,6 +83,8 @@ pub enum Blend {
         scale: Option<i32>,
         reference: i8,
     },
+    /// Intra block copy, which makes the whole prediction.
+    Copy(BlockCopy),
     /// The combination with an intra prediction.
     Intra {
         site: Site,
@@ -121,8 +123,13 @@ const PART: usize = 16;
 
 impl InterPlan {
     pub fn new(frame: &CodedFrame, motion: &FrameMotion) -> Self {
-        let Some(header) = &frame.header.inter else { return Self::default() };
         let mut plan = Self::default();
+        let Some(header) = &frame.header.inter else {
+            if frame.header.intrabc.is_some() {
+                (0..frame.parsed.blocks.len()).for_each(|i| plan.add_copies(frame, motion, i));
+            }
+            return plan;
+        };
         let mut predictor = InterPredictor::new(frame, header, motion, &[]);
         if predictor.is_tip_output() {
             plan.add_tip(&predictor);
@@ -130,7 +137,9 @@ impl InterPlan {
             for index in 0..frame.parsed.blocks.len() {
                 let b = &frame.parsed.blocks[index];
                 predictor.start_block(b);
-                if b.is_inter {
+                if b.inter.intrabc.is_some() {
+                    plan.add_copies(frame, motion, index);
+                } else if b.is_inter {
                     plan.add_block(&mut predictor, index);
                 }
             }
@@ -138,6 +147,14 @@ impl InterPlan {
         plan.stores_mvs = plan.parts.iter().any(|p| p.flags & STORE != 0);
         plan.sub_pus = Some(predictor.sub_pus);
         plan
+    }
+
+    fn add_copies(&mut self, frame: &CodedFrame, motion: &FrameMotion, index: usize) {
+        self.blends.extend(BlockCopy::of_block(frame, motion, index).map(|copy| BlendStep {
+            block: index as u32,
+            plane: copy.plane as u8,
+            blend: Blend::Copy(copy),
+        }));
     }
 
     fn add_block(&mut self, predictor: &mut InterPredictor, index: usize) {

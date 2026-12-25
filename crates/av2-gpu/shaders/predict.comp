@@ -25,11 +25,14 @@ struct Block {
     uint beyond;       // decoded samples above right | below left << 16
     uint direction;    // angle | line << 16 | line above << 20
     uint edgeFilter;   // count | strength << 8 for above, << 16 for left
-    int alpha;         // CFL alpha * 32, the MHCCP direction, or the DIP mode
+    // CFL alpha * 32, the MHCCP direction, or the DIP mode. COPY: one plus the index in
+    // bawps[] if it adapts the samples.
+    int alpha;
     uint superblockTop;
     uint tileRight, tileBottom;
     uint rawResidual;  // first value in raw[] if it is used
     // PALETTE: position in maps[] and distance of rows. BAWP: index in bawps[].
+    // COPY: position of the source in units of 1/16 sample.
     // INTERINTRA: interintra_mode, or WedgeIndex | WEDGE | WedgeSign << 17; and the
     // size of the block in luma samples, width | height << 16.
     uint map, mapStride;
@@ -41,7 +44,7 @@ struct Bawp {
     ivec2 reference[2];  // position of its prediction in the reference
     ivec2 size[2];
     int scale;           // zero to derive it
-    int referenceIndex;
+    int referenceIndex;  // negative for the frame itself
     int haveAbove, haveLeft;
 };
 struct Plane {
@@ -82,7 +85,7 @@ const int INTERINTRA_WEIGHTS = DIP_WEIGHTS + 6 * 64 * 11;
 // Kinds of prediction.
 const uint DC = 0, PAETH = 1, SMOOTH = 2, SMOOTH_V = 3, SMOOTH_H = 4, DIRECTIONAL = 5, DIP = 6,
            PALETTE = 7, CFL_EXPLICIT = 8, CFL_DERIVED = 9, CFL_MULTI = 10,
-           INTER = 11, BAWP = 12;
+           INTER = 11, BAWP = 12, COPY = 13;
 // Bits of Block.info after log2 of width and height (3 bits each), the plane
 // (2 bits) and the kind (4 bits).
 const uint HAVE_ABOVE = 1u << 12, HAVE_LEFT = 1u << 13;
@@ -546,6 +549,19 @@ int mulShift(int a, int b, int shift) {
     return int(shift == 0 ? low : high << (32 - shift) | low >> shift);
 }
 
+// A sample near the prediction of a block.
+int bawpReference(int reference, int index, ivec2 p) {
+    if (reference < 0) {
+        p = clamp(p, ivec2(0), ivec2(planes[index].width, planes[index].height) - 1);
+        return sampleAt(index, p.x, p.y);
+    }
+    ReferencePlane plane_ = references[reference].planes[index];
+    Picture picture = Picture(references[reference].address);
+    p = clamp(p, ivec2(0), ivec2(plane_.width, plane_.height) - 1);
+    int i = plane_.offset + p.y * plane_.stride + p.x;
+    return int(picture.words[i >> 1] >> ((i & 1) * 16) & 0xffffu);
+}
+
 // The first part of section 7.13.3.25; `alpha` is zero to derive it. Set 0 is luma.
 void bawpModel(Bawp bawp, int set, inout int alpha, out int beta) {
     int index = set == 0 ? 0 : planeIndex;
@@ -561,8 +577,6 @@ void bawpModel(Bawp bawp, int set, inout int alpha, out int beta) {
             : max(size.x, size.y) < 16 ? ivec2(4)
             : size.x == 16 ? ivec2(16, 0) : ivec2(0, 16);
     }
-    ReferencePlane plane_ = references[bawp.referenceIndex].planes[index];
-    Picture picture = Picture(references[bawp.referenceIndex].address);
     int n = count.x + count.y;
     int sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
     for (int side = 0; side < 2; side++) {
@@ -570,10 +584,7 @@ void bawpModel(Bawp bawp, int set, inout int alpha, out int beta) {
         int step_ = size[side] / count[side];
         for (int i = step_ >> 1; i < size[side]; i += step_) {
             ivec2 d = side == 0 ? ivec2(i, -1) : ivec2(-1, i);
-            ivec2 p = clamp(bawp.reference[set] + d, ivec2(0),
-                ivec2(plane_.width, plane_.height) - 1);
-            int j = plane_.offset + p.y * plane_.stride + p.x;
-            int x = int(picture.words[j >> 1] >> ((j & 1) * 16) & 0xffffu);
+            int x = bawpReference(bawp.referenceIndex, index, bawp.reference[set] + d);
             int y = sampleAt(index, at.x + d.x, at.y + d.y);
             sumX += x; sumY += y; sumXY += x * y; sumXX += x * x;
         }
@@ -610,11 +621,27 @@ int blendIntra(int intra, int x, int y) {
     return round2(weight * intra + (64 - weight) * near(x0 + x, y0 + y), 6);
 }
 
+int adapt(int value) { return clamp((value * bawpAlpha + bawpBeta) >> 8, 0, maxSample()); }
+
+// Intra block copy, with a bilinear filter.
+int copySample(int x, int y) {
+    ivec2 position = ivec2(block.map, block.mapStride) + ivec2(x, y) * 16;
+    ivec2 at = position >> 4, part = position & 15, end = ivec2(plane.width, plane.height) - 1;
+    ivec2 first = clamp(at, ivec2(0), end), second = clamp(at + 1, ivec2(0), end);
+    int value = near(first.x, first.y);
+    if (part != ivec2(0)) {
+        int above = value * (16 - part.x) + near(second.x, first.y) * part.x;
+        int below = near(first.x, second.y) * (16 - part.x) + near(second.x, second.y) * part.x;
+        // The filter has factors of 8, and the first pass drops 3 bits.
+        value = round2(above * (16 - part.y) + below * part.y, 8);
+    }
+    return block.alpha > 0 ? adapt(value) : value;
+}
+
 int predictSample(int x, int y) {
     if (kind == INTER) return near(x0 + x, y0 + y);
-    if (kind == BAWP) {
-        return clamp((near(x0 + x, y0 + y) * bawpAlpha + bawpBeta) >> 8, 0, maxSample());
-    }
+    if (kind == BAWP) return adapt(near(x0 + x, y0 + y));
+    if (kind == COPY) return copySample(x, y);
     if (kind == DC) return dcSample(x, y);
     if (kind == DIRECTIONAL) return directionalSample(x, y);
     if (kind == PAETH) return paethSample(x, y);
@@ -759,6 +786,9 @@ void main() {
         bawpAlpha = bawp.scale;
         bawpModel(bawp, 0, bawpAlpha, bawpBeta);
         if (planeIndex > 0) bawpModel(bawp, 1, bawpAlpha, bawpBeta);
+    } else if (kind == COPY && block.alpha > 0) {
+        bawpAlpha = 0;
+        bawpModel(bawps[block.alpha - 1], 0, bawpAlpha, bawpBeta);
     }
 
     // 3. Samples, in pairs

@@ -148,17 +148,20 @@ def cdf_struct(name, doc, fields, copies):
 
 
 def cdfs():
-    modes, coefs = {}, {}
+    modes, mvs, coefs = {}, {}, {}
     for path in sorted(ATTACHMENTS.glob("default_*_cdf.h")):
         table = read(path.stem)
         field = path.stem.removeprefix("default_").removesuffix("_cdf")
         if "COEFF_CDF_Q_CTXS" in path.read_text():
             coefs[field] = table
+        elif field.startswith(("joint_shell", "shell_offset", "col_mv")):
+            mvs[field] = [table]
         else:
             modes[field] = [table]
     return (HEADER + "use crate::cdfs::ZipCdfs;\n\n"
             + "// Each innermost array holds N - 1 cumulative values, the rate and the use count.\n"
             + cdf_struct("ModeCdfs", "Default CDFs that do not depend on base_q_idx.", modes, 1)
+            + cdf_struct("MvCdfs", "Default CDFs of motion vector differences.", mvs, 1)
             + cdf_struct("CoefCdfs", "Default CDFs selected by init_coeff_cdfs().", coefs, 4))
 
 

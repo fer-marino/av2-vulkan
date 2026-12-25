@@ -1,4 +1,5 @@
 //! Prediction of inter blocks, sections 5.20.7.22 and 7.13.3.
+pub mod copy;
 pub mod plan;
 
 use crate::Frame;
@@ -363,7 +364,7 @@ impl<'a> InterPredictor<'a> {
         let chroma = r.plane > 0;
         let (row, col) =
             if chroma { (b.chroma_mi_row, b.chroma_mi_col) } else { (b.mi_row, b.mi_col) };
-        let (have_above, have_left) = self.available(row.into(), col.into());
+        let (have_above, have_left) = available(&self.frame.header, row.into(), col.into());
         let corners = b.inter.intra_corners[usize::from(chroma)];
         let corner = |units: u8, size: usize| {
             if chroma && size > 32 {
@@ -405,13 +406,6 @@ impl<'a> InterPredictor<'a> {
             _ => Prediction::Basic { mode: mode::SMOOTH, ibp },
         };
         (site, prediction)
-    }
-
-    /// AvailU and AvailL of a block: whether its neighbors are in the same tile.
-    fn available(&self, row: usize, col: usize) -> (bool, bool) {
-        let h = &self.frame.header;
-        let [rows, cols] = h.tiles.bounds(h.tiles.containing(row, col), h.mi_rows, h.mi_cols);
-        (row > rows.start, col > cols.start)
     }
 
     /// The parts of a block that have their own motion vectors, from section 7.13.3.1.
@@ -769,8 +763,9 @@ impl<'a> InterPredictor<'a> {
     fn bawp_site(&self, index: usize, r: &Rect) -> BawpSite {
         let b = &self.frame.parsed.blocks[index];
         let (ss_x, ss_y) = self.subsampling(r.plane);
-        let mv = self.motion.blocks[index].mvs[0].map(|v| (v + 3 + i32::from(v >= 0)) >> 3);
-        let (have_above, have_left) = self.available(b.mi_row.into(), b.mi_col.into());
+        let mv = full_mv(self.motion.blocks[index].mvs[0]);
+        let (have_above, have_left) =
+            available(&self.frame.header, b.mi_row.into(), b.mi_col.into());
         BawpSite {
             at: (r.x, r.y),
             reference: (
@@ -888,6 +883,17 @@ impl<'a> InterPredictor<'a> {
             }
         }
     }
+}
+
+/// AvailU and AvailL of a block: whether its neighbors are in the same tile.
+fn available(h: &FrameHeader, row: usize, col: usize) -> (bool, bool) {
+    let [rows, cols] = h.tiles.bounds(h.tiles.containing(row, col), h.mi_rows, h.mi_cols);
+    (row > rows.start, col > cols.start)
+}
+
+/// to_fullmv(): a motion vector in whole samples.
+fn full_mv(mv: Mv) -> Mv {
+    mv.map(|v| (v + 3 + i32::from(v >= 0)) >> 3)
 }
 
 fn copy(plane: &Plane, r: &Rect) -> Vec<i32> {

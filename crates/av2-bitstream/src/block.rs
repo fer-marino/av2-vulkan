@@ -210,6 +210,20 @@ pub struct InterBlock {
     /// if there is an interintra_mode.
     pub intra_corners: [(u8, u8); 2],
     pub compound_type: CompoundType,
+    /// Set for intra block copy. The block then has no reference frame, and the intra
+    /// modes DC.
+    pub intrabc: Option<IntraBc>,
+}
+
+/// read_intrabc_info(). The motion vector difference is in [`InterBlock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntraBc {
+    /// Whether there is a motion vector difference: the opposite of intrabc_mode.
+    pub has_mvd: bool,
+    /// MvPrecision
+    pub precision: u8,
+    /// morph_pred
+    pub morph: bool,
 }
 
 impl InterBlock {
@@ -238,6 +252,7 @@ impl InterBlock {
             interintra_mode: None,
             intra_corners: [(0, 0); 2],
             compound_type: CompoundType::Average,
+            intrabc: None,
         }
     }
 

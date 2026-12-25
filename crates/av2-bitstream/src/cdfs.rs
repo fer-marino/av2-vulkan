@@ -1,11 +1,13 @@
 //! Operations on whole sets of CDFs: section 7.5, blend_cdf() and avg_cdf().
-use crate::tables::cdf::{CoefCdfs, ModeCdfs, DEFAULT_COEF_CDFS, DEFAULT_MODE_CDFS};
+use crate::tables::cdf::*;
 use crate::SequenceHeader;
 
 /// All CDFs of a frame or tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cdfs {
     pub(crate) modes: Box<ModeCdfs>,
+    /// By MvCtx: for motion vectors, and for those of intra block copy.
+    pub(crate) mvs: Box<[MvCdfs; 2]>,
     pub(crate) coefs: Box<CoefCdfs>,
 }
 
@@ -41,12 +43,16 @@ impl Cdfs {
             141..=190 => 2,
             _ => 3,
         };
-        Self { modes, coefs: Box::new(DEFAULT_COEF_CDFS[set].clone()) }
+        let mvs = Box::new([DEFAULT_MV_CDFS.clone(), DEFAULT_MV_CDFS.clone()]);
+        Self { modes, mvs, coefs: Box::new(DEFAULT_COEF_CDFS[set].clone()) }
     }
 
     /// Calls `f` for each CDF: N - 1 values, the rate and the use count.
     fn zip(&mut self, other: &Self, mut f: impl FnMut(&mut [u16], &[u16])) {
         self.modes.zip(&other.modes, &mut f);
+        for (mvs, other) in self.mvs.iter_mut().zip(&*other.mvs) {
+            mvs.zip(other, &mut f);
+        }
         self.coefs.zip(&other.coefs, &mut f);
     }
 

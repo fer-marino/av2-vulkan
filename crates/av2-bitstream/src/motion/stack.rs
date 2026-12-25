@@ -214,13 +214,17 @@ impl Deriver<'_> {
                 self.add_corner_warp(target, &mut stack, 1);
             }
         }
-        let temporal =
-            header.use_ref_frame_mvs && refs[0] != TIP && (target.skip_mode || refs[0] != refs[1]);
+        let copy = refs[0] == INTRA;
+        let temporal = header.use_ref_frame_mvs
+            && !copy
+            && refs[0] != TIP
+            && (target.skip_mode || refs[0] != refs[1]);
         let order = self.frame.sequence.drl_reorder;
         let temporal_first = order != DrlReorder::Always
             && header.use_ref_frame_mvs
             && refs[1] == NONE
             && refs[0] != TIP
+            && !copy
             && header.orig_closest.contains(&None)
             && header.frame_distance[refs[0] as usize].abs() <= 2;
         if temporal && temporal_first {
@@ -252,7 +256,11 @@ impl Deriver<'_> {
         {
             stack.sort(nearest);
         }
-        let max = usize::from(header.max_drl_bits) + 1;
+        let max_drl_bits = match self.frame.header.intrabc {
+            Some(params) if copy => params.max_drl_bits,
+            _ => header.max_drl_bits,
+        };
+        let max = usize::from(max_drl_bits) + 1;
         if compound {
             stack.add_all_derived(max);
         }
@@ -263,10 +271,26 @@ impl Deriver<'_> {
             stack.add_all_derived(max);
         }
         self.search_more(target, &mut stack);
+        if copy {
+            self.add_copy_candidates(target, &mut stack, max);
+            return stack;
+        }
         for i in 0..stack.count {
             self.clamp_candidate(target, &mut stack.candidates[i]);
         }
         stack
+    }
+
+    /// add_to_ref_bv()
+    fn add_copy_candidates(&self, target: &Target, stack: &mut Stack, max: usize) {
+        const DELAY: usize = 256;
+        let (size, sb) = (target.area.size, self.sb4 * 4);
+        for (dx, dy) in [(0, sb), (sb + DELAY, 0), (0, size.height()), (size.width(), 0)] {
+            if stack.count < max {
+                let mv = [dy, dx].map(|v| -(v as i32) * 8);
+                stack.push(Candidate { mvs: [mv, [0; 2]], ..Candidate::NONE });
+            }
+        }
     }
 
     fn clamp_candidate(&self, target: &Target, candidate: &mut Candidate) {
@@ -409,7 +433,12 @@ impl Deriver<'_> {
         }
         if !stack.is_full() {
             let at = (index, mv_row, mv_col);
-            if target.compound {
+            if target.refs[0] == INTRA {
+                if block.inter.intrabc.is_some() {
+                    let mvs = self.motion.blocks[index].mvs;
+                    stack.add(Candidate { mvs, weight: i32::from(!far), ..Candidate::NONE });
+                }
+            } else if target.compound {
                 self.add_compound(target, stack, at, block, i32::from(!far));
             } else {
                 self.add_single(target, stack, at, block, i32::from(!far));
@@ -621,6 +650,7 @@ impl Deriver<'_> {
         }
         let mvs = stack.global_mvs;
         if !stack.is_full()
+            && target.refs[0] != INTRA
             && stack.pruning.position(&stack.candidates[..stack.count], |c| c.mvs == mvs).is_none()
         {
             stack.push(Candidate { mvs, ..Candidate::NONE });

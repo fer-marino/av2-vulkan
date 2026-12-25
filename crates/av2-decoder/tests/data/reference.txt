@@ -4,6 +4,8 @@
 coarse d18ccc664a30d664
 coarsest b958cb1418e59f18
 delta_q 4b12e385be48940b
+intrabc c6d976456641716e
+intrabc_444 a7c457d7477abfa4
 lossless 02d3898524a96d87
 monochrome f825dec205f31902
 natural 25730b0655d6e0f9

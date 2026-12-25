@@ -6,6 +6,8 @@ fade 4ff53a535b1a1e19
 fixed_mv_order 5ec36a9437c61648
 global_motion daedcef5f82f1f12
 hd 4f2211dfd89d9cdc
+intrabc 1971597a4ed6bab5
+intrabc_local 700f90de9e16f14b
 lossless_444 9b288775bd8a623d
 low_delay afcc51fa138b829d
 odd_size 29021b8d6719b4b5

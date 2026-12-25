@@ -8,6 +8,7 @@ use crate::{
 use ash::vk;
 use av2_bitstream::*;
 use av2_decoder::{
+    copy::BlockCopy,
     plan::{Blend, BlendStep},
     recon::{Reconstruction, Residual, Step},
 };
@@ -52,6 +53,22 @@ struct Bawp {
     have_left: i32,
 }
 
+impl Bawp {
+    /// `reference` is `None` for the frame itself.
+    fn new(luma: &BawpSite, site: &BawpSite, scale: Option<i32>, reference: Option<i8>) -> Self {
+        let pair = |(a, b): (usize, usize)| [a as i32, b as i32];
+        Self {
+            at: [pair(luma.at), pair(site.at)],
+            reference: [luma.reference, site.reference].map(Into::into),
+            size: [pair(luma.size), pair(site.size)],
+            scale: scale.unwrap_or(0),
+            reference_index: reference.map_or(-1, Into::into),
+            have_above: site.have_above.into(),
+            have_left: site.have_left.into(),
+        }
+    }
+}
+
 // Kinds of prediction and flags in Block::info, as in the shader.
 const DC: u32 = 0;
 const PAETH: u32 = 1;
@@ -66,6 +83,7 @@ const CFL_DERIVED: u32 = 9;
 const CFL_MULTI: u32 = 10;
 const INTER: u32 = 11;
 const BAWP: u32 = 12;
+const COPY: u32 = 13;
 const HAVE_ABOVE: u32 = 1 << 12;
 const HAVE_LEFT: u32 = 1 << 13;
 const RESIDUAL: u32 = 1 << 14;
@@ -287,6 +305,16 @@ impl Dependencies {
         self.around.clear();
     }
 
+    /// Lets the next block also read the samples from (left, top) to (right, bottom), or
+    /// the nearest ones in the plane.
+    fn read_area(&mut self, plane: usize, area: [i32; 4], layout: &PlaneLayout) {
+        let unit = |v: i32, size: usize| v.clamp(0, size as i32 - 1) as usize / 4;
+        let [x, right] = [area[0], area[2]].map(|v| unit(v, layout.width));
+        let [y, bottom] = [area[1], area[3]].map(|v| unit(v, layout.height));
+        let size = (right - x + 1, bottom - y + 1);
+        self.writers.find((&mut self.around, 0, u32::MAX), plane, (x, y), size);
+    }
+
     /// Adds a block, which also reads its own area.
     fn add(&mut self, plane: usize, at: (usize, usize), size: (usize, usize)) {
         let start = self.lists.len();
@@ -418,19 +446,31 @@ impl Blocks {
                 self.dependencies.read_around(plane, &site, false);
                 self.push(plane, (site.x, site.y), (site.w, site.h), block);
             }
+            Blend::Copy(copy) => {
+                let BlockCopy { at, size: (w, h), source, .. } = copy;
+                let mut block = Block::inter(COPY, step.plane, at, (w, h));
+                // In units of 1/16 sample.
+                let (x, y) = (source.x >> 6, source.y >> 6);
+                (block.map, block.map_stride) = (x as u32, y as u32);
+                self.dependencies.read_nothing();
+                let last = |v: i32, size: usize| ((v + 15) >> 4) + size as i32 - 1;
+                let source = [x >> 4, y >> 4, last(x, w), last(y, h)];
+                self.dependencies.read_area(plane, source, layout);
+                if let Some(site) = copy.morph {
+                    self.bawps.push(Bawp::new(&site, &site, None, None));
+                    block.alpha = self.bawps.len() as i32;
+                    let (w, h) = (w as i32, h as i32);
+                    for (x, y) in [(at.0 as i32, at.1 as i32), site.reference] {
+                        self.dependencies.read_area(plane, [x, y - 1, x + w - 1, y - 1], layout);
+                        self.dependencies.read_area(plane, [x - 1, y, x - 1, y + h - 1], layout);
+                    }
+                }
+                self.push(plane, at, (w, h), block);
+            }
             Blend::Bawp { luma, site, scale, reference } => {
                 let BawpSite { at: (x, y), size: (w, h), have_above, have_left, .. } = site;
-                let pair = |(a, b): (usize, usize)| [a as i32, b as i32];
                 let index = self.bawps.len() as u32;
-                self.bawps.push(Bawp {
-                    at: [pair(luma.at), pair(site.at)],
-                    reference: [luma.reference, site.reference].map(Into::into),
-                    size: [pair(luma.size), pair(site.size)],
-                    scale: scale.unwrap_or(0),
-                    reference_index: reference.into(),
-                    have_above: have_above.into(),
-                    have_left: have_left.into(),
-                });
+                self.bawps.push(Bawp::new(&luma, &site, scale, Some(reference)));
                 let neighbors = Site {
                     x,
                     y,

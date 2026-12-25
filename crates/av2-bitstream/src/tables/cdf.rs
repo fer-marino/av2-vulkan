@@ -22,8 +22,6 @@ pub struct ModeCdfs {
     pub cfl_mh_dir: [[u16; 4]; 4],
     pub cfl_mhccp: [u16; 3],
     pub cfl_sign: [u16; 9],
-    pub col_mv_greater: [[u16; 3]; 2],
-    pub col_mv_index: [[u16; 3]; 4],
     pub comp_group_idx: [[u16; 3]; 12],
     pub comp_mode: [[u16; 3]; 5],
     pub comp_ref0: [[[u16; 3]; 6]; 3],
@@ -71,20 +69,6 @@ pub struct ModeCdfs {
     pub is_warp: [[u16; 3]; 5],
     pub jmvd_adaptive_scale_mode: [u16; 4],
     pub jmvd_scale_mode: [u16; 6],
-    pub joint_shell0_class0: [u16; 6],
-    pub joint_shell0_class1: [u16; 7],
-    pub joint_shell1_class0: [u16; 7],
-    pub joint_shell1_class1: [u16; 7],
-    pub joint_shell3_class0: [u16; 8],
-    pub joint_shell3_class1: [u16; 8],
-    pub joint_shell4_class0: [u16; 8],
-    pub joint_shell4_class1: [u16; 9],
-    pub joint_shell5_class0: [u16; 9],
-    pub joint_shell5_class1: [u16; 9],
-    pub joint_shell6_class0: [u16; 9],
-    pub joint_shell6_class1: [u16; 9],
-    pub joint_shell_last_two_classes: [u16; 3],
-    pub joint_shell_set: [u16; 3],
     pub lossless_inter_tx_type: [u16; 3],
     pub lossless_tx_size: [[[u16; 3]; 2]; 4],
     pub morph_pred: [[u16; 3]; 3],
@@ -110,9 +94,6 @@ pub struct ModeCdfs {
     pub segment_id: [[u16; 9]; 3],
     pub segment_id_ext: [[u16; 9]; 3],
     pub segment_id_predicted: [[u16; 3]; 3],
-    pub shell_offset_class2: [u16; 3],
-    pub shell_offset_low_class: [[u16; 3]; 2],
-    pub shell_offset_other_class: [[u16; 3]; 16],
     pub single_mode: [[u16; 4]; 5],
     pub single_ref: [[[u16; 3]; 6]; 3],
     pub skip: [[u16; 3]; 6],
@@ -180,8 +161,6 @@ impl ModeCdfs {
         self.cfl_mh_dir.zip(&other.cfl_mh_dir, f);
         self.cfl_mhccp.zip(&other.cfl_mhccp, f);
         self.cfl_sign.zip(&other.cfl_sign, f);
-        self.col_mv_greater.zip(&other.col_mv_greater, f);
-        self.col_mv_index.zip(&other.col_mv_index, f);
         self.comp_group_idx.zip(&other.comp_group_idx, f);
         self.comp_mode.zip(&other.comp_mode, f);
         self.comp_ref0.zip(&other.comp_ref0, f);
@@ -229,20 +208,6 @@ impl ModeCdfs {
         self.is_warp.zip(&other.is_warp, f);
         self.jmvd_adaptive_scale_mode.zip(&other.jmvd_adaptive_scale_mode, f);
         self.jmvd_scale_mode.zip(&other.jmvd_scale_mode, f);
-        self.joint_shell0_class0.zip(&other.joint_shell0_class0, f);
-        self.joint_shell0_class1.zip(&other.joint_shell0_class1, f);
-        self.joint_shell1_class0.zip(&other.joint_shell1_class0, f);
-        self.joint_shell1_class1.zip(&other.joint_shell1_class1, f);
-        self.joint_shell3_class0.zip(&other.joint_shell3_class0, f);
-        self.joint_shell3_class1.zip(&other.joint_shell3_class1, f);
-        self.joint_shell4_class0.zip(&other.joint_shell4_class0, f);
-        self.joint_shell4_class1.zip(&other.joint_shell4_class1, f);
-        self.joint_shell5_class0.zip(&other.joint_shell5_class0, f);
-        self.joint_shell5_class1.zip(&other.joint_shell5_class1, f);
-        self.joint_shell6_class0.zip(&other.joint_shell6_class0, f);
-        self.joint_shell6_class1.zip(&other.joint_shell6_class1, f);
-        self.joint_shell_last_two_classes.zip(&other.joint_shell_last_two_classes, f);
-        self.joint_shell_set.zip(&other.joint_shell_set, f);
         self.lossless_inter_tx_type.zip(&other.lossless_inter_tx_type, f);
         self.lossless_tx_size.zip(&other.lossless_tx_size, f);
         self.morph_pred.zip(&other.morph_pred, f);
@@ -268,9 +233,6 @@ impl ModeCdfs {
         self.segment_id.zip(&other.segment_id, f);
         self.segment_id_ext.zip(&other.segment_id_ext, f);
         self.segment_id_predicted.zip(&other.segment_id_predicted, f);
-        self.shell_offset_class2.zip(&other.shell_offset_class2, f);
-        self.shell_offset_low_class.zip(&other.shell_offset_low_class, f);
-        self.shell_offset_other_class.zip(&other.shell_offset_other_class, f);
         self.single_mode.zip(&other.single_mode, f);
         self.single_ref.zip(&other.single_ref, f);
         self.skip.zip(&other.skip, f);
@@ -346,8 +308,6 @@ ModeCdfs {
     32, 0]],
     cfl_mhccp: [15499, 30, 0],
     cfl_sign: [2421, 4332, 11256, 12766, 21386, 28725, 32087, 62, 0],
-    col_mv_greater: [[5663, 25, 0], [4856, 90, 0]],
-    col_mv_index: [[13445, 1, 0], [13541, 1, 0], [14045, 1, 0], [12888, 31, 0]],
     comp_group_idx: [[17510, 26, 0], [10382, 0, 0], [8336, 31, 0], [6054, 1, 0], [5764, 5, 0],
     [7154, 10, 0], [15013, 26, 0], [8426, 0, 0], [8278, 1, 0], [4856, 1, 0], [3464, 0, 0], [5295, 0,
     0]],
@@ -500,20 +460,6 @@ ModeCdfs {
     is_warp: [[25999, 1, 0], [14478, 7, 0], [10868, 6, 0], [5256, 31, 0], [2722, 31, 0]],
     jmvd_adaptive_scale_mode: [23178, 26812, 0, 0],
     jmvd_scale_mode: [23180, 24894, 26548, 29872, 1, 0],
-    joint_shell0_class0: [4460, 12999, 22505, 30840, 38, 0],
-    joint_shell0_class1: [21329, 30564, 32589, 32649, 32708, 50, 0],
-    joint_shell1_class0: [7519, 18907, 25563, 29875, 31983, 27, 0],
-    joint_shell1_class1: [24250, 31806, 32676, 32722, 32732, 50, 0],
-    joint_shell3_class0: [8680, 13723, 18208, 22686, 26722, 30020, 5, 0],
-    joint_shell3_class1: [19978, 30160, 32564, 32732, 32736, 32740, 1, 0],
-    joint_shell4_class0: [4324, 15300, 23690, 28697, 31282, 32359, 1, 0],
-    joint_shell4_class1: [19707, 28414, 31240, 31648, 32692, 32717, 32721, 25, 0],
-    joint_shell5_class0: [7497, 17301, 23848, 27438, 29395, 30879, 32003, 31, 0],
-    joint_shell5_class1: [18469, 27427, 31562, 32652, 32724, 32728, 32732, 31, 0],
-    joint_shell6_class0: [10667, 20239, 25883, 29670, 31400, 32153, 32579, 0, 0],
-    joint_shell6_class1: [17810, 25196, 29372, 31953, 32564, 32720, 32724, 55, 0],
-    joint_shell_last_two_classes: [16384, 0, 0],
-    joint_shell_set: [31579, 25, 0],
     lossless_inter_tx_type: [16384, 0, 0],
     lossless_tx_size: [[[16384, 1, 0], [16384, 1, 0]], [[16384, 75, 0], [16384, 75, 0]], [[16384,
     75, 0], [16384, 75, 0]], [[16384, 75, 0], [16384, 75, 0]]],
@@ -580,11 +526,6 @@ ModeCdfs {
     segment_id_ext: [[4096, 8192, 12288, 16384, 20480, 24576, 28672, 0, 0], [4096, 8192, 12288,
     16384, 20480, 24576, 28672, 0, 0], [4096, 8192, 12288, 16384, 20480, 24576, 28672, 0, 0]],
     segment_id_predicted: [[16384, 0, 0], [16384, 0, 0], [16384, 0, 0]],
-    shell_offset_class2: [13189, 0, 0],
-    shell_offset_low_class: [[14587, 36, 0], [20966, 75, 0]],
-    shell_offset_other_class: [[17943, 93, 0], [18934, 93, 0], [18928, 93, 0], [18696, 93, 0],
-    [19044, 93, 0], [20362, 93, 0], [20426, 93, 0], [22563, 93, 0], [22190, 93, 0], [23458, 90, 0],
-    [26227, 2, 0], [30765, 50, 0], [16384, 0, 0], [16384, 0, 0], [16384, 0, 0], [16384, 0, 0]],
     single_mode: [[10043, 11100, 6, 0], [21561, 21758, 1, 0], [25411, 25714, 0, 0], [14117, 14341,
     0, 0], [18288, 18577, 0, 0]],
     single_ref: [[[26469, 0, 0], [28870, 30, 0], [29662, 1, 0], [29867, 6, 0], [29772, 6, 0],
@@ -718,6 +659,81 @@ ModeCdfs {
     y_mode_offset: [[12743, 18172, 20194, 23648, 26419, 6, 0], [8976, 16084, 20827, 24595, 28496,
     75, 0], [8784, 14556, 19710, 24903, 28724, 75, 0]],
     y_mode_set: [28863, 31022, 31724, 93, 0],
+};
+
+/// Default CDFs of motion vector differences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MvCdfs {
+    pub col_mv_greater: [[u16; 3]; 2],
+    pub col_mv_index: [[u16; 3]; 4],
+    pub joint_shell0_class0: [u16; 6],
+    pub joint_shell0_class1: [u16; 7],
+    pub joint_shell1_class0: [u16; 7],
+    pub joint_shell1_class1: [u16; 7],
+    pub joint_shell3_class0: [u16; 8],
+    pub joint_shell3_class1: [u16; 8],
+    pub joint_shell4_class0: [u16; 8],
+    pub joint_shell4_class1: [u16; 9],
+    pub joint_shell5_class0: [u16; 9],
+    pub joint_shell5_class1: [u16; 9],
+    pub joint_shell6_class0: [u16; 9],
+    pub joint_shell6_class1: [u16; 9],
+    pub joint_shell_last_two_classes: [u16; 3],
+    pub joint_shell_set: [u16; 3],
+    pub shell_offset_class2: [u16; 3],
+    pub shell_offset_low_class: [[u16; 3]; 2],
+    pub shell_offset_other_class: [[u16; 3]; 16],
+}
+
+impl MvCdfs {
+    /// Calls `f` with each CDF and the same one of `other`.
+    pub(crate) fn zip(&mut self, other: &Self, f: &mut impl FnMut(&mut [u16], &[u16])) {
+        self.col_mv_greater.zip(&other.col_mv_greater, f);
+        self.col_mv_index.zip(&other.col_mv_index, f);
+        self.joint_shell0_class0.zip(&other.joint_shell0_class0, f);
+        self.joint_shell0_class1.zip(&other.joint_shell0_class1, f);
+        self.joint_shell1_class0.zip(&other.joint_shell1_class0, f);
+        self.joint_shell1_class1.zip(&other.joint_shell1_class1, f);
+        self.joint_shell3_class0.zip(&other.joint_shell3_class0, f);
+        self.joint_shell3_class1.zip(&other.joint_shell3_class1, f);
+        self.joint_shell4_class0.zip(&other.joint_shell4_class0, f);
+        self.joint_shell4_class1.zip(&other.joint_shell4_class1, f);
+        self.joint_shell5_class0.zip(&other.joint_shell5_class0, f);
+        self.joint_shell5_class1.zip(&other.joint_shell5_class1, f);
+        self.joint_shell6_class0.zip(&other.joint_shell6_class0, f);
+        self.joint_shell6_class1.zip(&other.joint_shell6_class1, f);
+        self.joint_shell_last_two_classes.zip(&other.joint_shell_last_two_classes, f);
+        self.joint_shell_set.zip(&other.joint_shell_set, f);
+        self.shell_offset_class2.zip(&other.shell_offset_class2, f);
+        self.shell_offset_low_class.zip(&other.shell_offset_low_class, f);
+        self.shell_offset_other_class.zip(&other.shell_offset_other_class, f);
+    }
+}
+
+#[rustfmt::skip]
+pub static DEFAULT_MV_CDFS: MvCdfs =
+MvCdfs {
+    col_mv_greater: [[5663, 25, 0], [4856, 90, 0]],
+    col_mv_index: [[13445, 1, 0], [13541, 1, 0], [14045, 1, 0], [12888, 31, 0]],
+    joint_shell0_class0: [4460, 12999, 22505, 30840, 38, 0],
+    joint_shell0_class1: [21329, 30564, 32589, 32649, 32708, 50, 0],
+    joint_shell1_class0: [7519, 18907, 25563, 29875, 31983, 27, 0],
+    joint_shell1_class1: [24250, 31806, 32676, 32722, 32732, 50, 0],
+    joint_shell3_class0: [8680, 13723, 18208, 22686, 26722, 30020, 5, 0],
+    joint_shell3_class1: [19978, 30160, 32564, 32732, 32736, 32740, 1, 0],
+    joint_shell4_class0: [4324, 15300, 23690, 28697, 31282, 32359, 1, 0],
+    joint_shell4_class1: [19707, 28414, 31240, 31648, 32692, 32717, 32721, 25, 0],
+    joint_shell5_class0: [7497, 17301, 23848, 27438, 29395, 30879, 32003, 31, 0],
+    joint_shell5_class1: [18469, 27427, 31562, 32652, 32724, 32728, 32732, 31, 0],
+    joint_shell6_class0: [10667, 20239, 25883, 29670, 31400, 32153, 32579, 0, 0],
+    joint_shell6_class1: [17810, 25196, 29372, 31953, 32564, 32720, 32724, 55, 0],
+    joint_shell_last_two_classes: [16384, 0, 0],
+    joint_shell_set: [31579, 25, 0],
+    shell_offset_class2: [13189, 0, 0],
+    shell_offset_low_class: [[14587, 36, 0], [20966, 75, 0]],
+    shell_offset_other_class: [[17943, 93, 0], [18934, 93, 0], [18928, 93, 0], [18696, 93, 0],
+    [19044, 93, 0], [20362, 93, 0], [20426, 93, 0], [22563, 93, 0], [22190, 93, 0], [23458, 90, 0],
+    [26227, 2, 0], [30765, 50, 0], [16384, 0, 0], [16384, 0, 0], [16384, 0, 0], [16384, 0, 0]],
 };
 
 /// Default CDFs selected by init_coeff_cdfs().

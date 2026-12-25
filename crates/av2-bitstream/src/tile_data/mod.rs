@@ -4,6 +4,7 @@
 mod coefs;
 mod filters;
 mod inter;
+mod intrabc;
 mod modes;
 mod partition;
 mod residual;
@@ -12,7 +13,7 @@ mod tx_size;
 use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::SymbolDecoder;
-use crate::tables::cdf::{CoefCdfs, ModeCdfs};
+use crate::tables::cdf::{CoefCdfs, ModeCdfs, MvCdfs};
 use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
 use std::sync::Arc;
 
@@ -90,6 +91,7 @@ struct TileParser<'a> {
     out: &'a mut ParsedFrame,
     sym: SymbolDecoder<'a>,
     cdf: Box<ModeCdfs>,
+    mv_cdf: Box<[MvCdfs; 2]>,
     coef_cdf: Box<CoefCdfs>,
 
     planes: usize,
@@ -155,7 +157,7 @@ pub(crate) fn parse_tile(
     let padded = |size: usize| size.next_multiple_of(sb4);
     let (padded_rows, padded_cols) = (padded(mi_rows), padded(mi_cols));
     let edge = |n: usize| EdgeContext { level: vec![0; n], dc: vec![0; n] };
-    let Cdfs { modes, coefs } = cx.cdfs.clone();
+    let Cdfs { modes, mvs, coefs } = cx.cdfs.clone();
     let Scratch { mut luma_tx, mut tx_types } = std::mem::take(&mut out.scratch);
     if (luma_tx.rows, luma_tx.cols) != (padded_rows, padded_cols) {
         luma_tx.reset(padded_rows, padded_cols, Default::default());
@@ -171,6 +173,7 @@ pub(crate) fn parse_tile(
         out,
         sym: SymbolDecoder::new(data, !h.disable_cdf_update),
         cdf: modes,
+        mv_cdf: mvs,
         coef_cdf: coefs,
         planes: if seq.chroma_format == ChromaFormat::Monochrome { 1 } else { 3 },
         ss: seq.chroma_format.subsampling(),
@@ -214,7 +217,7 @@ pub(crate) fn parse_tile(
     parser.decode_tile()?;
     parser.sym.finish()?;
     parser.out.scratch = Scratch { luma_tx: parser.luma_tx, tx_types: parser.tx_types };
-    Ok(Cdfs { modes: parser.cdf, coefs: parser.coef_cdf })
+    Ok(Cdfs { modes: parser.cdf, mvs: parser.mv_cdf, coefs: parser.coef_cdf })
 }
 
 impl TileParser<'_> {

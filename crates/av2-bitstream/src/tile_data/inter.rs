@@ -10,19 +10,19 @@ use crate::OpflRefine;
 use inter_mode::*;
 use ref_frame::{INTRA, NONE, TIP};
 
-const MV_PRECISION_ONE_PEL: u8 = 3;
+pub(super) const MV_PRECISION_ONE_PEL: u8 = 3;
 const MV_PRECISION_HALF_PEL: u8 = 4;
-const MV_PRECISION_QUARTER_PEL: u8 = 5;
+pub(super) const MV_PRECISION_QUARTER_PEL: u8 = 5;
 const MV_PRECISION_EIGHTH_PEL: u8 = 6;
 
 const AMVD_INDEX_TO_MVD: [i32; 8] = [2, 4, 6, 8, 16, 32, 64, 128];
 
 /// A decoded neighbor, or `None` outside of the tile.
 #[derive(Clone, Copy)]
-struct Near {
-    is_inter: bool,
-    skip: bool,
-    inter: InterBlock,
+pub(super) struct Near {
+    pub is_inter: bool,
+    pub skip: bool,
+    pub inter: InterBlock,
 }
 
 impl Near {
@@ -33,9 +33,10 @@ impl Near {
 }
 
 /// Up to two neighbors: NPos and NPosBuf.
-struct NearBlocks {
-    same_row: Vec<Near>,
-    all: Vec<Near>,
+#[derive(Default)]
+pub(super) struct NearBlocks {
+    pub same_row: Vec<Near>,
+    pub all: Vec<Near>,
 }
 
 /// Results of find_mode_ctx()
@@ -66,41 +67,31 @@ impl TileParser<'_> {
 
     /// inter_frame_mode_info()
     pub(super) fn inter_frame_mode_info(&mut self, b: &mut Block) -> Result<()> {
-        let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
         let near = self.near_blocks(b);
         self.inter_segment_id(b, true)?;
         self.read_is_inter(b, &near)?;
         if b.is_inter {
-            b.skip = self.segment_id_pre_skip() && self.segment_feature(b, 1) || {
-                let ctx = near.all.iter().filter(|n| n.skip).count();
-                let ctx = ctx + if b.inter.skip_mode { 3 } else { 0 };
-                self.sym.flag(&mut self.cdf.skip[ctx])
-            };
+            b.skip = self.read_skip(b, &near);
         }
         if !self.segment_id_pre_skip() {
             self.inter_segment_id(b, false)?;
         }
         b.lossless = self.h.lossless[usize::from(b.segment_id)];
         if b.has_luma {
-            self.read_gdf(r, c);
-            if !b.skip || self.h.cdef.as_ref().is_some_and(|cdef| cdef.on_skip_txfm) {
-                self.read_cdef(r, c, size);
-            }
-            self.read_ccso(r, c);
-            if !(b.skip && size.w4() == self.sb4 && size.h4() == self.sb4) {
-                self.read_delta_qindex();
-            }
+            self.read_filters_and_delta_q(b);
         }
         self.read_deltas = false;
         b.q_index = self.current_q_index as u16;
-        if b.is_inter {
+        if b.inter.intrabc.is_some() {
+            self.intrabc_info(b, &near)
+        } else if b.is_inter {
             self.inter_block_mode_info(b, &near)
         } else {
             self.intra_block_mode_info(b)
         }
     }
 
-    fn near_blocks(&self, b: &Block) -> NearBlocks {
+    pub(super) fn near_blocks(&self, b: &Block) -> NearBlocks {
         let (r, c) = (b.mi_row as isize, b.mi_col as isize);
         let (h4, w4) = (b.size.h4() as isize, b.size.w4() as isize);
         let sb4 = self.sb4 as isize;
@@ -167,6 +158,15 @@ impl TileParser<'_> {
         Ok(())
     }
 
+    /// read_skip()
+    pub(super) fn read_skip(&mut self, b: &Block, near: &NearBlocks) -> bool {
+        self.segment_id_pre_skip() && self.segment_feature(b, 1) || {
+            let ctx = near.all.iter().filter(|n| n.skip).count();
+            let ctx = ctx + if b.inter.skip_mode { 3 } else { 0 };
+            self.sym.flag(&mut self.cdf.skip[ctx])
+        }
+    }
+
     /// is_comp_ref_allowed()
     fn compound_allowed(size: BlockSize) -> bool {
         size.w4().min(size.h4()) >= 2 || Self::is_thin(size)
@@ -203,12 +203,8 @@ impl TileParser<'_> {
                 };
                 self.sym.flag(&mut self.cdf.is_inter[ctx])
             };
-        let small = b.size.width() <= 64 && b.size.height() <= 64;
-        if !b.is_inter && self.h.allow_intrabc && small && b.size != BlockSize::B64X64 {
-            // No neighbor uses intra block copy, so the context is always zero.
-            if self.sym.flag(&mut self.cdf.intrabc[0]) {
-                return Err(Error::Unsupported("intra block copy"));
-            }
+        if !b.is_inter {
+            self.read_use_intrabc(b, near);
         }
         Ok(())
     }
@@ -751,7 +747,7 @@ impl TileParser<'_> {
         });
         for list in 0..2 {
             if read[list] {
-                m.mvd[list] = self.read_mv(m.mv_precision, m.use_amvd)?;
+                m.mvd[list] = self.read_mv(0, m.mv_precision, m.use_amvd)?;
             }
         }
         let shift = MV_PRECISION_EIGHTH_PEL - m.mv_precision;
@@ -778,10 +774,16 @@ impl TileParser<'_> {
         Ok(())
     }
 
-    /// read_mv(), in units of 1/8 sample.
-    fn read_mv(&mut self, precision: u8, adaptive: bool) -> Result<[i32; 2]> {
-        let (sym, cdf) = (&mut self.sym, &mut *self.cdf);
+    /// read_mv(), in units of 1/8 sample. `context` is MvCtx.
+    pub(super) fn read_mv(
+        &mut self,
+        context: usize,
+        precision: u8,
+        adaptive: bool,
+    ) -> Result<[i32; 2]> {
+        let sym = &mut self.sym;
         if adaptive {
+            let cdf = &mut *self.cdf;
             let joint = sym.symbol(&mut cdf.mv_joint_adaptive);
             let mut mv = [0; 2];
             for (i, value) in mv.iter_mut().enumerate() {
@@ -792,6 +794,7 @@ impl TileParser<'_> {
             }
             return Ok(mv);
         }
+        let cdf = &mut self.mv_cdf[context];
         let high = sym.flag(&mut cdf.joint_shell_set);
         let mut class = match (precision, high) {
             (0, false) => sym.symbol(&mut cdf.joint_shell0_class0),

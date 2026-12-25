@@ -9,7 +9,7 @@ sample work on the GPU. There is no player yet, and speed is still to be worked 
 
 | Part | State |
 | --- | --- |
-| Headers, symbol decoding, block parsing | done, except for intra block copy, user-defined quantizer matrices and the frame types listed below |
+| Headers, symbol decoding, block parsing | done, except for user-defined quantizer matrices and the frame types listed below |
 | Motion vectors | done, on the CPU |
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
@@ -57,7 +57,7 @@ SPIR-V. After a shader change, update those files too:
 To time the decoding of a stream, encode a large clip and run the benchmark:
 
     cargo run --release -p av2-decoder --example test_clip -- 3840 2160 10 clip.y4m 4
-    avmenc --obu --cpu-used=9 --enable-intrabc=0 --end-usage=q --qp=120 clip.y4m -o clip.obu
+    avmenc --obu --cpu-used=9 --end-usage=q --qp=120 clip.y4m -o clip.obu
     cargo run --release -p av2-gpu --example bench_decode -- clip.obu
 
 ## License

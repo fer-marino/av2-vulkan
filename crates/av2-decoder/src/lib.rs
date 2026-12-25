@@ -9,7 +9,7 @@ pub mod filters;
 mod inter;
 pub mod recon;
 
-pub use inter::{plan, SubPu, SubPus};
+pub use inter::{copy, plan, SubPu, SubPus};
 
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;

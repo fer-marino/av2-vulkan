@@ -215,7 +215,7 @@ pub mod interp_filter {
 }
 
 /// Header elements of inter frames.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InterHeader {
     /// Slot of each reference; the length is NumTotalRefs.
     pub ref_frame_idx: Vec<u8>,
@@ -386,7 +386,8 @@ impl FrameHeader {
             return Err(Error::Invalid("TIP frame"));
         }
         if !tip_frame {
-            inter.force_integer_mv = self.parse_screen_content(r, seq)?;
+            self.parse_screen_content(r, seq)?;
+            inter.force_integer_mv = self.force_integer_mv;
             if seq.allow_frame_max_drl_bits && r.flag()? {
                 let bits = r.ns(4)? as u8 + 1;
                 inter.max_drl_bits = bits + u8::from(bits >= seq.max_drl_bits);

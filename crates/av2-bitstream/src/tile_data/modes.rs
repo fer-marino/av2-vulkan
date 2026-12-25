@@ -154,32 +154,47 @@ impl TileParser<'_> {
 
     /// intra_frame_mode_info()
     fn intra_frame_mode_info(&mut self, b: &mut Block) -> Result<()> {
-        let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
-        let small = size.width() <= 64 && size.height() <= 64;
+        let (r, c) = (usize::from(b.mi_row), usize::from(b.mi_col));
         if !b.has_luma {
             b.segment_id = self.luma_block(r, c).segment_id;
         } else if self.h.segmentation.is_some() && self.segment_id_pre_skip() {
             b.segment_id = self.read_segment_id(r, c, false)?;
         }
-        if self.h.allow_intrabc && b.has_luma && small && size != BlockSize::B64X64 {
-            // No neighbor uses intra block copy, so the context is always zero.
-            if self.sym.flag(&mut self.cdf.intrabc[0]) {
-                return Err(Error::Unsupported("intra block copy"));
-            }
+        let near = match self.h.intrabc {
+            Some(_) => self.near_blocks(b),
+            None => Default::default(),
+        };
+        self.read_use_intrabc(b, &near);
+        if b.is_inter {
+            b.skip = self.read_skip(b, &near);
         }
         if b.has_luma && self.h.segmentation.is_some() && !self.segment_id_pre_skip() {
             b.segment_id = self.read_segment_id(r, c, false)?;
         }
         b.lossless = self.h.lossless[usize::from(b.segment_id)];
         if b.has_luma {
-            self.read_gdf(r, c);
-            self.read_cdef(r, c, size);
-            self.read_ccso(r, c);
-            self.read_delta_qindex();
+            self.read_filters_and_delta_q(b);
         }
         self.read_deltas = false;
         b.q_index = self.current_q_index as u16;
-        self.intra_block_mode_info(b)
+        if b.is_inter {
+            self.intrabc_info(b, &near)
+        } else {
+            self.intra_block_mode_info(b)
+        }
+    }
+
+    /// read_gdf(), read_cdef(), read_ccso() and read_delta_qindex()
+    pub(super) fn read_filters_and_delta_q(&mut self, b: &Block) {
+        let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
+        self.read_gdf(r, c);
+        if !b.skip || self.h.cdef.as_ref().is_some_and(|cdef| cdef.on_skip_txfm) {
+            self.read_cdef(r, c, size);
+        }
+        self.read_ccso(r, c);
+        if !(b.skip && size.w4() == self.sb4 && size.h4() == self.sb4) {
+            self.read_delta_qindex();
+        }
     }
 
     /// intra_block_mode_info()

@@ -2,7 +2,7 @@
 //!
 //! [`Reconstruction`] turns parsed blocks into the inputs of the sample processes.
 //! The GPU decoder uses it too.
-use crate::inter::{InterPredictor, SubPus};
+use crate::inter::{copy::BlockCopy, InterPredictor, SubPus};
 use crate::Frame;
 use av2_bitstream::*;
 use av2_dsp::cfl::{self, Alpha};
@@ -76,9 +76,12 @@ pub(crate) fn reconstruct(
     for (index, block) in parsed.blocks.iter().enumerate() {
         if let Some(inter) = &mut inter {
             inter.start_block(block);
-            if block.is_inter {
+            if block.is_inter && block.inter.intrabc.is_none() {
                 inter.predict_block(&mut planes, index);
             }
+        }
+        for copy in BlockCopy::of_block(frame, motion, index) {
+            copy.run(&mut planes, frame.sequence.bit_depth.into());
         }
         while let Some(tx) = tx_blocks.next_if(|tx| tx.block as usize == index) {
             if !block.is_inter {
@@ -280,7 +283,7 @@ impl<'a> Reconstruction<'a> {
             secondary::inverse(tx.size, &secondary, bit_depth, &mut coefs);
         }
         if !b.lossless {
-            let ddt = self.seq.enable_inter_ddt && b.is_inter;
+            let ddt = self.seq.enable_inter_ddt && b.is_inter && b.inter.intrabc.is_none();
             let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, ddt)
                 .expect("the parser only returns valid transform types");
             return Some(Residual::Transform(kind, coefs));

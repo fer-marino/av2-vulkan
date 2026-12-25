@@ -109,6 +109,13 @@ pub struct CcsoPlane {
     pub offsets: Vec<[[i8; 3]; 3]>,
 }
 
+/// intrabc_params()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntraBcParams {
+    /// max_bvp_drl_bits_minus_1 + 1
+    pub max_drl_bits: u8,
+}
+
 /// frame_header_info()
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
@@ -125,7 +132,9 @@ pub struct FrameHeader {
     pub mi_rows: u32,
     pub superblock_size: SuperblockSize,
     pub allow_screen_content_tools: bool,
-    pub allow_intrabc: bool,
+    /// For intra block copy.
+    pub intrabc: Option<IntraBcParams>,
+    pub force_integer_mv: bool,
     pub disable_cdf_update: bool,
     pub tiles: TileInfo,
     pub context_update_tile_id: u32,
@@ -414,7 +423,8 @@ impl FrameHeader {
             mi_rows: 0,
             superblock_size: seq.superblock_size,
             allow_screen_content_tools: false,
-            allow_intrabc: false,
+            intrabc: None,
+            force_integer_mv: false,
             disable_cdf_update: false,
             tiles: TileInfo::single(seq.superblock_size),
             context_update_tile_id: 0,
@@ -533,31 +543,35 @@ impl FrameHeader {
         self.mi_rows = 2 * height.div_ceil(8);
     }
 
-    /// screen_content_params() and intrabc_params(). Returns force_integer_mv.
+    /// screen_content_params() and intrabc_params()
     pub(crate) fn parse_screen_content(
         &mut self,
         r: &mut BitReader,
         seq: &SequenceHeader,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.allow_screen_content_tools = match seq.force_screen_content_tools {
             2 => r.flag()?,
             v => v != 0,
         };
-        let force_integer_mv = self.allow_screen_content_tools
+        self.force_integer_mv = self.allow_screen_content_tools
             && match seq.force_integer_mv {
                 2 => r.flag()?,
                 v => v != 0,
             };
-        self.allow_intrabc = r.flag()?;
-        if self.allow_intrabc {
+        if r.flag()? {
+            // Whether to use only the area near the block, or also the rest of the frame,
+            // only limits the motion vectors.
             if self.frame_type != FrameType::Inter && r.flag()? {
                 r.flag()?;
             }
+            let mut max_drl_bits = seq.max_bvp_drl_bits;
             if seq.allow_frame_max_bvp_drl_bits && r.flag()? {
-                r.ns(2)?;
+                let bits = r.ns(2)? as u8 + 1;
+                max_drl_bits = bits + u8::from(bits >= seq.max_bvp_drl_bits);
             }
+            self.intrabc = Some(IntraBcParams { max_drl_bits });
         }
-        Ok(force_integer_mv)
+        Ok(())
     }
 
     /// tile_info()

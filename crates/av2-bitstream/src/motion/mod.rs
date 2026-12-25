@@ -126,6 +126,15 @@ fn update_bank<T: Copy>(bank: &mut Vec<T>, new: T, same: impl Fn(&T) -> bool) {
     bank.push(new);
 }
 
+/// mv_clamp_to_integer()
+fn clamp_to_integer(v: i32) -> i32 {
+    match v {
+        v if v < -MV_LIMIT => -(1 << 16) + 8,
+        v if v > MV_LIMIT => (1 << 16) - 8,
+        v => v,
+    }
+}
+
 struct Deriver<'a> {
     frame: &'a CodedFrame,
     header: &'a InterHeader,
@@ -150,9 +159,17 @@ struct Deriver<'a> {
 /// Derives the motion of all blocks. `saved` has the stored motion of each of the
 /// references of the frame.
 pub fn derive_motion(frame: &CodedFrame, saved: &[Option<&SavedMotion>]) -> Result<FrameMotion> {
-    let Some(header) = &frame.header.inter else { return Ok(FrameMotion::default()) };
-    let blocks = Vec::with_capacity(frame.parsed.blocks.len());
-    let motion = FrameMotion { field: field::estimate(frame, saved), blocks, warps: Vec::new() };
+    if frame.header.inter.is_none() && frame.header.intrabc.is_none() {
+        return Ok(FrameMotion::default());
+    }
+    let mut motion = FrameMotion::default();
+    motion.blocks.reserve(frame.parsed.blocks.len());
+    // Intra block copy uses nothing of the header for inter frames.
+    let empty = InterHeader::default();
+    let header = frame.header.inter.as_ref().unwrap_or(&empty);
+    if frame.header.inter.is_some() {
+        motion.field = field::estimate(frame, saved);
+    }
     let mut deriver = Deriver {
         frame,
         header,
@@ -197,7 +214,7 @@ impl Deriver<'_> {
         }
         (self.warp_hits, self.mv_hits) = (0, 0);
         (self.remaining_hits, self.unit_hits) = (0, 0);
-        if row == self.tile_rows.start {
+        if row == self.tile_rows.start || h.inter.is_none() {
             return;
         }
         debug_assert!(index > 0);
@@ -268,6 +285,19 @@ impl Deriver<'_> {
         }
     }
 
+    /// The motion vector of a block with intra block copy.
+    fn derive_copy(&self, target: &Target, intrabc: &IntraBc) -> BlockMotion {
+        let m = &self.frame.parsed.blocks[target.index].inter;
+        let mut mv = self.find_candidates(target).candidates[usize::from(m.drl[0])].mvs[0];
+        if intrabc.has_mvd {
+            if intrabc.precision < 4 {
+                mv = lower_precision(mv, intrabc.precision);
+            }
+            mv = std::array::from_fn(|c| clamp_to_integer(mv[c] + m.mvd[0][c]));
+        }
+        BlockMotion { mvs: [mv, [0; 2]], cwp: m.cwp, warp: 0 }
+    }
+
     /// find_mv_stack(), assign_mv() and the warp model of an inter block.
     fn derive(&mut self, index: usize) -> Result<BlockMotion> {
         let block = &self.frame.parsed.blocks[index];
@@ -286,6 +316,10 @@ impl Deriver<'_> {
                 && first != TIP
                 && block.size.w4().min(block.size.h4()) >= 2,
         };
+        if let Some(intrabc) = &m.intrabc {
+            target.derive_warps = false;
+            return Ok(self.derive_copy(&target, intrabc));
+        }
         let drl = m.drl.map(usize::from);
         let two_stacks = m.has_second_drl(mode, self.header);
         if two_stacks {
@@ -331,14 +365,7 @@ impl Deriver<'_> {
             if mode == JOINT_NEWMV && list != base {
                 mvd = joint_mvd(m, distances, base);
             }
-            mvs[list] = std::array::from_fn(|c| {
-                // mv_clamp_to_integer()
-                match predicted[c] + mvd[c] {
-                    v if v < -MV_LIMIT => -(1 << 16) + 8,
-                    v if v > MV_LIMIT => (1 << 16) - 8,
-                    v => v,
-                }
-            });
+            mvs[list] = std::array::from_fn(|c| clamp_to_integer(predicted[c] + mvd[c]));
         }
         let cwp = if m.skip_mode { candidate.cwp } else { m.cwp };
 
