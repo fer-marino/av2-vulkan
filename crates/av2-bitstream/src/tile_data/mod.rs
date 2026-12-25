@@ -64,6 +64,13 @@ impl DecodedFlags {
     }
 }
 
+/// Luma units that chroma refers to later in the same block.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Scratch {
+    luma_tx: Grid<tx_size::LumaTx>,
+    tx_types: Grid<u8>,
+}
+
 /// What all tiles of a frame have in common.
 pub(crate) struct TileContext {
     pub seq: Arc<SequenceHeader>,
@@ -145,9 +152,18 @@ pub(crate) fn parse_tile(
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
     let sb4 = 1 << h.superblock_size.mi_log2();
     // Blocks can extend past the frame up to the end of the superblock.
-    let (padded_rows, padded_cols) = (mi_rows.next_multiple_of(sb4), mi_cols.next_multiple_of(sb4));
+    let padded = |size: usize| size.next_multiple_of(sb4);
+    let (padded_rows, padded_cols) = (padded(mi_rows), padded(mi_cols));
     let edge = |n: usize| EdgeContext { level: vec![0; n], dc: vec![0; n] };
     let Cdfs { modes, coefs } = cx.cdfs.clone();
+    let Scratch { mut luma_tx, mut tx_types } = std::mem::take(&mut out.scratch);
+    if (luma_tx.rows, luma_tx.cols) != (padded_rows, padded_cols) {
+        luma_tx.reset(padded_rows, padded_cols, Default::default());
+        tx_types.reset(padded_rows, padded_cols, 0);
+    }
+    let (start, size) = ((rows.start, cols.start), (padded(rows.len()), padded(cols.len())));
+    luma_tx.fill(start, size, Default::default());
+    tx_types.fill(start, size, 0);
     let mut parser = TileParser {
         cx,
         seq,
@@ -189,14 +205,15 @@ pub(crate) fn parse_tile(
         chroma_size: BlockSize::B4X4,
         sdp: Default::default(),
         partitions: [[0; 24]; BlockSize::COUNT],
-        luma_tx: Grid::new(padded_rows, padded_cols, Default::default()),
-        tx_types: Grid::new(padded_rows, padded_cols, 0),
+        luma_tx,
+        tx_types,
         level: Default::default(),
         eob_u: 0,
         saved: Default::default(),
     };
     parser.decode_tile()?;
     parser.sym.finish()?;
+    parser.out.scratch = Scratch { luma_tx: parser.luma_tx, tx_types: parser.tx_types };
     Ok(Cdfs { modes: parser.cdf, coefs: parser.coef_cdf })
 }
 

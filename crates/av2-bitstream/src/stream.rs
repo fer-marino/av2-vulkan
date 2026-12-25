@@ -3,6 +3,7 @@
 //!
 //! Symbols are independent of the samples of other frames, so a [`StreamParser`]
 //! can run ahead of the reconstruction.
+use crate::block::FramePool;
 use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES};
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
@@ -26,6 +27,13 @@ pub struct CodedFrame {
     pub parsed: ParsedFrame,
     /// The reference slots before this frame changes them.
     pub refs: RefSlots,
+    pool: FramePool,
+}
+
+impl Drop for CodedFrame {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.parsed));
+    }
 }
 
 impl CodedFrame {
@@ -61,6 +69,7 @@ pub struct StreamParser {
     sequence: Option<Arc<SequenceHeader>>,
     current: Option<PendingFrame>,
     refs: RefSlots,
+    pool: FramePool,
     /// FrameCounter
     next_id: u64,
     /// Frames with implicit output that were not shown yet.
@@ -275,9 +284,10 @@ impl StreamParser {
         let frame = Box::new(CodedFrame {
             id,
             sequence: seq.clone(),
-            parsed: ParsedFrame::new(seq, &header),
+            parsed: self.pool.take(seq, &header),
             header,
             refs: self.refs.clone(),
+            pool: self.pool.clone(),
         });
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
         let saved = Vec::new();
@@ -400,8 +410,10 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>>
     const MAX_THREADS: usize = 8;
     let PendingFrame { frame, tiles: cx, done, .. } = pending;
     let (first, frame) = (*done, &mut **frame);
+    /// Sharing smaller frames takes longer than parsing them.
+    const MIN_BYTES: usize = 4096;
     let threads = rayon::current_num_threads().min(MAX_THREADS).min(tiles.len());
-    if threads <= 1 {
+    if threads <= 1 || tiles.iter().map(|data| data.len()).sum::<usize>() < MIN_BYTES {
         let tiles = tiles.iter().enumerate();
         return tiles.map(|(i, data)| parse_tile(cx, first + i, data, &mut frame.parsed)).collect();
     }
@@ -409,8 +421,9 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>>
     let (seq, h) = (&*frame.sequence, &*frame.header);
     let next = AtomicUsize::new(0);
     // Every thread takes the next tile until none is left.
+    let pool = &frame.pool;
     let parse = |_| {
-        let mut parsed = ParsedFrame::new(seq, h);
+        let mut parsed = pool.take(seq, h);
         let mut found = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
@@ -432,6 +445,9 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[&[u8]]) -> Result<Vec<Cdfs>>
         let bounds = h.tiles.bounds(first + i, h.mi_rows, h.mi_cols);
         frame.parsed.add_tile((seq, h), &parsed, bounds, part);
         ends.push(cdfs);
+        if let Ok(parsed) = Arc::try_unwrap(parsed) {
+            frame.pool.put(parsed);
+        }
     }
     Ok(ends)
 }

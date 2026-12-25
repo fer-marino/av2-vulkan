@@ -4,7 +4,7 @@ use crate::tables::lookup::*;
 use av2_dsp::transform::TxSize;
 
 /// Luma transform block that covers a 4x4 unit.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct LumaTx {
     pub size: TxSize,
     /// LumaTxMiddle

@@ -1,10 +1,14 @@
 //! Block sizes, prediction modes and the parsed form of a frame.
 use crate::frame::WienerNs;
 use crate::tables::lookup::*;
+use crate::tile_data::Scratch;
 use crate::{FrameHeader, InterHeader, SequenceHeader};
 pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 /// MiSize, in the order of the specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -343,7 +347,7 @@ pub struct LrUnit {
 }
 
 /// A two dimensional array.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grid<T> {
     pub cols: usize,
     pub rows: usize,
@@ -353,6 +357,13 @@ pub struct Grid<T> {
 impl<T: Copy> Grid<T> {
     pub fn new(rows: usize, cols: usize, value: T) -> Self {
         Self { cols, rows, data: vec![value; rows * cols] }
+    }
+
+    /// Like `new`, but uses the same memory again.
+    pub(crate) fn reset(&mut self, rows: usize, cols: usize, value: T) {
+        (self.rows, self.cols) = (rows, cols);
+        self.data.clear();
+        self.data.resize(rows * cols, value);
     }
 
     #[inline]
@@ -393,6 +404,33 @@ impl<T: Copy> Grid<T> {
     }
 }
 
+/// Memory of parsed frames that are not needed any more. Allocating it for each frame
+/// would take longer than parsing a small one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FramePool(Arc<Mutex<Vec<ParsedFrame>>>);
+
+impl FramePool {
+    /// Enough for the frames between the parser and the reconstruction.
+    const MAX_FRAMES: usize = 24;
+
+    pub fn take(&self, seq: &SequenceHeader, h: &FrameHeader) -> ParsedFrame {
+        let mut frame = self.frames().pop().unwrap_or_default();
+        frame.reset(seq, h);
+        frame
+    }
+
+    pub fn put(&self, frame: ParsedFrame) {
+        let mut frames = self.frames();
+        if frames.len() < Self::MAX_FRAMES {
+            frames.push(frame);
+        }
+    }
+
+    fn frames(&self) -> MutexGuard<'_, Vec<ParsedFrame>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Lengths of the lists of a [`ParsedFrame`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ListEnds {
@@ -421,7 +459,7 @@ pub(crate) fn lr_units(tile: &Range<usize>, ss: u32, unit: usize) -> Range<usize
 }
 
 /// Everything that reconstruction and filtering need from the tile data.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ParsedFrame {
     pub blocks: Vec<Block>,
     /// In reconstruction order within each tile.
@@ -440,6 +478,8 @@ pub struct ParsedFrame {
     /// use_gdf
     pub gdf_blocks: Grid<bool>,
     pub lr_units: [Grid<LrUnit>; 3],
+    /// Memory for the parser of the tiles.
+    pub(crate) scratch: Scratch,
 }
 
 impl ParsedFrame {
@@ -517,33 +557,30 @@ impl ParsedFrame {
         }
     }
 
-    pub fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
+    /// Makes room for a new frame.
+    pub(crate) fn reset(&mut self, seq: &SequenceHeader, h: &FrameHeader) {
         let (rows, cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let (ss_x, ss_y) = seq.chroma_format.subsampling();
         let units = |size: usize| (rows.div_ceil(size), cols.div_ceil(size));
         let (cdef_rows, cdef_cols) = units(16);
         let (ccso_rows, ccso_cols) = units(ccso_unit(h));
         let (gdf_rows, gdf_cols) = units(gdf_unit(h));
-        Self {
-            blocks: Vec::new(),
-            tx_blocks: Vec::new(),
-            coefs: Vec::new(),
-            color_maps: Vec::new(),
-            block_map: std::array::from_fn(|_| Grid::new(rows, cols, 0)),
-            tx_map: std::array::from_fn(|p| {
-                let (x, y) = if p > 0 { (ss_x, ss_y) } else { (0, 0) };
-                Grid::new(rows >> y, cols >> x, TxInfo::default())
-            }),
-            cdef_idx: Grid::new(cdef_rows, cdef_cols, -1),
-            ccso_blocks: std::array::from_fn(|_| Grid::new(ccso_rows, ccso_cols, false)),
-            gdf_blocks: Grid::new(gdf_rows, gdf_cols, true),
-            lr_units: std::array::from_fn(|p| {
-                let (x, y) = if p > 0 { (ss_x, ss_y) } else { (0, 0) };
-                let unit = h.lr[p].unit_size.max(32) as usize;
-                // Tiles round their number of units on their own, hence the extra unit.
-                let count = |size: usize| size / unit + 2;
-                Grid::new(count((rows * 4) >> y), count((cols * 4) >> x), LrUnit::default())
-            }),
+        self.blocks.clear();
+        self.tx_blocks.clear();
+        self.coefs.clear();
+        self.color_maps.clear();
+        self.block_map.iter_mut().for_each(|map| map.reset(rows, cols, 0));
+        self.cdef_idx.reset(cdef_rows, cdef_cols, -1);
+        self.ccso_blocks.iter_mut().for_each(|blocks| blocks.reset(ccso_rows, ccso_cols, false));
+        self.gdf_blocks.reset(gdf_rows, gdf_cols, true);
+        for plane in 0..3 {
+            let (x, y) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
+            self.tx_map[plane].reset(rows >> y, cols >> x, TxInfo::default());
+            let unit = h.lr[plane].unit_size.max(32) as usize;
+            // Tiles round their number of units on their own, hence the extra unit.
+            let count = |size: usize| size / unit + 2;
+            let units = &mut self.lr_units[plane];
+            units.reset(count((rows * 4) >> y), count((cols * 4) >> x), LrUnit::default());
         }
     }
 }
