@@ -21,8 +21,8 @@ const MAX_FRAME_THREADS: usize = 8;
 type Prepared = Result<PreparedFrame>;
 
 /// Decodes a stream to pictures in output order. One thread parses the headers, some more
-/// the symbols and motion vectors of different frames, another one prepares the work of the GPU, and the GPU
-/// does the rest.
+/// the symbols of different frames and prepare the work of the GPU, and another one submits
+/// it in order.
 pub struct Decoder {
     /// `None` at the end of the stream.
     input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
@@ -49,7 +49,13 @@ impl Decoder {
             let Ok((task, result)) = next else { return };
             // Nobody waits for the result after an error or the end of the decoder.
             let frame = task.run().map_err(Error::from);
-            let _ = result.send(frame.and_then(|frame| PreparedFrame::new(frame.into())));
+            match frame.and_then(|frame| PreparedFrame::start(frame.into())) {
+                Ok((frame, rest)) => {
+                    let _ = result.send(Ok(frame));
+                    rest.run();
+                }
+                Err(error) => drop(result.send(Err(error))),
+            }
         };
         let parse = move || {
             let mut parser = StreamParser::default();

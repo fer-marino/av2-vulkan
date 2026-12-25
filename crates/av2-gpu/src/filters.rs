@@ -88,7 +88,7 @@ fn table_data() -> Vec<i32> {
 }
 
 /// Everything about a frame that the shaders read, except its samples.
-struct Input {
+pub(crate) struct FilterInput {
     frame: FrameInfo,
     units: Vec<u32>,
     side: Vec<i32>,
@@ -104,15 +104,10 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
     })
 }
 
-impl Input {
-    /// Uses the memory of `units`.
-    fn new(
-        frame: &CodedFrame,
-        sub_pus: &SubPus,
-        planes: &[PlaneLayout],
-        mut units: Vec<u32>,
-    ) -> Self {
-        units.clear();
+impl FilterInput {
+    pub fn new(frame: &CodedFrame, sub_pus: &SubPus, planes: &[PlaneLayout]) -> Self {
+        let units = planes.iter().map(|plane| plane.width / 4 * (plane.height / 4)).sum();
+        let mut units = Vec::with_capacity(units);
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
         let tip = tip_output(h);
         let bit_depth = u32::from(seq.bit_depth);
@@ -497,7 +492,6 @@ pub struct FilterPass {
     // Kept between runs, because allocating is slow.
     frame: Buffer<FrameInfo>,
     units: Option<Buffer<u32>>,
-    unit_memory: Vec<u32>,
     side: Option<Buffer<i32>>,
     /// CurrFrame, CdefFrame and LrFrame.
     samples: [Option<Buffer<u16>>; 3],
@@ -530,7 +524,6 @@ impl FilterPass {
             frame: Buffer::new(context, 1, MemoryUse::Upload)?,
             context: context.clone(),
             units: None,
-            unit_memory: Vec::new(),
             side: None,
             samples: [None, None, None],
             spare: Vec::new(),
@@ -546,12 +539,11 @@ impl FilterPass {
         self.times
     }
 
-    /// Uploads everything but the samples. `input_use` is the use of the buffer
-    /// for the reconstructed samples.
-    pub(crate) fn prepare(
+    /// Makes room for the samples of a frame. `input_use` is the use of the buffer for
+    /// the reconstructed ones.
+    pub(crate) fn reserve(
         &mut self,
         frame: &CodedFrame,
-        sub_pus: &SubPus,
         layouts: &[PlaneLayout],
         input_use: MemoryUse,
     ) -> Result<()> {
@@ -560,34 +552,33 @@ impl FilterPass {
         if h.mi_cols.div_ceil(8) > max_groups[0] || (h.mi_rows + 2).div_ceil(8) > max_groups[1] {
             return Err(Error::Limit("maxComputeWorkGroupCount"));
         }
-        let start = Instant::now();
-        let memory = std::mem::take(&mut self.unit_memory);
-        let input = Input::new(frame, sub_pus, layouts, memory);
-        self.times.prepare = start.elapsed();
-
-        let start = Instant::now();
-        let (context, upload) = (&self.context, MemoryUse::Upload);
         self.layouts = layouts.to_vec();
         self.same_region =
             !frame.sequence.disable_loopfilters_across_tiles || h.tiles.row_starts.len() <= 1;
         let count = self.sample_count();
-        self.frame.write(0, &[input.frame]);
-        let units = Buffer::reserve(&mut self.units, context, input.units.len(), upload)?;
-        units.write(0, &input.units);
-        let side = Buffer::reserve(&mut self.side, context, input.side.len(), upload)?;
-        side.write(0, &input.side);
-        self.unit_memory = input.units;
         let uses = [input_use, MemoryUse::Device, MemoryUse::Device];
-        let mut raw =
-            [self.frame.raw, units.raw, side.raw, side.raw, side.raw, side.raw, self.tables.raw];
-        for (i, memory_use) in uses.into_iter().enumerate() {
-            if self.samples[i].is_none() {
-                self.samples[i] = self.spare.pop();
+        for (samples, memory_use) in self.samples.iter_mut().zip(uses) {
+            if samples.is_none() {
+                *samples = self.spare.pop();
             }
-            raw[2 + i] = Buffer::reserve(&mut self.samples[i], context, count, memory_use)?.raw;
+            Buffer::reserve(samples, &self.context, count, memory_use)?;
         }
-        self.program.set_buffers(&raw);
-        self.times.upload = start.elapsed();
+        Ok(())
+    }
+
+    /// Uploads everything but the samples, after [`FilterPass::reserve`].
+    pub(crate) fn prepare(&mut self, input: &FilterInput) -> Result<()> {
+        let FilterInput { frame, units, side } = input;
+        let (context, upload) = (&self.context, MemoryUse::Upload);
+        self.frame.write(0, &[*frame]);
+        let buffer = Buffer::reserve(&mut self.units, context, units.len(), upload)?;
+        buffer.write(0, units);
+        let units = buffer.raw;
+        let buffer = Buffer::reserve(&mut self.side, context, side.len(), upload)?;
+        buffer.write(0, side);
+        let side = buffer.raw;
+        let [a, b, c] = [0, 1, 2].map(|i| self.samples(i));
+        self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, self.tables.raw]);
         Ok(())
     }
 
@@ -596,7 +587,7 @@ impl FilterPass {
     }
 
     fn samples(&self, i: usize) -> vk::Buffer {
-        self.samples[i].as_ref().expect("prepare() comes first").raw
+        self.samples[i].as_ref().expect("reserve() comes first").raw
     }
 
     /// The buffer for the reconstructed samples of the prepared frame.
@@ -606,7 +597,7 @@ impl FilterPass {
 
     /// Takes the buffer with the result out, whose index `record` returned.
     pub(crate) fn take(&mut self, result: usize) -> Buffer<u16> {
-        self.samples[result].take().expect("prepare() comes first")
+        self.samples[result].take().expect("reserve() comes first")
     }
 
     /// Returns a buffer that `take` took.
@@ -701,9 +692,13 @@ impl FilterPass {
         last: Stage,
     ) -> Result<()> {
         let layouts = PlaneLayout::of(planes);
-        self.prepare(frame, sub_pus, &layouts, MemoryUse::Upload)?;
-        let mut times = self.times;
+        let mut times = FilterTimes::default();
         let start = Instant::now();
+        let input = FilterInput::new(frame, sub_pus, &layouts);
+        times.prepare = start.elapsed();
+        let start = Instant::now();
+        self.reserve(frame, &layouts, MemoryUse::Upload)?;
+        self.prepare(&input)?;
         let context = self.context.clone();
         let count = self.sample_count();
         let result = Buffer::reserve(&mut self.result, &context, count, MemoryUse::Readback)?.raw;

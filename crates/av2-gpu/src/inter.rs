@@ -6,7 +6,7 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::plan::{InterPlan, Part as PlannedPart};
+use av2_decoder::plan::{InterPlan, Part as PlannedPart, WarpPlan as PlannedWarp};
 use av2_dsp::{
     inter::SUBPEL_FILTERS,
     tables::inter::{EXT_WARPED_FILTERS, WARPED_FILTERS},
@@ -108,6 +108,34 @@ impl RefinedMotion {
     }
 }
 
+/// The input of the shader for a frame, apart from the reference frames.
+pub(crate) struct InterInput {
+    parts: Vec<Part>,
+    warps: Vec<Warp>,
+    /// Whether the refined motion vectors matter for later frames.
+    pub stores_mvs: bool,
+}
+
+impl InterInput {
+    pub fn new(plan: &InterPlan) -> Self {
+        let warp = |warp: &PlannedWarp| {
+            let [top, bottom, left, right] = warp.limits;
+            Warp {
+                params: warp.params,
+                has_shear: warp.shear.is_some().into(),
+                unused: 0,
+                shear: warp.shear.unwrap_or_default(),
+                limits: [left, top, right, bottom],
+            }
+        };
+        Self {
+            parts: plan.parts.iter().map(Part::new).collect(),
+            warps: plan.warps.iter().map(warp).collect(),
+            stores_mvs: plan.stores_mvs,
+        }
+    }
+}
+
 /// Predicts the inter blocks of a frame.
 pub(crate) struct InterPass {
     context: Arc<Context>,
@@ -147,11 +175,12 @@ impl InterPass {
         &mut self,
         seq: &SequenceHeader,
         h: &FrameHeader,
-        plan: &InterPlan,
+        input: &InterInput,
         refs: &[Arc<Picture>],
         layouts: &[PlaneLayout],
     ) -> Result<()> {
-        self.part_count = plan.parts.len();
+        let InterInput { parts, warps, stores_mvs } = input;
+        self.part_count = parts.len();
         let Some(inter) = &h.inter else { return Ok(()) };
         let mut references = [Reference::default(); REFS_PER_FRAME];
         for (i, (reference, picture)) in references.iter_mut().zip(refs).enumerate() {
@@ -170,25 +199,10 @@ impl InterPass {
 
         let context = &self.context;
         let upload = MemoryUse::Upload;
-        let parts: Vec<_> = plan.parts.iter().map(Part::new).collect();
-        Buffer::reserve(&mut self.parts, context, parts.len(), upload)?.write(0, &parts);
-        let warps: Vec<_> = plan
-            .warps
-            .iter()
-            .map(|warp| {
-                let [top, bottom, left, right] = warp.limits;
-                Warp {
-                    params: warp.params,
-                    has_shear: warp.shear.is_some().into(),
-                    unused: 0,
-                    shear: warp.shear.unwrap_or_default(),
-                    limits: [left, top, right, bottom],
-                }
-            })
-            .collect();
-        Buffer::reserve(&mut self.warps, context, warps.len(), upload)?.write(0, &warps);
+        Buffer::reserve(&mut self.parts, context, parts.len(), upload)?.write(0, parts);
+        Buffer::reserve(&mut self.warps, context, warps.len(), upload)?.write(0, warps);
         let blocks = (h.mi_rows as usize / 2) * (h.mi_cols as usize / 2);
-        let count = if plan.stores_mvs { blocks } else { 0 };
+        let count = if *stores_mvs { blocks } else { 0 };
         self.refined.reserve(context, count)?;
 
         let (ss_x, ss_y) = seq.chroma_format.subsampling();

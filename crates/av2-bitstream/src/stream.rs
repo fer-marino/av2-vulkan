@@ -19,10 +19,12 @@ use crate::{
     TileGroup,
 };
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 
 /// A frame whose symbols are decoded.
 #[derive(Clone, Debug)]
@@ -74,9 +76,16 @@ impl CodedFrame {
     }
 
     /// Like [`derive_motion`], but with the motion that the earlier frames share. Waits
-    /// for those that matter.
-    pub fn derive_motion(&self) -> Result<FrameMotion> {
-        derive_motion(self, |i| self.reference(i)?.motion.0.wait().as_ref())
+    /// for those that matter, and also returns how long that took.
+    pub fn derive_motion(&self) -> Result<(FrameMotion, Duration)> {
+        let waited = Cell::new(Duration::ZERO);
+        let saved = |i| {
+            let start = Instant::now();
+            let motion = self.reference(i)?.motion.0.wait().as_ref();
+            waited.set(waited.get() + start.elapsed());
+            motion
+        };
+        Ok((derive_motion(self, saved)?, waited.get()))
     }
 }
 

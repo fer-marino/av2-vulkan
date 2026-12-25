@@ -571,6 +571,101 @@ impl Piece {
     }
 }
 
+/// What the transform blocks of a frame need, apart from their order. This does not
+/// depend on motion vectors.
+pub(crate) struct PreparedBlocks {
+    pieces: Vec<Piece>,
+    transforms: TransformBatch,
+    raw: Vec<i32>,
+}
+
+impl PreparedBlocks {
+    pub fn new(frame: &CodedFrame, layouts: &[PlaneLayout]) -> Self {
+        let CodedFrame { sequence: seq, header, parsed, .. } = frame;
+        let reconstruction = Reconstruction::new(seq, header, parsed);
+        let mut pieces: Vec<Piece> = parsed
+            .tx_blocks
+            .par_chunks(Piece::BLOCKS)
+            .map(|txs| Piece::new(&reconstruction, layouts, txs))
+            .collect();
+        let mut transforms = TransformBatch::default();
+        let mut raw = Vec::new();
+        for piece in &mut pieces {
+            for (block, _) in piece.blocks.iter_mut().flatten() {
+                block.raw_residual += raw.len() as u32;
+            }
+            raw.append(&mut piece.raw);
+            transforms.append(std::mem::take(&mut piece.transforms));
+        }
+        Self { pieces, transforms, raw }
+    }
+}
+
+/// The input of the shader for a frame.
+pub(crate) struct PredictInput {
+    blocks: Vec<Block>,
+    waits: Vec<u32>,
+    bawps: Vec<Bawp>,
+    raw: Vec<i32>,
+    /// Number of blocks of each level.
+    levels: Vec<usize>,
+    /// The residuals that need an inverse transform.
+    pub transforms: TransformBatch,
+}
+
+impl PredictInput {
+    /// `blends` are steps of inter blocks.
+    pub fn new(
+        frame: &CodedFrame,
+        prepared: PreparedBlocks,
+        blends: &[BlendStep],
+        layouts: &[PlaneLayout],
+    ) -> Self {
+        let CodedFrame { sequence: seq, header, parsed, .. } = frame;
+        let reconstruction = Reconstruction::new(seq, header, parsed);
+        let ss = seq.chroma_format.subsampling();
+        let PreparedBlocks { pieces, transforms, raw } = prepared;
+        let mut blocks = Blocks {
+            blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
+            bawps: Vec::new(),
+            dependencies: Dependencies::new(Writers::new(layouts, ss)),
+        };
+        if blends.is_empty() {
+            blocks
+                .blocks
+                .extend(pieces.iter().flat_map(|p| p.blocks.iter().flatten()).map(|b| b.0));
+            blocks.dependencies.add_all(&reconstruction, &pieces, &parsed.tx_blocks);
+        } else {
+            let mut blends = blends.iter().peekable();
+            let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
+            for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
+                while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+                    blocks.push_blend(step, &layouts[usize::from(step.plane)]);
+                }
+                let Some((block, reads)) = prepared else { continue };
+                let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
+                match reads {
+                    Reads::Nothing => blocks.dependencies.read_nothing(),
+                    Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
+                    Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
+                }
+                // Only the steps of inter blocks write to the same samples.
+                let is_first = !reconstruction.is_inter(tx);
+                let (at, size) = ((site.x, site.y), (site.w, site.h));
+                blocks.dependencies.add(plane, at, size, is_first);
+                blocks.blocks.push(*block);
+            }
+            for step in blends {
+                blocks.push_blend(step, &layouts[usize::from(step.plane)]);
+            }
+        }
+        let levels = blocks.dependencies.level_sizes();
+        let bawps = std::mem::take(&mut blocks.bawps);
+        let (blocks, waits) = blocks.sorted(&levels);
+        Self { blocks, waits, bawps, raw, levels, transforms }
+    }
+}
+
 /// Predicts all blocks of a frame that need their neighbors, and adds all residuals.
 pub(crate) struct PredictPass {
     context: Arc<Context>,
@@ -612,80 +707,24 @@ impl PredictPass {
         })
     }
 
-    /// Uploads the input of a frame except for the residuals that need an inverse
-    /// transform. These are returned. `blends` are steps of inter blocks.
+    /// Uploads the input for a frame, apart from the transforms.
     pub fn prepare(
         &mut self,
-        seq: &SequenceHeader,
-        h: &FrameHeader,
-        parsed: &ParsedFrame,
-        blends: &[BlendStep],
+        frame: &CodedFrame,
+        input: &PredictInput,
         layouts: &[PlaneLayout],
-    ) -> Result<TransformBatch> {
-        let reconstruction = Reconstruction::new(seq, h, parsed);
+    ) -> Result<()> {
+        let CodedFrame { sequence: seq, parsed, .. } = frame;
+        let PredictInput { blocks, waits, bawps, raw, levels, .. } = input;
+        self.levels.clone_from(levels);
         let ss = seq.chroma_format.subsampling();
-        // Everything that needs no other block, on all cores.
-        let mut pieces: Vec<Piece> = parsed
-            .tx_blocks
-            .par_chunks(Piece::BLOCKS)
-            .map(|txs| Piece::new(&reconstruction, layouts, txs))
-            .collect();
-
-        let mut transforms = TransformBatch::default();
-        let mut raw = Vec::new();
-        for piece in &mut pieces {
-            for (block, _) in piece.blocks.iter_mut().flatten() {
-                block.raw_residual += raw.len() as u32;
-            }
-            raw.append(&mut piece.raw);
-            transforms.append(std::mem::take(&mut piece.transforms));
-        }
-
-        let mut blocks = Blocks {
-            blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
-            bawps: Vec::new(),
-            dependencies: Dependencies::new(Writers::new(layouts, ss)),
-        };
-        if blends.is_empty() {
-            blocks
-                .blocks
-                .extend(pieces.iter().flat_map(|p| p.blocks.iter().flatten()).map(|b| b.0));
-            blocks.dependencies.add_all(&reconstruction, &pieces, &parsed.tx_blocks);
-        } else {
-            let mut blends = blends.iter().peekable();
-            let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
-            for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
-                while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
-                    blocks.push_blend(step, &layouts[usize::from(step.plane)]);
-                }
-                let Some((block, reads)) = prepared else { continue };
-                let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
-                match reads {
-                    Reads::Nothing => blocks.dependencies.read_nothing(),
-                    Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
-                    Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
-                }
-                // Only the steps of inter blocks write to the same samples.
-                let is_first = !reconstruction.is_inter(tx);
-                let (at, size) = ((site.x, site.y), (site.w, site.h));
-                blocks.dependencies.add(plane, at, size, is_first);
-                blocks.blocks.push(*block);
-            }
-            for step in blends {
-                blocks.push_blend(step, &layouts[usize::from(step.plane)]);
-            }
-        }
-        self.levels = blocks.dependencies.level_sizes();
-        let bawps = std::mem::take(&mut blocks.bawps);
-        let (blocks, waits) = blocks.sorted(&self.levels);
-
         let context = &self.context;
         let upload = MemoryUse::Upload;
-        Buffer::reserve(&mut self.blocks, context, blocks.len(), upload)?.write(0, &blocks);
-        Buffer::reserve(&mut self.waits, context, waits.len(), upload)?.write(0, &waits);
+        Buffer::reserve(&mut self.blocks, context, blocks.len(), upload)?.write(0, blocks);
+        Buffer::reserve(&mut self.waits, context, waits.len(), upload)?.write(0, waits);
         Buffer::reserve(&mut self.progress, context, blocks.len() + 1, MemoryUse::Device)?;
-        Buffer::reserve(&mut self.bawps, context, bawps.len(), upload)?.write(0, &bawps);
-        Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?.write(0, &raw);
+        Buffer::reserve(&mut self.bawps, context, bawps.len(), upload)?.write(0, bawps);
+        Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?.write(0, raw);
         // The shader reads whole words.
         let maps = &parsed.color_maps;
         let size = maps.len().next_multiple_of(4);
@@ -701,7 +740,7 @@ impl PredictPass {
         for (values, plane) in self.push[6..].chunks_mut(4).zip(layouts) {
             values.copy_from_slice(&plane.words());
         }
-        Ok(transforms)
+        Ok(())
     }
 
     /// Length of the longest chain of blocks that depend on each other.
