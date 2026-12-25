@@ -11,6 +11,8 @@
 #include "flow.glsl"
 #include "wedge.glsl"
 
+#extension GL_EXT_control_flow_attributes : require
+
 layout(local_size_x = 64) in;
 
 // Whether all parts are of the kind `Simple` in src/inter.rs. Without the code and memory for
@@ -541,7 +543,8 @@ int combined(ivec2 at, Wedge wedge) {
 void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
     ss = plane > 0 ? subsampling : ivec2(0);
     position = lumaPosition >> ss;
-    size = lumaSize >> ss;
+    size = lumaSize >> ss;  // powers of two
+    int log2W = findMSB(size.x);
     origin = ivec2(part.areaPosition & 0xffffu, part.areaPosition >> 16) >> ss;
     originSize = ivec2(part.areaSize & 0xffffu, part.areaSize >> 16) >> ss;
     listCount = has(plane > 0 ? CHROMA_COMPOUND : COMPOUND) ? 2 : 1;
@@ -600,14 +603,15 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
             bool only = plains[list].phase.y == 0;
             int first = only ? 3 : 0, count = (only ? size.y : size.y + 7) * size.x;
             for (int i = id; i < count; i += 64) {
-                int row = first + i / size.x, x = i % size.x;
+                int row = first + (i >> log2W), x = i & (size.x - 1);
                 filtered[list][row * 16 + x] = plainHorizontal(list, x, row);
             }
             continue;
         }
         int rows = (size.y + blockSize[list].y - 1) / blockSize[list].y * blockRows[list];
         for (int i = id; i < rows * size.x; i += 64) {
-            filtered[list][i / size.x * 16 + i % size.x] = horizontal(list, i % size.x, i / size.x);
+            int row = i >> log2W, x = i & (size.x - 1);
+            filtered[list][row * 16 + x] = horizontal(list, x, row);
         }
     }
     barrier();
@@ -617,11 +621,13 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
         wedge = findWedge(int(part.size >> 24), blockSize_);
     }
     for (int i = id; i < size.x * size.y / 2; i += 64) {
-        ivec2 at = ivec2(i % (size.x / 2) * 2, i / (size.x / 2));
-        int first = combined(at, wedge), second = combined(at + ivec2(1, 0), wedge);
+        ivec2 at = ivec2((i & (size.x / 2 - 1)) * 2, i >> (log2W - 1)), values;
+        [[dont_unroll]] for (int x = 0; x < 2; x++) {
+            values[x] = combined(at + ivec2(x, 0), wedge);
+        }
         ivec2 p = position + at;
         int word = (planes[plane].offset + p.y * planes[plane].stride + p.x) >> 1;
-        samples[word] = uint(first | second << 16);
+        samples[word] = uint(values.x | values.y << 16);
     }
     barrier();
 }
@@ -667,10 +673,10 @@ void main() {
                 refined[at.y * grid.x + at.x] = bits_.yw | bits_.xz << 16;
             }
         }
-        plane = 0;
-        predictPlane(id, lumaPosition, lumaSize);
     }
-    if (has(CHROMA)) {
-        for (plane = 1; plane < planeCount; plane++) predictPlane(id, lumaPosition, lumaSize);
+    // Without a copy of the code for each plane.
+    int lastPlane = has(CHROMA) ? planeCount - 1 : 0;
+    [[dont_unroll]] for (plane = has(LUMA) ? 0 : 1; plane <= lastPlane; plane++) {
+        predictPlane(id, lumaPosition, lumaSize);
     }
 }
