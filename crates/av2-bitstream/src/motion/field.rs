@@ -54,8 +54,12 @@ type Position = [i32; 2];
 pub struct MotionField {
     /// Empty if the frame does not use motion vectors of references.
     mvs: Vec<FieldMv>,
-    /// TrajMv: for each position the values of all references.
+    /// TrajMv: for each position that is a multiple of the step the values of all
+    /// references.
     trajectories: Vec<Packed>,
+    /// log2 of ProjStep
+    step_log2: u32,
+    unit_log2: u32,
     /// Number of references with trajectories.
     references: usize,
     cols: usize,
@@ -78,12 +82,37 @@ impl MotionField {
         Some(trajectory.unwrap_or_else(|| project(mv, distance, offset)))
     }
 
-    /// TrajMv, if TrajValid
+    /// TrajMv, if TrajValid. Section 7.9.2 fills gaps between the positions that are a
+    /// multiple of the step, which happens here, because few of them matter.
     pub(super) fn trajectory(&self, reference: usize, row8: usize, col8: usize) -> Option<Mv> {
         if reference >= self.references {
             return None;
         }
-        unpack(self.trajectories[(row8 * self.cols + col8) * self.references + reference])
+        let shift = self.step_log2;
+        let cols = self.cols.div_ceil(1 << shift);
+        let (row, col) = (row8 >> shift, col8 >> shift);
+        let get = |down: usize, across: usize| {
+            let at = (row + down) * cols + col + across;
+            unpack(self.trajectories[at * self.references + reference])
+        };
+        let first = get(0, 0)?;
+        let is_gap = |at: usize| shift > 0 && at & 1 > 0;
+        if !is_gap(row8) && !is_gap(col8) {
+            return Some(first);
+        }
+        let rows = self.mvs.len() / self.cols;
+        // tmvp_avail()
+        let next = |at: usize, end: usize| {
+            is_gap(at) && at + 1 < end && at >> self.unit_log2 == (at + 1) >> self.unit_log2
+        };
+        let (below, right) = (next(row8, rows), next(col8, self.cols));
+        let near = [
+            Some(first),
+            right.then(|| get(0, 1)).flatten(),
+            below.then(|| get(1, 0)).flatten(),
+            (right && below).then(|| get(1, 1)).flatten(),
+        ];
+        Some(average(near.into_iter().flatten()))
     }
 
     fn at(&self, row8: usize, col8: usize) -> Option<(Mv, i32)> {
@@ -139,10 +168,14 @@ pub(super) fn estimate<'s>(
     }
 
     let mut mvs = vec![FieldMv::NOTHING; rows * cols];
-    let mut trajectories = vec![NOTHING; rows * cols * references];
+    let step_log2 = header.proj_step.ilog2();
+    let sampled_cols = cols.div_ceil(header.proj_step);
+    let sampled = rows.div_ceil(header.proj_step) * sampled_cols;
+    let mut trajectories = vec![NOTHING; sampled * references];
     let size = cols << unit_log2;
+    let sampled_size = sampled_cols << (unit_log2 - step_log2);
     // Without trajectories there are still as many chunks.
-    let mut bands: Vec<_> = trajectories.chunks_mut((size * references).max(1)).collect();
+    let mut bands: Vec<_> = trajectories.chunks_mut((sampled_size * references).max(1)).collect();
     bands.resize_with(mvs.len().div_ceil(size), Default::default);
     let bands = mvs.par_chunks_mut(size).zip(bands).enumerate();
     bands.for_each_init(
@@ -167,9 +200,6 @@ pub(super) fn estimate<'s>(
             for projection in &projections {
                 band.project_frame(projection);
             }
-            if header.proj_step == 2 {
-                band.fill_trajectory_gaps();
-            }
             if header.tip.mode == TipFrameMode::Disabled {
                 band.fill_gaps();
             } else if let Some(distance) = tip_distance {
@@ -177,7 +207,7 @@ pub(super) fn estimate<'s>(
             }
         },
     );
-    MotionField { mvs, trajectories, references, cols, tip_offsets }
+    MotionField { mvs, trajectories, step_log2, unit_log2, references, cols, tip_offsets }
 }
 
 /// A recorded projection of the motion vectors of one list of a reference.
@@ -372,6 +402,7 @@ struct Band<'a> {
     unit_log2: u32,
     references: usize,
     mvs: &'a mut [FieldMv],
+    /// Only for positions that are a multiple of `step`, as in [`MotionField`].
     trajectories: &'a mut [Packed],
     /// TrajPos for each reference and phase.
     positions: &'a mut Vec<Packed>,
@@ -405,21 +436,27 @@ impl Band<'_> {
         at[0] as usize * self.cols + at[1] as usize
     }
 
+    /// The index among the positions that are a multiple of `step`.
+    fn sampled_index(&self, at: Position) -> usize {
+        let [row, col] = at.map(|v| v as usize >> self.step.ilog2());
+        row * self.cols.div_ceil(self.step) + col
+    }
+
     fn position(&self, reference: usize, phase: usize, at: Position) -> Option<Position> {
-        unpack(self.positions[(self.index(at) * self.references + reference) * 3 + phase])
+        unpack(self.positions[(self.sampled_index(at) * self.references + reference) * 3 + phase])
     }
 
     fn set_position(&mut self, reference: usize, phase: usize, at: Position, value: Position) {
-        let index = (self.index(at) * self.references + reference) * 3 + phase;
+        let index = (self.sampled_index(at) * self.references + reference) * 3 + phase;
         self.positions[index] = pack(value);
     }
 
     fn trajectory(&self, reference: usize, at: Position) -> Option<Mv> {
-        unpack(self.trajectories[self.index(at) * self.references + reference])
+        unpack(self.trajectories[self.sampled_index(at) * self.references + reference])
     }
 
     fn set_trajectory(&mut self, reference: usize, at: Position, mv: Mv) {
-        let index = self.index(at) * self.references + reference;
+        let index = self.sampled_index(at) * self.references + reference;
         self.trajectories[index] = pack(clamp_stored(mv));
     }
 
@@ -530,21 +567,6 @@ impl Band<'_> {
                     }
                 }
             }
-        }
-    }
-
-    /// Section 7.9.2
-    fn fill_trajectory_gaps(&mut self) {
-        let n = self.references;
-        for reference in 0..n {
-            self.for_each_gap(|this, gap, near| {
-                let get = |at: usize| unpack(this.trajectories[at * n + reference]);
-                if near[0].and_then(get).is_none() {
-                    return;
-                }
-                let mv = average(near.into_iter().flatten().filter_map(get));
-                this.trajectories[gap * n + reference] = pack(mv);
-            });
         }
     }
 
