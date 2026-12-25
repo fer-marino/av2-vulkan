@@ -9,7 +9,7 @@ use crate::{
     SequenceHeader, SuperblockSize,
 };
 use av2_dsp::math::{resolve_divisor, round2_signed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const REFS_PER_FRAME: usize = 7;
 pub const NUM_REF_FRAMES: usize = 16;
@@ -32,6 +32,26 @@ pub struct RefFrame {
     pub mlayer_id: u8,
     /// RefCounter: different for each frame.
     pub id: u64,
+    pub(crate) symbols: SharedSymbols,
+}
+
+impl RefFrame {
+    /// Waits until the symbols of the frame are decoded.
+    fn symbols(&self) -> Result<&RefSymbols> {
+        self.symbols.wait().as_ref().ok_or(Error::Invalid("the reference frame has errors"))
+    }
+
+    pub(crate) fn ccso_blocks(&self) -> Result<Arc<[Grid<bool>; 3]>> {
+        Ok(self.symbols()?.ccso_blocks.clone())
+    }
+}
+
+/// What the symbols of later frames depend on. `None` if the frame has errors.
+pub(crate) type SharedSymbols = Arc<OnceLock<Option<RefSymbols>>>;
+
+/// The part of a reference frame that is only known after its symbols.
+#[derive(Debug)]
+pub(crate) struct RefSymbols {
     pub cdfs: Cdfs,
     /// `None` if all are zero.
     pub segment_ids: Option<Arc<Grid<u8>>>,
@@ -575,7 +595,7 @@ impl FrameHeader {
         if let Some(inter) = &self.inter {
             if let Some(primary) = inter.primary_ref_frame {
                 if !inter.disable_cross_frame_cdf_init {
-                    let mut cdfs = load(inter, primary)?.cdfs.clone();
+                    let mut cdfs = load(inter, primary)?.symbols()?.cdfs.clone();
                     let blended = if Some(primary) == inter.derived_primary_ref_frame {
                         inter.secondary_ref_frame
                     } else {
@@ -587,7 +607,7 @@ impl FrameHeader {
                         && !seq.avg_cdf_type
                     {
                         if let Some(other) = blended {
-                            cdfs.blend(&load(inter, other)?.cdfs);
+                            cdfs.blend(&load(inter, other)?.symbols()?.cdfs);
                         }
                     }
                     return Ok(cdfs);
@@ -598,14 +618,19 @@ impl FrameHeader {
     }
 
     /// PrevSegmentIds; `None` if all are zero.
-    pub fn previous_segment_ids(&self, refs: &RefSlots) -> Option<Arc<Grid<u8>>> {
-        let inter = self.inter.as_ref()?;
-        let index = usize::from(inter.derived_primary_ref_frame?);
-        let previous = refs[usize::from(*inter.ref_frame_idx.get(index)?)].as_ref()?;
+    pub fn previous_segment_ids(&self, refs: &RefSlots) -> Result<Option<Arc<Grid<u8>>>> {
+        let previous = self.inter.as_ref().and_then(|inter| {
+            let index = usize::from(inter.derived_primary_ref_frame?);
+            refs[usize::from(*inter.ref_frame_idx.get(index)?)].as_ref()
+        });
+        let Some(previous) = previous else { return Ok(None) };
         let same_size = (previous.header.mi_cols, previous.header.mi_rows)
             == (self.mi_cols, self.mi_rows)
             && self.segmentation.is_some();
-        previous.segment_ids.clone().filter(|_| same_size)
+        if !same_size {
+            return Ok(None);
+        }
+        Ok(previous.symbols()?.segment_ids.clone())
     }
 
     /// frame_reference_mode() and skip_mode_params()

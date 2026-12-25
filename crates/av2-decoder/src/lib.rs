@@ -127,10 +127,10 @@ pub struct Reference {
     pub motion: Arc<SavedMotion>,
 }
 
-/// The parsed form of a part of a stream.
-#[derive(Debug, Default)]
-pub struct ParsedPart {
-    events: Vec<Event>,
+/// The parsed form of a part of a stream. `F` stands for a frame.
+#[derive(Debug)]
+pub struct ParsedPart<F = Box<CodedFrame>> {
+    events: Vec<Event<F>>,
     /// The frames in the reference slots after the events.
     referenced: Vec<u64>,
 }
@@ -142,7 +142,37 @@ impl ParsedPart {
             Some(obu) => parser.parse(obu)?,
             None => parser.finish(),
         };
-        Ok(Self { events, referenced: parser.refs().iter().flatten().map(|r| r.id).collect() })
+        Ok(Self { events, referenced: referenced(parser) })
+    }
+}
+
+fn referenced(parser: &StreamParser) -> Vec<u64> {
+    parser.refs().iter().flatten().map(|r| r.id).collect()
+}
+
+impl ParsedPart<FrameTask> {
+    /// Like [`ParsedPart::new`], but does not decode the symbols.
+    pub fn read(parser: &mut StreamParser, obu: Option<&Obu>) -> Result<Self> {
+        let events = match obu {
+            Some(obu) => parser.read(obu)?,
+            None => parser.finish(),
+        };
+        Ok(Self { events, referenced: referenced(parser) })
+    }
+}
+
+impl<F> ParsedPart<F> {
+    /// Replaces the frames. Stops at the first error.
+    pub fn try_map<G, E>(
+        self,
+        mut change: impl FnMut(F) -> std::result::Result<G, E>,
+    ) -> std::result::Result<ParsedPart<G>, E> {
+        let change = |event| match event {
+            Event::Decode(frame) => change(frame).map(Event::Decode),
+            Event::Show(id, grain) => Ok(Event::Show(id, grain)),
+        };
+        let events = self.events.into_iter().map(change).collect::<std::result::Result<_, E>>()?;
+        Ok(ParsedPart { events, referenced: self.referenced })
     }
 
     /// Whether the part neither decodes nor shows a frame.

@@ -2,10 +2,13 @@
 //! processes of section 7.21.
 //!
 //! Symbols are independent of the samples of other frames, so a [`StreamParser`]
-//! can run ahead of the reconstruction.
+//! can run ahead of the reconstruction. They depend on the symbols of only a few other
+//! frames, so threads can decode those of several frames at the same time.
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
-use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES, RESTRICTED};
+use crate::inter_header::{
+    HeaderContext, RefSymbols, SharedSymbols, TipFrameMode, NUM_REF_FRAMES, RESTRICTED,
+};
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
@@ -46,23 +49,102 @@ impl CodedFrame {
     }
 }
 
-/// A step of the decoding process.
+/// A step of the decoding process. `F` stands for a frame.
 #[derive(Debug)]
-pub enum Event {
-    Decode(Box<CodedFrame>),
+pub enum Event<F = Box<CodedFrame>> {
+    Decode(F),
     /// The frame with this id is the next one to show, with this film grain.
     Show(u64, Option<FilmGrain>),
 }
 
 /// A frame whose tiles are arriving.
 struct PendingFrame {
-    frame: Box<CodedFrame>,
+    task: FrameTask,
     tlayer_id: u8,
     mlayer_id: u8,
-    tiles: TileContext,
-    done: usize,
-    /// CDFs at the end of the tiles that matter for later frames.
-    saved: Vec<Cdfs>,
+}
+
+/// A frame whose symbols are not decoded yet.
+#[derive(Debug)]
+pub struct FrameTask {
+    id: u64,
+    sequence: Arc<SequenceHeader>,
+    header: Arc<FrameHeader>,
+    refs: RefSlots,
+    pool: FramePool,
+    /// The data of each tile and [`TileData::active`].
+    tiles: Vec<(Vec<u8>, bool)>,
+    /// Where to store what later frames need.
+    symbols: SharedSymbols,
+}
+
+impl Drop for FrameTask {
+    fn drop(&mut self) {
+        // Later frames must not wait for a frame with errors. This does nothing after
+        // the success of the task.
+        let _ = self.symbols.set(None);
+    }
+}
+
+impl FrameTask {
+    /// Decodes the symbols. Waits for the earlier frames that they depend on, so the tasks
+    /// of a stream have to start in order, or the threads could all wait for a task that
+    /// has not started.
+    pub fn run(self) -> Result<Box<CodedFrame>> {
+        let Self { sequence: seq, header: h, refs, .. } = &self;
+        let mut ccso_blocks = [None, None, None];
+        for (blocks, ccso) in ccso_blocks.iter_mut().zip(&h.ccso) {
+            let slot = ccso.as_ref().and_then(|ccso| ccso.reuse_blocks);
+            if let Some(reference) = slot.and_then(|slot| refs[usize::from(slot)].as_ref()) {
+                *blocks = Some(reference.ccso_blocks()?);
+            }
+        }
+        let cx = TileContext {
+            seq: seq.clone(),
+            header: h.clone(),
+            cdfs: h.initial_cdfs(seq, refs)?,
+            previous_segment_ids: h.previous_segment_ids(refs)?,
+            ccso_blocks,
+        };
+        let mut frame = Box::new(CodedFrame {
+            id: self.id,
+            sequence: seq.clone(),
+            header: h.clone(),
+            parsed: self.pool.take(seq, h),
+            refs: refs.clone(),
+            pool: self.pool.clone(),
+        });
+        let tiles: Vec<_> =
+            self.tiles.iter().map(|(data, active)| TileData { data, active: *active }).collect();
+        let ends = parse_tiles(&cx, &mut frame, &tiles)?;
+        let _ = self.symbols.set(Some(ref_symbols(cx, &frame.parsed, ends)));
+        Ok(frame)
+    }
+}
+
+/// frame_end_update_cdf() and the part of the reference frame update process of section
+/// 7.23 that concerns symbols. `ends` are the CDFs at the end of each tile.
+fn ref_symbols(cx: TileContext, parsed: &ParsedFrame, mut ends: Vec<Cdfs>) -> RefSymbols {
+    let (seq, h) = (&*cx.seq, &*cx.header);
+    let mut cdfs = cx.cdfs;
+    if h.inter.as_ref().is_none_or(|i| i.tip.mode != TipFrameMode::AsOutput && !i.is_copy) {
+        let averaged_log2 = averaged_tiles_log2(h);
+        if seq.enable_avg_cdf && seq.avg_cdf_type {
+            ends.truncate(1 << averaged_log2);
+        } else {
+            ends = ends.into_iter().skip(h.context_update_tile_id as usize).take(1).collect();
+        }
+        if let Some(saved) = Cdfs::average(ends, averaged_log2) {
+            cdfs = saved;
+        }
+        cdfs.finish_frame();
+    }
+    let segment_ids = match &h.segmentation {
+        Some(_) if h.segmentation_update_map => Some(Arc::new(parsed.segment_ids())),
+        Some(_) => cx.previous_segment_ids,
+        None => None,
+    };
+    RefSymbols { cdfs, segment_ids, ccso_blocks: Arc::new(parsed.ccso_blocks.clone()) }
 }
 
 /// Decodes the headers and symbols of a stream.
@@ -92,8 +174,17 @@ impl StreamParser {
         &self.refs
     }
 
-    /// Reads one OBU. The events have to be handled in order.
+    /// Reads one OBU and decodes the symbols in it. The events have to be handled in order.
     pub fn parse(&mut self, obu: &Obu) -> Result<Vec<Event>> {
+        let run = |event| match event {
+            Event::Decode(task) => FrameTask::run(task).map(Event::Decode),
+            Event::Show(id, grain) => Ok(Event::Show(id, grain)),
+        };
+        self.read(obu)?.into_iter().map(run).collect()
+    }
+
+    /// Reads one OBU, but only the headers. The tasks can run on other threads.
+    pub fn read(&mut self, obu: &Obu) -> Result<Vec<Event<FrameTask>>> {
         use ObuType::*;
         let mut events = Vec::new();
         match obu.header.obu_type {
@@ -111,9 +202,9 @@ impl StreamParser {
                 let seq = self.sequence()?;
                 let r = &mut BitReader::new(obu.payload);
                 let header = Arc::new(FrameHeader::parse(r, &self.context(&seq, obu))?);
-                self.add_frame(obu, &seq, header)?;
+                self.add_frame(obu, &seq, header);
                 if let (BridgeFrame, Some(pending)) = (t, &mut self.current) {
-                    parse_tiles(pending, &[TileData { data: &[], active: false }])?;
+                    pending.task.tiles.push((Vec::new(), false));
                 }
                 self.finish_frame(&mut events)?;
             }
@@ -124,7 +215,7 @@ impl StreamParser {
     }
 
     /// Shows the frames that are left at the end of the stream.
-    pub fn finish(&mut self) -> Vec<Event> {
+    pub fn finish<F>(&mut self) -> Vec<Event<F>> {
         let mut events = Vec::new();
         self.flush(None, &mut events);
         events
@@ -146,7 +237,7 @@ impl StreamParser {
     }
 
     /// The start of frame_header_info()
-    fn start_frame(&mut self, obu: &Obu, events: &mut Vec<Event>) -> Result<()> {
+    fn start_frame(&mut self, obu: &Obu, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         if self.current.take().is_some() {
             return Err(Error::Invalid("incomplete frame"));
         }
@@ -174,7 +265,7 @@ impl StreamParser {
         Ok(())
     }
 
-    fn show_existing(&mut self, obu: &Obu, events: &mut Vec<Event>) -> Result<()> {
+    fn show_existing(&mut self, obu: &Obu, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         self.start_frame(obu, events)?;
         let seq = self.sequence()?;
         let cx = self.context(&seq, obu);
@@ -205,7 +296,7 @@ impl StreamParser {
         Ok(())
     }
 
-    fn tile_group(&mut self, obu: &Obu, events: &mut Vec<Event>) -> Result<()> {
+    fn tile_group(&mut self, obu: &Obu, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         // is_first_tile_group
         if obu.payload.first().is_some_and(|byte| byte >> 7 != 0) {
             self.start_frame(obu, events)?;
@@ -214,36 +305,19 @@ impl StreamParser {
             }
         }
         let seq = self.sequence()?;
-        let header = self.current.as_ref().map(|c| c.frame.header.clone());
+        let header = self.current.as_ref().map(|c| c.task.header.clone());
         let group = TileGroup::parse(obu, &self.context(&seq, obu), header.as_deref())?;
         if let Some(header) = group.header {
-            self.add_frame(obu, &seq, header)?;
+            self.add_frame(obu, &seq, header);
         }
         let pending = self.current.as_mut().ok_or(Error::Invalid("missing frame header"))?;
-        if group.first_tile != pending.done {
+        let tiles = &mut pending.task.tiles;
+        if group.first_tile != tiles.len() {
             self.current = None;
             return Err(Error::Invalid("tile group order"));
         }
-        let ends = match parse_tiles(pending, &group.tiles) {
-            Ok(ends) => ends,
-            Err(error) => {
-                self.current = None;
-                return Err(error);
-            }
-        };
-        for cdfs in ends {
-            let h = &pending.frame.header;
-            let needed = if seq.enable_avg_cdf && seq.avg_cdf_type {
-                pending.done < 1 << averaged_tiles_log2(h)
-            } else {
-                pending.done == h.context_update_tile_id as usize
-            };
-            if needed {
-                pending.saved.push(cdfs);
-            }
-            pending.done += 1;
-        }
-        if pending.done == pending.frame.header.tiles.count() {
+        tiles.extend(group.tiles.iter().map(|tile| (tile.data.to_vec(), tile.active)));
+        if tiles.len() == pending.task.header.tiles.count() {
             self.finish_frame(events)?;
         }
         Ok(())
@@ -251,7 +325,7 @@ impl StreamParser {
 
     /// Reads restricted_prediction_switch at the start of a switch frame. If it is set, all
     /// frames until now are shown, and later frames can only use their samples.
-    fn restrict_references(&mut self, obu: &Obu, events: &mut Vec<Event>) -> Result<()> {
+    fn restrict_references(&mut self, obu: &Obu, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         let seq = self.sequence()?;
         let r = &mut BitReader::new(obu.payload);
         r.flag()?;
@@ -276,12 +350,7 @@ impl StreamParser {
     }
 
     /// Handles a new frame header.
-    fn add_frame(
-        &mut self,
-        obu: &Obu,
-        seq: &Arc<SequenceHeader>,
-        header: Arc<FrameHeader>,
-    ) -> Result<()> {
+    fn add_frame(&mut self, obu: &Obu, seq: &Arc<SequenceHeader>, header: Arc<FrameHeader>) {
         let layer = usize::from(obu.header.mlayer_id);
         let shown = header.immediate_output || header.implicit_output;
         match (obu.header.obu_type, &mut self.open_loop) {
@@ -303,65 +372,36 @@ impl StreamParser {
         self.first_in_unit = false;
         let id = self.next_id;
         self.next_id += 1;
-        let ccso_blocks = std::array::from_fn(|plane| {
-            let slot = header.ccso[plane].as_ref()?.reuse_blocks?;
-            Some(self.refs[usize::from(slot)].as_ref()?.ccso_blocks.clone())
-        });
-        let tiles = TileContext {
-            seq: seq.clone(),
-            header: header.clone(),
-            cdfs: header.initial_cdfs(seq, &self.refs)?,
-            previous_segment_ids: header.previous_segment_ids(&self.refs),
-            ccso_blocks,
-        };
-        let frame = Box::new(CodedFrame {
+        let task = FrameTask {
             id,
             sequence: seq.clone(),
-            parsed: self.pool.take(seq, &header),
             header,
             refs: self.refs.clone(),
             pool: self.pool.clone(),
-        });
+            tiles: Vec::new(),
+            symbols: SharedSymbols::default(),
+        };
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
-        let saved = Vec::new();
-        self.current = Some(PendingFrame { frame, tlayer_id, mlayer_id, tiles, done: 0, saved });
-        Ok(())
+        self.current = Some(PendingFrame { task, tlayer_id, mlayer_id });
     }
 
-    /// frame_end_update_cdf(), the reference frame update process of section 7.23
-    /// and the output of the frame.
-    fn finish_frame(&mut self, events: &mut Vec<Event>) -> Result<()> {
+    /// The reference frame update process of section 7.23 and the output of the frame.
+    fn finish_frame(&mut self, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         let pending = self.current.take().ok_or(Error::Invalid("missing frame header"))?;
-        let PendingFrame { frame, tlayer_id, mlayer_id, tiles, saved, .. } = pending;
-        let h = &frame.header;
-        let has_tiles =
-            h.inter.as_ref().is_none_or(|i| i.tip.mode != TipFrameMode::AsOutput && !i.is_copy);
-        let mut cdfs = tiles.cdfs;
-        if has_tiles {
-            if let Some(saved) = Cdfs::average(saved, averaged_tiles_log2(h)) {
-                cdfs = saved;
-            }
-            cdfs.finish_frame();
-        }
-        let segment_ids = match &h.segmentation {
-            Some(_) if h.segmentation_update_map => Some(Arc::new(frame.parsed.segment_ids())),
-            Some(_) => tiles.previous_segment_ids,
-            None => None,
-        };
+        let PendingFrame { task, tlayer_id, mlayer_id } = pending;
+        let h = &task.header;
         let reference = Arc::new(RefFrame {
-            id: frame.id,
+            id: task.id,
             header: h.clone(),
             tlayer_id,
             mlayer_id,
-            cdfs,
-            segment_ids,
-            ccso_blocks: Arc::new(frame.parsed.ccso_blocks.clone()),
+            symbols: task.symbols.clone(),
         });
-        let (id, refresh) = (frame.id, h.refresh_frame_flags);
+        let (id, refresh) = (task.id, h.refresh_frame_flags);
         // Only the first slot of such a frame is valid.
         let once = matches!(h.frame_type, FrameType::Key | FrameType::Switch);
         let immediate = h.immediate_output;
-        events.push(Event::Decode(frame));
+        events.push(Event::Decode(task));
 
         if reference.header.implicit_output {
             self.hidden.push(id);
@@ -397,7 +437,7 @@ impl StreamParser {
         self.refs[slot].as_ref().is_some_and(hidden)
     }
 
-    fn show(&mut self, id: u64, grain: Option<FilmGrain>, events: &mut Vec<Event>) {
+    fn show<F>(&mut self, id: u64, grain: Option<FilmGrain>, events: &mut Vec<Event<F>>) {
         self.hidden.retain(|&hidden| hidden != id);
         events.push(Event::Show(id, grain));
     }
@@ -415,7 +455,7 @@ impl StreamParser {
         id: u64,
         grain: Option<FilmGrain>,
         ordering: i64,
-        events: &mut Vec<Event>,
+        events: &mut Vec<Event<FrameTask>>,
     ) {
         loop {
             let earlier = self.eligible().filter(|(o, _)| *o < ordering).min_by_key(|(o, _)| *o);
@@ -437,7 +477,7 @@ impl StreamParser {
     }
 
     /// The flush implicit output frames process.
-    fn flush(&mut self, limit: Option<i32>, events: &mut Vec<Event>) {
+    fn flush<F>(&mut self, limit: Option<i32>, events: &mut Vec<Event<F>>) {
         loop {
             let below = |r: &RefFrame| limit.is_none_or(|limit| r.header.order_hint < limit);
             let next = self.eligible().filter(|(_, r)| below(r)).min_by_key(|(o, _)| *o);
@@ -447,20 +487,16 @@ impl StreamParser {
     }
 }
 
-/// Parses the next tiles of a frame. Returns the CDFs at the end of each tile.
-fn parse_tiles(pending: &mut PendingFrame, tiles: &[TileData]) -> Result<Vec<Cdfs>> {
+/// Parses the tiles of a frame. Returns the CDFs at the end of each tile.
+fn parse_tiles(cx: &TileContext, frame: &mut CodedFrame, tiles: &[TileData]) -> Result<Vec<Cdfs>> {
     /// Each thread needs memory for a whole frame.
     const MAX_THREADS: usize = 8;
-    let PendingFrame { frame, tiles: cx, done, .. } = pending;
-    let (first, frame) = (*done, &mut **frame);
     /// Sharing smaller frames takes longer than parsing them.
     const MIN_BYTES: usize = 4096;
     let threads = rayon::current_num_threads().min(MAX_THREADS).min(tiles.len());
     if threads <= 1 || tiles.iter().map(|tile| tile.data.len()).sum::<usize>() < MIN_BYTES {
         let tiles = tiles.iter().enumerate();
-        return tiles
-            .map(|(i, &tile)| parse_tile(cx, first + i, tile, &mut frame.parsed))
-            .collect();
+        return tiles.map(|(i, &tile)| parse_tile(cx, i, tile, &mut frame.parsed)).collect();
     }
 
     let (seq, h) = (&*frame.sequence, &*frame.header);
@@ -474,7 +510,7 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[TileData]) -> Result<Vec<Cdf
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(&tile) = tiles.get(i) else { return Ok((parsed, found)) };
             let start = parsed.list_ends();
-            let cdfs = parse_tile(cx, first + i, tile, &mut parsed)?;
+            let cdfs = parse_tile(cx, i, tile, &mut parsed)?;
             found.push((i, start..parsed.list_ends(), cdfs));
         }
     };
@@ -487,7 +523,7 @@ fn parse_tiles(pending: &mut PendingFrame, tiles: &[TileData]) -> Result<Vec<Cdf
     order.sort_by_key(|(i, ..)| *i);
     let mut ends = Vec::with_capacity(tiles.len());
     for (i, part, cdfs, parsed) in order {
-        let bounds = h.tiles.bounds(first + i, h.mi_rows, h.mi_cols);
+        let bounds = h.tiles.bounds(i, h.mi_rows, h.mi_cols);
         frame.parsed.add_tile((seq, h), &parsed, bounds, part);
         ends.push(cdfs);
         if let Ok(parsed) = Arc::try_unwrap(parsed) {

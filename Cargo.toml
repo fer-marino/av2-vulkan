@@ -17,3 +17,5 @@ needless_range_loop = "allow"
 
 [profile.release]
 debug = 1
+codegen-units = 1
+lto = "thin"
