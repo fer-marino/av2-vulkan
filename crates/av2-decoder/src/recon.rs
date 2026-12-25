@@ -94,7 +94,7 @@ pub(crate) fn reconstruct(
         return (planes, save_motion(frame, motion, |_, _| [[0; 2]; 2]), None);
     };
     let saved = save_motion(frame, motion, |row, col| inter.refined.at(row / 2, col / 2));
-    (planes, saved, Some(inter.sub_pus))
+    (planes, saved, inter.sub_pus)
 }
 
 impl<'a> Reconstruction<'a> {

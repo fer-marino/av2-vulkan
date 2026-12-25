@@ -145,7 +145,7 @@ impl InterPlan {
             }
         }
         plan.stores_mvs = plan.parts.iter().any(|p| p.flags & STORE != 0);
-        plan.sub_pus = Some(predictor.sub_pus);
+        plan.sub_pus = predictor.sub_pus;
         plan
     }
 
@@ -225,7 +225,7 @@ impl InterPlan {
     fn add_unit(&mut self, predictor: &mut InterPredictor, unit: &Unit, planes: u32) {
         let b = &predictor.frame.parsed.blocks[unit.block];
         let (x, y) = (usize::from(b.mi_col) * 4, usize::from(b.mi_row) * 4);
-        let (width, height) = (predictor.sub_pus[0].cols * 4, predictor.sub_pus[0].rows * 4);
+        let (width, height) = (predictor.size.1 * 4, predictor.size.0 * 4);
         let flag = |on: bool, flag: u32| if on { flag } else { 0 };
         let mut part = Part {
             flags: planes
@@ -296,7 +296,7 @@ impl InterPlan {
 
     /// The parts of a frame that the motion field alone predicts.
     fn add_tip(&mut self, predictor: &InterPredictor) {
-        let (rows, cols) = (predictor.sub_pus[0].rows, predictor.sub_pus[0].cols);
+        let (rows, cols) = predictor.size;
         let chroma = if predictor.has_chroma() { CHROMA } else { 0 };
         let size = predictor.tip_part_size();
         for row in (0..rows).step_by(size / 4) {

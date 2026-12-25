@@ -323,12 +323,9 @@ fn plane_units(
     let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
     let block_map = &parsed.block_map[usize::from(plane > 0)];
     let tx_map = &parsed.tx_map[plane];
-    let sub_pus = match (sub_pus, &h.inter) {
-        (Some(sub_pus), Some(inter)) if inter.allow_df_sub_pu => {
-            Some(&sub_pus[usize::from(plane > 0)])
-        }
-        _ => None,
-    };
+    let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
+    let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
+    let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
     let blocks: Vec<_> = parsed
         .blocks
         .iter()
@@ -383,7 +380,7 @@ fn plane_units(
         };
         let (mut size_q, mut size_p) = (length(tx_q), length(tx_p));
         let mut sub_pu_edge = false;
-        if sub_pus.is_some() {
+        if filters_sub_pus {
             let sub_pu = |block: &BlockEdges, own: &Option<SubPu>| {
                 let &BlockEdges { row, col, w, h, .. } = block;
                 own.unwrap_or(SubPu { row, col, w, h })

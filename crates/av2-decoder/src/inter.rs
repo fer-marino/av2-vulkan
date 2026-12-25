@@ -25,7 +25,7 @@ pub struct SubPu {
 }
 
 /// SubPuSize of luma and chroma for each 4x4 luma block, where it differs from the
-/// size of the block. `None` for frames without inter blocks.
+/// size of the block. `None` if it does so nowhere.
 pub type SubPus = Option<[Grid<Option<SubPu>>; 2]>;
 
 /// Predicts the inter blocks of a frame.
@@ -38,8 +38,9 @@ pub(crate) struct InterPredictor<'a> {
     bit_depth: u32,
     /// Refined motion vectors for each 8x8 block, for the motion field.
     pub refined: Grid<Mvs>,
-    /// See [`SubPus`].
-    pub sub_pus: [Grid<Option<SubPu>>; 2],
+    /// Size of the frame in units of 4x4 samples: rows, columns.
+    pub size: (usize, usize),
+    pub sub_pus: SubPus,
 }
 
 /// Part of a plane.
@@ -155,7 +156,8 @@ impl<'a> InterPredictor<'a> {
             ss: frame.sequence.chroma_format.subsampling(),
             bit_depth: frame.sequence.bit_depth.into(),
             refined: Grid::new(rows / 2, cols / 2, [[0; 2]; 2]),
-            sub_pus: std::array::from_fn(|_| Grid::new(rows, cols, None)),
+            size: (rows, cols),
+            sub_pus: None,
         }
     }
 
@@ -197,13 +199,14 @@ impl<'a> InterPredictor<'a> {
 
     /// Forgets parts of earlier blocks that reach into a block.
     pub fn start_block(&mut self, b: &Block) {
+        let Some(sub_pus) = &mut self.sub_pus else { return };
         if b.has_luma {
             let at = (b.mi_row.into(), b.mi_col.into());
-            self.sub_pus[0].fill(at, (b.size.h4(), b.size.w4()), None);
+            sub_pus[0].fill(at, (b.size.h4(), b.size.w4()), None);
         }
         if b.has_chroma {
             let at = (b.chroma_mi_row.into(), b.chroma_mi_col.into());
-            self.sub_pus[1].fill(at, (b.chroma_mi_size.h4(), b.chroma_mi_size.w4()), None);
+            sub_pus[1].fill(at, (b.chroma_mi_size.h4(), b.chroma_mi_size.w4()), None);
         }
     }
 
@@ -429,7 +432,7 @@ impl<'a> InterPredictor<'a> {
             for j in (0..r.w).step_by(w) {
                 let at = Rect { x: r.x + j, y: r.y + i, w, h, ..r };
                 let (row, col) = (at.y << ss_y >> 2, at.x << ss_x >> 2);
-                if row >= self.sub_pus[0].rows || col >= self.sub_pus[0].cols {
+                if row >= self.size.0 || col >= self.size.1 {
                     continue;
                 }
                 let mvs = if unit.tip {
@@ -731,7 +734,10 @@ impl<'a> InterPredictor<'a> {
         let (row, col) = (r.y << ss_y >> 2, r.x << ss_x >> 2);
         let sub_pu = SubPu { row: row as u16, col: col as u16, w: r.w as u8, h: r.h as u8 };
         let (rows, cols) = (r.h << ss_y >> 2, r.w << ss_x >> 2);
-        self.sub_pus[usize::from(r.plane > 0)].fill((row, col), (rows, cols), Some(sub_pu));
+        let (frame_rows, frame_cols) = self.size;
+        let new = || std::array::from_fn(|_| Grid::new(frame_rows, frame_cols, None));
+        let sub_pus = self.sub_pus.get_or_insert_with(new);
+        sub_pus[usize::from(r.plane > 0)].fill((row, col), (rows, cols), Some(sub_pu));
     }
 
     /// The motion vectors that motion_field_motion_vector_storage() reads with a
@@ -856,7 +862,7 @@ impl<'a> InterPredictor<'a> {
     /// field.
     pub fn build_tip(&mut self, planes: &mut [Plane]) {
         let size = self.tip_part_size();
-        let (rows, cols) = (self.sub_pus[0].rows, self.sub_pus[0].cols);
+        let (rows, cols) = self.size;
         for row in (0..rows).step_by(size / 4) {
             for col in (0..cols).step_by(size / 4) {
                 let mvs = self.tip_frame_mvs(row, col);

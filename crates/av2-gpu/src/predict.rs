@@ -315,13 +315,15 @@ impl Dependencies {
         self.writers.find((&mut self.around, 0, u32::MAX), plane, (x, y), size);
     }
 
-    /// Adds a block, which also reads its own area.
-    fn add(&mut self, plane: usize, at: (usize, usize), size: (usize, usize)) {
+    /// Adds a block. It also reads its own area, unless no block wrote there before.
+    fn add(&mut self, plane: usize, at: (usize, usize), size: (usize, usize), is_first: bool) {
         let start = self.lists.len();
         self.lists.extend(&self.around);
-        let units = |(x, y): (usize, usize)| (x / 4, y / 4);
-        let list = (&mut self.lists, start, u32::MAX);
-        self.writers.find(list, plane, units(at), units(size));
+        if !is_first {
+            let units = |(x, y): (usize, usize)| (x / 4, y / 4);
+            let list = (&mut self.lists, start, u32::MAX);
+            self.writers.find(list, plane, units(at), units(size));
+        }
         self.writers.write(self.levels.len() as u32, plane, at, size);
         self.end_list(start);
     }
@@ -399,7 +401,7 @@ struct Blocks {
 
 impl Blocks {
     fn push(&mut self, plane: usize, at: (usize, usize), size: (usize, usize), block: Block) {
-        self.dependencies.add(plane, at, size);
+        self.dependencies.add(plane, at, size, false);
         self.blocks.push(block);
     }
 
@@ -663,7 +665,11 @@ impl PredictPass {
                     Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
                     Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
                 }
-                blocks.push(plane, (site.x, site.y), (site.w, site.h), *block);
+                // Only the steps of inter blocks write to the same samples.
+                let is_first = !reconstruction.is_inter(tx);
+                let (at, size) = ((site.x, site.y), (site.w, site.h));
+                blocks.dependencies.add(plane, at, size, is_first);
+                blocks.blocks.push(*block);
             }
             for step in blends {
                 blocks.push_blend(step, &layouts[usize::from(step.plane)]);
