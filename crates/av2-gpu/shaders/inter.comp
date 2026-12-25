@@ -1,0 +1,686 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Inter prediction, AV2 specification section 7.13.3. A workgroup handles one part of
+// a block: up to 16x16 luma samples and the chroma samples at the same position. Parts
+// do not depend on each other. av2_decoder::inter is the model; functions have
+// similar names. Requires buffer device addresses, which are part of Vulkan 1.3.
+//
+// Coordinates and motion vectors are in the order x, y here.
+#include "references.glsl"
+#include "wedge.glsl"
+
+layout(local_size_x = 64) in;
+
+// The following mirror the types with the same names in src/inter.rs.
+struct Part {
+    uint flags;
+    uint position;      // x | y << 16, in luma samples
+    uint size;          // width | height << 8 | filter << 16 | wedge << 24
+    uint areaPosition;  // x | y << 16
+    uint areaSize;      // width | height << 16
+    uint references;    // first | second << 8
+    int weight;
+    uint warp;          // position of the first of two warps
+    ivec4 mvs;          // x and y of the first, then of the second reference
+};
+struct Warp {
+    int params[6];
+    int hasShear;
+    int unused;
+    ivec4 shear;   // alpha, beta, gamma, delta
+    ivec4 limits;  // least x, y, greatest x, y of the motion
+};
+struct Plane {
+    int width, height, stride, offset;
+};
+
+layout(std430, binding = 0) readonly buffer Parts { Part parts[]; };
+layout(std430, binding = 1) writeonly buffer Samples { uint samples[]; };
+layout(std430, binding = 2) readonly buffer Warps { Warp warps[]; };
+layout(std430, binding = 3) readonly buffer References { Reference references[]; };
+layout(std430, binding = 4) readonly buffer Tables { int tables[]; };
+// Refined motion vectors for each 8x8 luma block, with 16 bits for each component.
+layout(std430, binding = 5) writeonly buffer Refined { uvec2 refined[]; };
+
+layout(push_constant) uniform Push {
+    uint firstPart;
+    int bitDepth;
+    ivec2 subsampling;
+    int planeCount;
+    int flowThreshold;  // the least difference for optical flow in TIP blocks
+    Plane planes[3];
+};
+
+// Positions in tables[], see table_data() in src/inter.rs.
+const int SUBPEL_FILTERS = 0;
+const int WARPED_FILTERS = SUBPEL_FILTERS + 6 * 16 * 8;
+const int EXT_WARPED_FILTERS = WARPED_FILTERS + 449 * 8;
+
+// Bits of Part.flags, as in av2_decoder::plan::part_flags.
+const uint LUMA = 1u << 0, CHROMA = 1u << 1;
+const uint COMPOUND = 1u << 2, CHROMA_COMPOUND = 1u << 3;
+const uint IN_TIP = 1u << 4, BUILD_TIP = 1u << 5;
+const uint REFINE = 1u << 6, SEARCH = 1u << 7, FLOW = 1u << 8;
+const uint LIMIT_CHROMA = 1u << 9;
+const uint ALLOW_CENTER = 1u << 10, FAVOR_INSIDE = 1u << 11;
+const uint WARP = 1u << 12;  // and the next one for the second reference
+const uint WEDGE = 1u << 14, DIFFERENCE = 1u << 15, INVERSE = 1u << 16;
+const uint STORE = 1u << 17;
+
+const int SHARP = 2;
+const int UNSCALED = 1 << 14;
+
+Part part;
+bool has(uint flag) { return (part.flags & flag) != 0u; }
+
+// Samples after the horizontal filter, in rows of 16, for each reference.
+const int MAX_ROWS = 52;
+shared int filtered[2][MAX_ROWS * 16];
+// Predictions with the bilinear filter, for the search and for optical flow.
+const int WIDE = 24;
+shared int rough[2][WIDE * WIDE];
+shared int mask[256];
+shared int sads[25];
+shared ivec4 refinedMvs;    // like Part.mvs
+shared ivec4 flowMvs[16];   // for each 4x4 block, in units of 1/16 sample
+shared ivec4 flowDeltas[16];
+shared int flowSums[4][5];
+shared bool flowDone;       // whether optical flow has been applied
+
+int round2(int v, int shift) { return (v + (1 << shift >> 1)) >> shift; }
+int round2Signed(int v, int shift) { return v < 0 ? -round2(-v, shift) : round2(v, shift); }
+ivec2 round2Signed(ivec2 v, ivec2 shift) {
+    return ivec2(round2Signed(v.x, shift.x), round2Signed(v.y, shift.y));
+}
+int clip(int v) { return clamp(v, 0, (1 << bitDepth) - 1); }
+
+int referenceIndex(int list) { return int(part.references >> (8 * list) & 0xffu); }
+
+// ----- Positions in reference frames, with 10 fractional bits -----
+
+// `at` * 16 + `moved` is the position in units of 1/16 sample.
+int mapPosition(int at, int moved, int scale) {
+    int origin = at * 16 + moved;
+    if (scale == UNSCALED) return (origin << 6) + 32;
+    // base = (origin + 8) * scale - (8 << 14) = 256 * high + low
+    origin += 8;
+    int high = (origin >> 8) * scale, low = (origin & 255) * scale - (8 << 14);
+    bool negative = high + (low >> 8) < 0;
+    return 32 + (negative ? high - ((128 - low) >> 8) : high + ((low + 128) >> 8));
+}
+
+struct Track {
+    ivec2 start;
+    ivec2 step_;
+};
+
+// The motion vector scaling process, section 7.13.3.17.
+Track track(int list, int plane, ivec2 at, ivec2 mv, bool sixteenths) {
+    ivec2 ss = plane > 0 ? subsampling : ivec2(0);
+    ivec2 moved = sixteenths ? round2Signed(mv, ss) : (2 * mv) >> ss;
+    ivec2 scale = references[referenceIndex(list)].scale;
+    ivec2 start =
+        ivec2(mapPosition(at.x, moved.x, scale.x), mapPosition(at.y, moved.y, scale.y));
+    return Track(start, (scale + 8) >> 4);
+}
+
+// Limits are the first and last samples that can be read: x0, y0, x1, y1.
+ivec4 wholePlane(int list, int plane) {
+    int index = referenceIndex(list);
+    return ivec4(0, 0, references[index].planes[plane].width - 1,
+        references[index].planes[plane].height - 1);
+}
+
+ivec4 around(Track t, ivec2 size, ivec4 whole, ivec2 before, ivec2 after) {
+    ivec2 end = t.start + t.step_ * (size - 1);
+    return ivec4(clamp((t.start >> 10) - before, ivec2(0), whole.zw),
+        clamp((end >> 10) + after, ivec2(0), whole.zw));
+}
+
+// The get ref area process, section 7.13.3.4.
+ivec4 areaOf(int list, int plane, ivec2 at, ivec2 size, ivec2 mv) {
+    bvec2 four = equal(size, ivec2(4));
+    return around(track(list, plane, at, mv, false), size, wholePlane(list, plane),
+        mix(ivec2(3), ivec2(1), four), mix(ivec2(4), ivec2(2), four));
+}
+
+int referenceSample(int list, int plane, ivec2 at, ivec4 limits) {
+    int index = referenceIndex(list);
+    at = clamp(at, limits.xy, limits.zw);
+    int i = references[index].planes[plane].offset
+        + at.y * references[index].planes[plane].stride + at.x;
+    return int(Picture(references[index].address).words[i >> 1] >> ((i & 1) * 16) & 0xffffu);
+}
+
+// A horizontal filter: the sum of samples from `at` on, weighted with `count` values
+// of the tables.
+int filterRow(int list, int plane, ivec2 at, ivec4 limits, int table, int count) {
+    int sum = 0;
+    if (at.x >= limits.x && at.x + count - 1 <= limits.z) {
+        int index = referenceIndex(list);
+        int i = references[index].planes[plane].offset
+            + clamp(at.y, limits.y, limits.w) * references[index].planes[plane].stride + at.x;
+        Picture picture = Picture(references[index].address);
+        uint word = picture.words[i >> 1];
+        for (int t = 0; t < count; t++, i++) {
+            if (t > 0 && (i & 1) == 0) word = picture.words[i >> 1];
+            sum += tables[table + t] * int((i & 1) == 0 ? word & 0xffffu : word >> 16);
+        }
+        return sum;
+    }
+    for (int t = 0; t < count; t++) {
+        sum += tables[table + t] * referenceSample(list, plane, at + ivec2(t, 0), limits);
+    }
+    return sum;
+}
+
+// ----- Refinement -----
+
+// A luma sample with the bilinear filter, for a reference that is not scaled.
+int bilinear(int list, ivec2 at, ivec2 mv, ivec4 limits) {
+    ivec2 position = (at * 16 + 2 * mv) << 6;
+    ivec2 whole = position >> 10, f = position >> 6 & 15;
+    int rows[2];
+    for (int dy = 0; dy < 2; dy++) {
+        int sum = 8 * (16 - f.x) * referenceSample(list, 0, whole + ivec2(0, dy), limits);
+        if (f.x > 0) sum += 8 * f.x * referenceSample(list, 0, whole + ivec2(1, dy), limits);
+        rows[dy] = round2(sum, 3);
+        if (f.y == 0) return round2(128 * rows[0], 11);
+    }
+    return round2(8 * ((16 - f.y) * rows[0] + f.y * rows[1]), 11);
+}
+
+// Adds the differences of every second row for an offset, which is `candidate` in units
+// of samples.
+void addSad(int index, ivec2 candidate, ivec2 size, int id) {
+    int count = size.x * (size.y / 2), sum = 0;
+    for (int i = id; i < count; i += 64) {
+        ivec2 at = ivec2(i % size.x, i / size.x * 2) + 2;
+        ivec2 a = at + candidate, b = at - candidate;
+        sum += abs(clip(rough[0][a.y * WIDE + a.x]) - clip(rough[1][b.y * WIDE + b.x]));
+    }
+    atomicAdd(sads[index], sum);
+}
+
+// The search refine mv process, section 7.13.3.6. Sets refinedMvs.
+void search(int id, ivec2 position, ivec2 size, ivec4 limits[2]) {
+    ivec4 mvs = part.mvs;
+    const int LIMIT = (1 << 16) - 1;
+    if (any(lessThan(mvs - 32, ivec4(-LIMIT))) || any(greaterThan(mvs + 16, ivec4(LIMIT)))) return;
+    // Two more samples on each side of the part, and two for the offsets.
+    for (int i = id; i < (size.x + 8) * (size.y + 8); i += 64) {
+        ivec2 at = ivec2(i % (size.x + 8), i / (size.x + 8));
+        for (int list = 0; list < 2; list++) {
+            ivec2 mv = list == 0 ? mvs.xy : mvs.zw;
+            rough[list][at.y * WIDE + at.x] = bilinear(list, position - 4 + at, mv, limits[list]);
+        }
+    }
+    if (id < 25) sads[id] = 0;
+    barrier();
+    ivec2 wide = size + 4;
+    if (has(ALLOW_CENTER)) {
+        addSad(12, ivec2(0), wide, id);
+        barrier();
+        int center = sads[12] >> (bitDepth - 8);
+        if (center - (center >> 3) < wide.x * wide.y * 2) return;
+    }
+    for (int i = 0; i < 25; i++) {
+        if (i != 12) addSad(i, ivec2(i % 5, i / 5) - 2, wide, id);
+    }
+    barrier();
+    if (id == 0) {
+        int least = sads[12] >> (bitDepth - 8), best = 12;
+        least = has(ALLOW_CENTER) ? least - (least >> 3) : 0x7fffffff;
+        for (int i = 0; i < 25; i++) {
+            int sad = sads[i] >> (bitDepth - 8);
+            if (i != 12 && sad < least) {
+                least = sad;
+                best = i;
+            }
+        }
+        ivec2 offset = (ivec2(best % 5, best / 5) - 2) * 8;
+        refinedMvs = mvs + ivec4(offset, -offset);
+    }
+    barrier();
+}
+
+ivec2 flowDirections() {
+    int a = references[referenceIndex(0)].distance, b = references[referenceIndex(1)].distance;
+    if (a == 0 || b == 0) return ivec2(0);
+    // Only the ratio of the distances matters: 1:1, 1:2 or 2:1.
+    return ivec2(sign(a) * (abs(a) > abs(b) ? 2 : 1), sign(b) * (abs(a) < abs(b) ? 2 : 1));
+}
+
+int flowBlend(ivec2 d, int i) {
+    return round2Signed(d.x * clip(rough[0][i]) - d.y * clip(rough[1][i]), bitDepth - 8);
+}
+
+// The compute gradient process: the derivative along x or y, for a part of `size`.
+int gradient(ivec2 d, ivec2 at, ivec2 along, int k, int size) {
+    int i = at.y * WIDE + at.x, step_ = along.y * WIDE + along.x, last = size - 1;
+    int v = 42 * (flowBlend(d, i + step_ * (min(k + 1, last) - k))
+                     - flowBlend(d, i + step_ * (max(k - 1, 0) - k)))
+        - 5 * (flowBlend(d, i + step_ * (min(k + 2, last) - k))
+                     - flowBlend(d, i + step_ * (max(k - 2, 0) - k)));
+    return round2Signed(k == 0 || k == last ? 2 * v : v, 7);
+}
+
+int bits(int v) { return 1 + findMSB(max(abs(v), 1)); }
+
+// DIV_LUT with 8 bits
+int divLut(int i) { return ((1 << 17) / (128 + i) + 1) >> 1; }
+
+int flowDivide(int v, int inverse, int denominatorShift) {
+    int t = abs(v);
+    int reduce = max(findMSB(max(t, 1)) + findMSB(inverse) + 4 - 26, 0);
+    t = round2(t, reduce);
+    int shift = 3 + reduce - denominatorShift;
+    if (shift <= -31) {
+        t = round2(round2(t, min(-shift - 30, 30)) * inverse, 30);
+    } else if (shift >= 0) {
+        // Results are limited to 16 later.
+        t = min(t * inverse, 16) << min(shift, 5);
+    } else {
+        t = round2(t * inverse, -shift);
+    }
+    return v < 0 ? -t : t;
+}
+
+// The second part of section 7.13.3.12: the displacement along x and y.
+ivec2 solveFlow(int block) {
+    int uu = flowSums[block][0], vv = flowSums[block][1], uv = flowSums[block][2];
+    int uw = flowSums[block][3], vw = flowSums[block][4];
+    int most = max(max(bits(uu) + bits(vv), bits(vv) + bits(uw)),
+        max(max(bits(uv) + bits(vw), bits(uu) + bits(vw)), bits(uv) + bits(uw)));
+    int shift = max(most - 26 + 3, 0) >> 1;
+    uu = round2Signed(uu, shift);
+    vv = round2Signed(vv, shift);
+    uv = round2Signed(uv, shift);
+    uw = round2Signed(uw, shift);
+    vw = round2Signed(vw, shift);
+    int det = uu * vv - uv * uv;
+    if (det <= 0) return ivec2(0);
+    int inverse = 1, denominatorShift = 0;
+    if (det > 1) {
+        int n = findMSB(det), rest = det - (1 << n);
+        inverse = divLut(n > 7 ? round2(rest, n - 7) : rest << (7 - n));
+        denominatorShift = n + 9;
+    }
+    return ivec2(flowDivide(vv * uw - uv * vw, inverse, denominatorShift),
+        flowDivide(uu * vw - uv * uw, inverse, denominatorShift));
+}
+
+// The first part of the predict optflow block process, section 7.13.3.8, and the get
+// optflow based mv process. Sets flowMvs, flowDeltas and flowDone.
+void opticalFlow(int id, ivec2 position, ivec2 size, int n, ivec4 limits[2]) {
+    if (id == 0) {
+        flowDone = true;
+        sads[0] = 0;
+    }
+    if (id < 20) flowSums[id / 5][id % 5] = 0;
+    for (int i = id; i < size.x * size.y; i += 64) {
+        ivec2 at = ivec2(i % size.x, i / size.x);
+        for (int list = 0; list < 2; list++) {
+            ivec2 mv = list == 0 ? refinedMvs.xy : refinedMvs.zw;
+            rough[list][at.y * WIDE + at.x] = bilinear(list, position + at, mv, limits[list]);
+        }
+    }
+    barrier();
+    if (has(IN_TIP | BUILD_TIP)) {
+        int sum = 0;
+        for (int i = id; i < size.x * size.y; i += 64) {
+            int at = i / size.x * WIDE + i % size.x;
+            sum += abs(clip(rough[0][at]) - clip(rough[1][at]));
+        }
+        atomicAdd(sads[0], sum);
+        barrier();
+        if (sads[0] >> (bitDepth - 8) < flowThreshold) {
+            if (id == 0) flowDone = false;
+            barrier();
+            return;
+        }
+    }
+    ivec2 d = flowDirections();
+    if (d.x == 0) return;
+    ivec2 blocks = size / n;
+    for (int i = id; i < size.x * size.y; i += 64) {
+        ivec2 at = ivec2(i % size.x, i / size.x);
+        int j = at.y * WIDE + at.x;
+        int u = gradient(d, at, ivec2(1, 0), at.x, size.x);
+        int v = gradient(d, at, ivec2(0, 1), at.y, size.y);
+        int w = round2Signed(clip(rough[0][j]) - clip(rough[1][j]), bitDepth - 8);
+        int block = at.y / n * blocks.x + at.x / n;
+        atomicAdd(flowSums[block][0], u * u + 1);
+        atomicAdd(flowSums[block][1], v * v + 1);
+        atomicAdd(flowSums[block][2], u * v);
+        atomicAdd(flowSums[block][3], u * w);
+        atomicAdd(flowSums[block][4], v * w);
+    }
+    barrier();
+    // One invocation for each 4x4 block.
+    ivec2 cell = ivec2(id & 3, id >> 2);
+    if (id < 16 && all(lessThan(cell * 4, size))) {
+        ivec2 at = cell * 4 / n;
+        ivec2 flow = solveFlow(at.y * blocks.x + at.x);
+        ivec4 delta = clamp(ivec4(-flow * d.x, -flow * d.y), -16, 16);
+        const int LIMIT = 1 << 17;
+        flowMvs[id] = clamp(refinedMvs * 2 + delta, -LIMIT, LIMIT - 1);
+        flowDeltas[id] = delta;
+    }
+    barrier();
+}
+
+// ----- Prediction of a plane -----
+
+int plane, listCount, postRound, filter_;
+ivec2 ss, position, size;  // of the part in the plane
+ivec2 origin, originSize;  // of the area that moves as a whole
+// Whether to use flowMvs, and whether each block has its own limits.
+bool flow, ownLimits;
+ivec4 limits[2];
+// Blocks that are filtered on their own, and rows of filtered[] for each.
+ivec2 blockSize[2];
+int blockRows[2];
+
+bool isWarped(int list) { return has(WARP << list); }
+
+ivec2 motionOf(int list, ivec2 block) {
+    ivec4 mvs = refinedMvs;
+    if (flow) {
+        ivec2 cell = (block * blockSize[list]) << ss >> 2;
+        mvs = flowMvs[cell.y * 4 + cell.x];
+    }
+    return list == 0 ? mvs.xy : mvs.zw;
+}
+
+Track blockTrack(int list, ivec2 block) {
+    return track(list, plane, origin + block * blockSize[list], motionOf(list, block), flow);
+}
+
+int subpelFilter(int n) {
+    int index = n > 4 || filter_ == 3 ? filter_ : filter_ == 1 ? 5 : 4;
+    return SUBPEL_FILTERS + index * 128;
+}
+
+// Where a warp moves a position of the plane to: the whole part and 16 fractional bits.
+void warpTarget(Warp warp, ivec2 at, out ivec2 whole, out ivec2 fraction) {
+    at <<= ss;
+    int x = (warp.params[2] - 65536) * at.x + warp.params[3] * at.y + warp.params[0];
+    int y = warp.params[4] * at.x + (warp.params[5] - 65536) * at.y + warp.params[1];
+    ivec2 moved = at + (ivec2(x, y) >> 16);
+    whole = moved >> ss;
+    fraction = ((moved & ss) << 16 | ivec2(x, y) & 0xffff) >> ss;
+}
+
+int warpPhase(int v) { return WARPED_FILTERS + (round2(v, 10) + 192) * 8; }
+int extWarpPhase(int fraction) { return EXT_WARPED_FILTERS + round2(fraction, 10) * 6; }
+
+// Multiplies a position by a scale.
+void scaleTarget(int scale, inout int whole, inout int fraction) {
+    if (scale == UNSCALED) return;
+    int product = whole * scale;
+    int rest = (product & 0x3fff) << 2;
+    // Halves are rounded away from zero.
+    rest += int((uint(fraction) * uint(scale) + (whole < 0 ? 8191u : 8192u)) >> 14);
+    whole = (product >> 14) + (rest >> 16);
+    fraction = rest & 0xffff;
+}
+
+// The first position of a 4x4 block of the extended warp and its fraction.
+void extWarpStart(int list, Warp warp, ivec2 block, out ivec2 whole, out ivec2 fraction) {
+    warpTarget(warp, position + block * 4 + 2, whole, fraction);
+    whole -= 2;
+    ivec2 scale = references[referenceIndex(list)].scale;
+    scaleTarget(scale.x, whole.x, fraction.x);
+    scaleTarget(scale.y, whole.y, fraction.y);
+}
+
+ivec2 extWarpStep(int list) {
+    return ((references[referenceIndex(list)].scale + 8) >> 4) << 6;
+}
+
+ivec4 extWarpLimits(int list, Warp warp, ivec2 block) {
+    // They depend on the motion of 8x8 blocks.
+    ivec2 at = position + (block >> 1) * 8, blockSize_ = min(originSize, ivec2(8));
+    ivec2 center = (at + blockSize_ / 2) << ss;
+    int x = (warp.params[2] - 65536) * center.x + warp.params[3] * center.y + warp.params[0];
+    int y = warp.params[4] * center.x + (warp.params[5] - 65536) * center.y + warp.params[1];
+    const int LIMIT = (1 << 16) - 1;
+    ivec2 mv = clamp(ivec2(x, y) >> 13, -LIMIT, LIMIT);
+    mv = clamp(mv, warp.limits.xy, warp.limits.zw);
+    return around(track(list, plane, at, mv, false), blockSize_, wholePlane(list, plane), ivec2(3),
+        ivec2(4));
+}
+
+// The value for column `x` and row `row` of filtered[].
+int horizontal(int list, int x, int row) {
+    ivec2 block = ivec2(x / blockSize[list].x, row / blockRows[list]);
+    int j = x % blockSize[list].x, i = row % blockRows[list];
+    if (isWarped(list)) {
+        Warp warp = warps[part.warp + uint(list)];
+        ivec2 whole, fraction;
+        if (blockSize[list].x == 8) {
+            // The block warp process, section 7.13.3.19
+            warpTarget(warp, position + block * 8 + 4, whole, fraction);
+            int phase = fraction.x + warp.shear.x * (j - 4) + warp.shear.y * (i - 7);
+            return round2(filterRow(list, plane, whole + ivec2(j - 7, i - 7),
+                wholePlane(list, plane), warpPhase(phase), 8), 3);
+        }
+        // The extended block warp process, section 7.13.3.20
+        extWarpStart(list, warp, block, whole, fraction);
+        int p = fraction.x + extWarpStep(list).x * j;
+        ivec2 at = whole + ivec2((p >> 16) - 2, i - 2);
+        return round2(filterRow(list, plane, at, extWarpLimits(list, warp, block),
+            extWarpPhase(p & 0xffff), 6), 3);
+    }
+    Track t = blockTrack(list, block);
+    ivec2 offset = position - origin;
+    int p = t.start.x + t.step_.x * (offset.x + j);
+    int y = ((t.start.y + t.step_.y * offset.y) >> 10) + i - 3;
+    ivec4 readable = limits[list];
+    if (ownLimits) {
+        ivec2 mv = list == 0 ? refinedMvs.xy : refinedMvs.zw;
+        readable = areaOf(list, plane, origin + block * blockSize[list], blockSize[list], mv);
+    }
+    int n = flow ? blockSize[list].x : originSize.x;
+    int taps = subpelFilter(n) + (p >> 6 & 15) * 8;
+    return round2(filterRow(list, plane, ivec2((p >> 10) - 3, y), readable, taps, 8), 3);
+}
+
+int vertical(int list, ivec2 at) {
+    ivec2 block = at / blockSize[list], inside = at % blockSize[list];
+    int first = block.y * blockRows[list], taps, count = 8;
+    if (isWarped(list)) {
+        Warp warp = warps[part.warp + uint(list)];
+        ivec2 whole, fraction;
+        if (blockSize[list].x == 8) {
+            warpTarget(warp, position + block * 8 + 4, whole, fraction);
+            first += inside.y;
+            taps = warpPhase(
+                fraction.y + warp.shear.z * (inside.x - 4) + warp.shear.w * (inside.y - 4));
+        } else {
+            extWarpStart(list, warp, block, whole, fraction);
+            int p = fraction.y + extWarpStep(list).y * inside.y;
+            first += p >> 16;
+            taps = extWarpPhase(p & 0xffff);
+            count = 6;
+        }
+    } else {
+        Track t = blockTrack(list, block);
+        int start = t.start.y + t.step_.y * (position.y - origin.y);
+        int p = start + t.step_.y * inside.y;
+        first += (p >> 10) - (start >> 10);
+        taps = subpelFilter(flow ? blockSize[list].y : originSize.y) + (p >> 6 & 15) * 8;
+    }
+    int sum = 0;
+    for (int i = 0; i < count; i++) {
+        sum += tables[taps + i] * filtered[list][(first + i) * 16 + at.x];
+    }
+    return round2(sum, postRound);
+}
+
+// Whether the sample at `at` moves to a position inside the reference frame.
+int isInside(int list, ivec2 at) {
+    Track t = blockTrack(list, at / blockSize[list]);
+    ivec2 p = (t.start >> 10) + position - origin + at % blockSize[list];
+    ivec4 whole = wholePlane(list, plane);
+    return int(all(greaterThanEqual(p, ivec2(0))) && all(lessThanEqual(p, whole.zw)));
+}
+
+int maskAt(ivec2 at) {
+    int sum = 0;
+    for (int dy = 0; dy <= ss.y; dy++)
+        for (int dx = 0; dx <= ss.x; dx++)
+            sum += mask[((at.y << ss.y) + dy) * 16 + (at.x << ss.x) + dx];
+    return round2(sum, ss.x + ss.y);
+}
+
+int combined(ivec2 at, Wedge wedge) {
+    int first = vertical(0, at);
+    if (listCount == 1) return clip(first);
+    int second = vertical(1, at);
+    if (has(WEDGE | DIFFERENCE)) {
+        int weight;
+        if (has(WEDGE)) {
+            weight = wedgeWeight(wedge, position - origin + at, ss);
+            if (has(INVERSE)) weight = 64 - weight;
+        } else if (plane == 0) {
+            // The difference weight mask process, section 7.13.3.28
+            weight = min(38 + round2(abs(first - second), bitDepth - 8 + 4) / 16, 64);
+            if (has(INVERSE)) weight = 64 - weight;
+            mask[at.y * 16 + at.x] = weight;
+        } else {
+            weight = maskAt(at);
+        }
+        return clip(round2(weight * first + (64 - weight) * second, 10));
+    }
+    if (has(FAVOR_INSIDE)) {
+        int weight = 1 + isInside(0, at) - isInside(1, at);
+        return clip(round2(weight * first + (2 - weight) * second, 5));
+    }
+    return clip(round2(part.weight * first + (16 - part.weight) * second, 8));
+}
+
+void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
+    ss = plane > 0 ? subsampling : ivec2(0);
+    position = lumaPosition >> ss;
+    size = lumaSize >> ss;
+    origin = ivec2(part.areaPosition & 0xffffu, part.areaPosition >> 16) >> ss;
+    originSize = ivec2(part.areaSize & 0xffffu, part.areaSize >> 16) >> ss;
+    listCount = has(plane > 0 ? CHROMA_COMPOUND : COMPOUND) ? 2 : 1;
+    postRound = listCount == 2 ? 7 : 11;
+    bool tip = has(IN_TIP | BUILD_TIP);
+    filter_ = has(BUILD_TIP) || !has(IN_TIP | REFINE | FLOW) ? int(part.size >> 16 & 0xffu) : SHARP;
+
+    // See predict_refined() and predict_part() of the model.
+    bool limited = has(REFINE) ? has(SEARCH) || plane > 0 && has(FLOW)
+                               : has(LIMIT_CHROMA) && plane > 0;
+    ivec4 limitMvs = part.mvs;
+    flow = has(FLOW) && (plane > 0 || flowDone);
+    ivec2 ownSize = size;
+    ownLimits = false;
+    if (flow && !limited) {
+        if (plane > 0 && tip || has(BUILD_TIP) || has(IN_TIP) && has(REFINE)) {
+            limited = true;
+            limitMvs = refinedMvs;
+        }
+    }
+    if (flow && !(plane > 0 && tip)) {
+        int n = !tip && all(lessThanEqual(lumaSize, ivec2(8))) ? 4 : 8;
+        ownSize = max(ivec2(n) >> ss, ivec2(4));
+        ownLimits = !limited && (tip || plane > 0 || ownSize == ivec2(8));
+        origin = position;
+    }
+    for (int list = 0; list < 2; list++) {
+        blockSize[list] = ownSize;
+        blockRows[list] = ownSize.y + 7;
+        if (list >= listCount) continue;
+        ivec2 scale = references[referenceIndex(list)].scale;
+        bool scaled = scale != ivec2(UNSCALED);
+        if (isWarped(list)) {
+            bool shear = !scaled && all(greaterThanEqual(originSize, ivec2(8)))
+                && warps[part.warp + uint(list)].hasShear != 0;
+            blockSize[list] = ivec2(shear ? 8 : 4);
+            blockRows[list] = shear ? 15 : scaled ? 13 : 9;
+        } else {
+            if (scaled) {
+                blockRows[list] = (((ownSize.y - 1) * ((scale.y + 8) >> 4) + 1023) >> 10) + 8;
+            }
+            limits[list] = wholePlane(list, plane);
+            if (limited) {
+                ivec2 mv = list == 0 ? limitMvs.xy : limitMvs.zw;
+                limits[list] = areaOf(list, plane, position, size, mv);
+            }
+        }
+    }
+
+    for (int list = 0; list < listCount; list++) {
+        int rows = (size.y + blockSize[list].y - 1) / blockSize[list].y * blockRows[list];
+        for (int i = id; i < rows * size.x; i += 64) {
+            filtered[list][i / size.x * 16 + i % size.x] = horizontal(list, i % size.x, i / size.x);
+        }
+    }
+    barrier();
+    Wedge wedge;
+    if (has(WEDGE)) {
+        ivec2 blockSize_ = ivec2(part.areaSize & 0xffffu, part.areaSize >> 16);
+        wedge = findWedge(int(part.size >> 24), blockSize_);
+    }
+    for (int i = id; i < size.x * size.y / 2; i += 64) {
+        ivec2 at = ivec2(i % (size.x / 2) * 2, i / (size.x / 2));
+        int first = combined(at, wedge), second = combined(at + ivec2(1, 0), wedge);
+        ivec2 p = position + at;
+        int word = (planes[plane].offset + p.y * planes[plane].stride + p.x) >> 1;
+        samples[word] = uint(first | second << 16);
+    }
+    barrier();
+}
+
+void main() {
+    int id = int(gl_LocalInvocationID.x);
+    part = parts[firstPart + gl_WorkGroupID.x];
+    ivec2 lumaPosition = ivec2(part.position & 0xffffu, part.position >> 16);
+    ivec2 lumaSize = ivec2(part.size & 0xffu, part.size >> 8 & 0xffu);
+
+    if (id == 0) refinedMvs = part.mvs;
+    barrier();
+    if (has(LUMA)) {
+        ivec4 areas[2];
+        for (int list = 0; list < 2 && has(SEARCH | FLOW); list++) {
+            ivec2 mv = list == 0 ? part.mvs.xy : part.mvs.zw;
+            areas[list] = has(SEARCH) ? areaOf(list, 0, lumaPosition, lumaSize, mv)
+                                      : wholePlane(list, 0);
+        }
+        if (has(SEARCH)) search(id, lumaPosition, lumaSize, areas);
+        if (has(FLOW | STORE)) {
+            if (id < 16) {
+                flowMvs[id] = refinedMvs * 2;
+                flowDeltas[id] = ivec4(0);
+            }
+            barrier();
+        }
+        bool small = !has(IN_TIP | BUILD_TIP) && all(lessThanEqual(lumaSize, ivec2(8)));
+        if (has(FLOW)) opticalFlow(id, lumaPosition, lumaSize, small ? 4 : 8, areas);
+        if (has(STORE)) {
+            // For the motion field motion vector storage process, section 7.22
+            ivec2 grid = ivec2(planes[0].width, planes[0].height) >> 3;
+            ivec2 cell = ivec2(id & 1, id >> 1), at = (lumaPosition >> 3) + cell;
+            if (id < 4 && all(lessThan(cell * 8, lumaSize)) && all(lessThan(at, grid))) {
+                int i = cell.y * 8 + cell.x * 2;
+                ivec4 change = flowDeltas[i];
+                if (small) change += flowDeltas[1] + flowDeltas[4] + flowDeltas[5];
+                ivec4 mvs = refinedMvs
+                    + ivec4(round2Signed(change.xy, ivec2(small ? 3 : 1)),
+                        round2Signed(change.zw, ivec2(small ? 3 : 1)));
+                // Longer ones are not used.
+                uvec4 bits_ = uvec4(clamp(mvs, -32768, 32767)) & 0xffffu;
+                refined[at.y * grid.x + at.x] = bits_.yw | bits_.xz << 16;
+            }
+        }
+        plane = 0;
+        predictPlane(id, lumaPosition, lumaSize);
+    }
+    if (has(CHROMA)) {
+        for (plane = 1; plane < planeCount; plane++) predictPlane(id, lumaPosition, lumaSize);
+    }
+}

@@ -4,11 +4,11 @@
 //! are the bit-exact model for the GPU decoder.
 #![forbid(unsafe_code)]
 
-mod filters;
+pub mod filters;
 mod inter;
 pub mod recon;
 
-pub use inter::{SubPu, SubPus};
+pub use inter::{plan, SubPu, SubPus};
 
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;
@@ -66,6 +66,16 @@ pub fn write_raw(
     }
 }
 
+/// Derives the motion vectors of a frame. `refs` are the reference frames in the order
+/// of `ref_frame_idx`.
+pub fn motion<P>(frame: &CodedFrame, refs: &[Option<Reference<P>>]) -> Result<FrameMotion> {
+    if refs.iter().any(Option::is_none) {
+        return Err(Error::Invalid("missing reference frame"));
+    }
+    let saved: Vec<_> = refs.iter().map(|r| r.as_ref().map(|r| &*r.motion)).collect();
+    derive_motion(frame, &saved)
+}
+
 /// Predicts and filters a frame. `inspect` is called with the planes after each stage.
 /// `refs` are the reference frames in the order of `ref_frame_idx`.
 pub fn reconstruct(
@@ -73,11 +83,7 @@ pub fn reconstruct(
     refs: &[Option<Reference>],
     inspect: &mut dyn FnMut(Stage, &[Plane]),
 ) -> Result<Reference> {
-    if refs.iter().any(Option::is_none) {
-        return Err(Error::Invalid("missing reference frame"));
-    }
-    let saved: Vec<_> = refs.iter().map(|r| r.as_ref().map(|r| &*r.motion)).collect();
-    let motion = derive_motion(frame, &saved)?;
+    let motion = motion(frame, refs)?;
     let pictures: Vec<_> = refs.iter().map(|r| r.as_ref().map(|r| r.picture.clone())).collect();
     let (planes, saved, sub_pus) = recon::reconstruct(frame, &motion, &pictures);
     inspect(Stage::Reconstruction, &planes);
@@ -112,19 +118,72 @@ pub fn filter(
     }
 }
 
-/// What later frames need of a decoded frame.
-#[derive(Clone, Debug)]
-pub struct Reference {
-    pub picture: Arc<Frame>,
+/// What later frames need of a decoded frame. `P` is the type of pictures.
+#[derive(Debug)]
+pub struct Reference<P = Frame> {
+    pub picture: Arc<P>,
     pub motion: Arc<SavedMotion>,
+}
+
+impl<P> Clone for Reference<P> {
+    fn clone(&self) -> Self {
+        Self { picture: self.picture.clone(), motion: self.motion.clone() }
+    }
+}
+
+/// Splits a stream into frames, and keeps decoded frames as long as they are needed.
+pub struct FrameStore<P> {
+    parser: StreamParser,
+    /// Decoded frames that are still referenced, by their id.
+    frames: HashMap<u64, Reference<P>>,
+}
+
+impl<P> Default for FrameStore<P> {
+    fn default() -> Self {
+        Self { parser: StreamParser::default(), frames: HashMap::new() }
+    }
+}
+
+impl<P> FrameStore<P> {
+    /// Reads one OBU, or what is left at the end of the stream. `decode` is called for
+    /// each frame with its references in the order of `ref_frame_idx`. Returns the
+    /// pictures that can be shown now.
+    pub fn decode<E: From<Error>>(
+        &mut self,
+        obu: Option<&Obu>,
+        mut decode: impl FnMut(
+            &CodedFrame,
+            &[Option<Reference<P>>],
+        ) -> std::result::Result<Reference<P>, E>,
+    ) -> std::result::Result<Vec<Arc<P>>, E> {
+        let events = match obu {
+            Some(obu) => self.parser.parse(obu)?,
+            None => self.parser.finish(),
+        };
+        let mut shown = Vec::new();
+        for event in events {
+            match event {
+                Event::Decode(frame) => {
+                    let count = frame.header.inter.as_ref().map_or(0, InterHeader::num_refs);
+                    let get = |i| self.frames.get(&frame.reference(i)?.id).cloned();
+                    let refs: Vec<_> = (0..count).map(get).collect();
+                    self.frames.insert(frame.id, decode(&frame, &refs)?);
+                }
+                Event::Show(id) => {
+                    shown.extend(self.frames.get(&id).map(|f| f.picture.clone()));
+                }
+            }
+        }
+        let refs = self.parser.refs();
+        self.frames.retain(|id, _| refs.iter().flatten().any(|r| r.id == *id));
+        Ok(shown)
+    }
 }
 
 /// Decodes a stream to frames in output order.
 #[derive(Default)]
 pub struct Decoder {
-    parser: StreamParser,
-    /// Decoded frames that are still referenced, by their id.
-    frames: HashMap<u64, Reference>,
+    store: FrameStore<Frame>,
 }
 
 impl Decoder {
@@ -139,39 +198,13 @@ impl Decoder {
         obu: &Obu,
         inspect: &mut dyn FnMut(&CodedFrame, Stage, &[Plane]),
     ) -> Result<Vec<Arc<Frame>>> {
-        let events = self.parser.parse(obu)?;
-        self.handle(events, inspect)
+        self.store.decode(Some(obu), |frame, refs| {
+            reconstruct(frame, refs, &mut |stage, planes| inspect(frame, stage, planes))
+        })
     }
 
     /// The remaining frames at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Arc<Frame>>> {
-        let events = self.parser.finish();
-        self.handle(events, &mut |_, _, _| ())
-    }
-
-    fn handle(
-        &mut self,
-        events: Vec<Event>,
-        inspect: &mut dyn FnMut(&CodedFrame, Stage, &[Plane]),
-    ) -> Result<Vec<Arc<Frame>>> {
-        let mut shown = Vec::new();
-        for event in events {
-            match event {
-                Event::Decode(frame) => {
-                    let mut inspect = |stage, planes: &[Plane]| inspect(&frame, stage, planes);
-                    let count = frame.header.inter.as_ref().map_or(0, InterHeader::num_refs);
-                    let get = |i| self.frames.get(&frame.reference(i)?.id).cloned();
-                    let refs: Vec<_> = (0..count).map(get).collect();
-                    let decoded = reconstruct(&frame, &refs, &mut inspect)?;
-                    self.frames.insert(frame.id, decoded);
-                }
-                Event::Show(id) => {
-                    shown.extend(self.frames.get(&id).map(|f| f.picture.clone()));
-                }
-            }
-        }
-        let refs = self.parser.refs();
-        self.frames.retain(|id, _| refs.iter().flatten().any(|r| r.id == *id));
-        Ok(shown)
+        self.store.decode(None, |frame, refs| reconstruct(frame, refs, &mut |_, _| ()))
     }
 }

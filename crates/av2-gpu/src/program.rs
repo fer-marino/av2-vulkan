@@ -1,6 +1,6 @@
 use crate::{Context, Result};
 use ash::vk;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// Compute shaders that share storage buffers and push constants. Buffer `i` has
 /// binding `i`. All shaders have the entry point `main`.
@@ -126,6 +126,19 @@ impl Program {
         let offset = at as u32 * 4;
         unsafe {
             self.context.device.cmd_push_constants(commands, self.layout, stage, offset, &bytes);
+        }
+    }
+
+    /// Runs one workgroup for each item of a range. The shader adds the first push
+    /// constant to the index of the workgroup.
+    pub fn dispatch_range(&self, commands: vk::CommandBuffer, items: Range<usize>) {
+        let max_groups = self.context.limits.max_compute_work_group_count[0] as usize;
+        let mut first = items.start;
+        while first < items.end {
+            let groups = (items.end - first).min(max_groups);
+            self.push(commands, 0, &[first as i32]);
+            self.dispatch(commands, (groups, 1));
+            first += groups;
         }
     }
 

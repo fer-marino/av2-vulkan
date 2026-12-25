@@ -4,15 +4,18 @@
 //! vendor specific. The device is chosen by type, or by name with `AV2_GPU`.
 
 mod context;
+mod decoder;
 mod filters;
 mod frame;
+mod inter;
 mod predict;
 mod program;
 mod transform;
 
 pub use context::{Buffer, Context, Error, MemoryUse};
+pub use decoder::Decoder;
 pub use filters::{FilterPass, FilterTimes};
-pub use frame::{FramePass, FrameTimes};
+pub use frame::{FramePass, FrameTimes, Picture};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 use av2_dsp::plane::Plane;
@@ -40,5 +43,10 @@ impl PlaneLayout {
             Self { width, height, stride, offset: offset - len, len }
         };
         planes.iter().map(layout).collect()
+    }
+
+    /// `Plane` in the prediction shaders.
+    fn words(&self) -> [i32; 4] {
+        [self.width, self.height, self.stride, self.offset].map(|v| v as i32)
     }
 }

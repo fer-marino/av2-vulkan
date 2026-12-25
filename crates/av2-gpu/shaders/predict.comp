@@ -1,8 +1,13 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Intra prediction and reconstruction, AV2 specification sections 7.13 and
 // 7.14. A workgroup handles one transform block: it predicts the block from its
-// neighbours and adds the residual. The blocks of a dispatch do not depend on
-// each other. Only core Vulkan 1.3 compute features are used.
+// neighbours and adds the residual. For inter blocks, whose prediction is already in
+// the frame, it changes the prediction or adds the residual. The blocks of a dispatch
+// do not depend on each other. Requires buffer device addresses, which are part of
+// Vulkan 1.3.
+#include "references.glsl"
+#include "wedge.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -17,8 +22,20 @@ struct Block {
     uint superblockTop;
     uint tileRight, tileBottom;
     uint rawResidual;  // first value in raw[] if it is used
+    // PALETTE: position in maps[] and distance of rows. BAWP: index in bawps[].
+    // INTERINTRA: interintra_mode, or WedgeIndex | WEDGE | WedgeSign << 17; and the
+    // size of the block in luma samples, width | height << 16.
     uint map, mapStride;
     uint colors[4];
+};
+// How to find the block adaptive weights. Pairs are for luma and the plane of the block.
+struct Bawp {
+    ivec2 at[2];         // position of the block
+    ivec2 reference[2];  // position of its prediction in the reference
+    ivec2 size[2];
+    int scale;           // zero to derive it
+    int referenceIndex;
+    int haveAbove, haveLeft;
 };
 struct Plane {
     int width, height, stride, offset;
@@ -31,6 +48,9 @@ layout(std430, binding = 2) readonly buffer Residuals { uint residuals[]; };
 layout(std430, binding = 3) readonly buffer RawResiduals { int raw[]; };
 layout(std430, binding = 4) readonly buffer ColorMaps { uint maps[]; };
 layout(std430, binding = 5) readonly buffer Tables { int tables[]; };
+
+layout(std430, binding = 6) readonly buffer Bawps { Bawp bawps[]; };
+layout(std430, binding = 7) readonly buffer References { Reference references[]; };
 
 layout(push_constant) uniform Push {
     uint firstBlock;
@@ -45,10 +65,12 @@ layout(push_constant) uniform Push {
 const int DERIVATIVES = 0;
 const int INTERPOLATION = DERIVATIVES + 90;
 const int DIP_WEIGHTS = INTERPOLATION + 32 * 4;
+const int INTERINTRA_WEIGHTS = DIP_WEIGHTS + DIP_MODES * 64 * 11;
 
 // Kinds of prediction.
 const uint DC = 0, PAETH = 1, SMOOTH = 2, SMOOTH_V = 3, SMOOTH_H = 4, DIRECTIONAL = 5, DIP = 6,
-           PALETTE = 7, CFL_EXPLICIT = 8, CFL_DERIVED = 9, CFL_MULTI = 10;
+           PALETTE = 7, CFL_EXPLICIT = 8, CFL_DERIVED = 9, CFL_MULTI = 10,
+           INTER = 11, BAWP = 12;
 // Bits of Block.info after log2 of width and height (3 bits each), the plane
 // (2 bits) and the kind (4 bits).
 const uint HAVE_ABOVE = 1u << 12, HAVE_LEFT = 1u << 13;
@@ -57,6 +79,8 @@ const uint IBP = 1u << 16;       // DC and directional
 const uint CORNER = 1u << 17;    // filter the corner
 const uint SECOND = 1u << 18;    // average with the prediction from the nearest line
 const uint TRANSPOSE = 1u << 19; // DIP
+const uint INTERINTRA = 1u << 20;
+const uint WEDGE = 1u << 16;     // in Block.map
 
 Block block;
 Plane plane;
@@ -498,7 +522,88 @@ int paletteSample(int x, int y) {
     return int(block.colors[index >> 1] >> ((index & 1u) * 16u) & 0xffffu);
 }
 
+// ----- Changes of inter prediction -----
+
+int bawpAlpha, bawpBeta;
+
+// The product of values that are not negative, divided by a power of two.
+int mulShift(int a, int b, int shift) {
+    uint high, low;
+    umulExtended(uint(a), uint(b), high, low);
+    return int(shift == 0 ? low : high << (32 - shift) | low >> shift);
+}
+
+// The first part of section 7.13.3.25; `alpha` is zero to derive it. Set 0 is luma.
+void bawpModel(Bawp bawp, int set, inout int alpha, out int beta) {
+    int index = set == 0 ? 0 : planeIndex;
+    ivec2 at = bawp.at[set], end = ivec2(planes[index].width, planes[index].height) - at;
+    ivec2 size = min(min(bawp.size[set], end), ivec2(index == 0 ? 16 : 8));
+    if (size.x == 12) size.x = 8;
+    if (size.y == 12) size.y = 8;
+    ivec2 count = size * ivec2(bawp.haveAbove, bawp.haveLeft);
+    if (count.x > 0 && count.y > 0) {
+        int least = min(size.x, size.y);
+        count = least == 16 ? ivec2(16)
+            : least > 4 ? ivec2(8)
+            : max(size.x, size.y) < 16 ? ivec2(4)
+            : size.x == 16 ? ivec2(16, 0) : ivec2(0, 16);
+    }
+    ReferencePlane plane_ = references[bawp.referenceIndex].planes[index];
+    Picture picture = Picture(references[bawp.referenceIndex].address);
+    int n = count.x + count.y;
+    int sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+    for (int side = 0; side < 2; side++) {
+        if (count[side] == 0) continue;
+        int step_ = size[side] / count[side];
+        for (int i = step_ >> 1; i < size[side]; i += step_) {
+            ivec2 d = side == 0 ? ivec2(i, -1) : ivec2(-1, i);
+            ivec2 p = clamp(bawp.reference[set] + d, ivec2(0),
+                ivec2(plane_.width, plane_.height) - 1);
+            int j = plane_.offset + p.y * plane_.stride + p.x;
+            int x = int(picture.words[j >> 1] >> ((j & 1) * 16) & 0xffffu);
+            int y = sampleAt(index, at.x + d.x, at.y + d.y);
+            sumX += x; sumY += y; sumXY += x * y; sumXX += x * x;
+        }
+    }
+    if (n == 0) {
+        if (alpha == 0) alpha = 256;
+        beta = -128;
+        return;
+    }
+    // The number of samples is a power of two.
+    int log2 = findMSB(n);
+    if (alpha == 0) {
+        int covariance = sumXY - mulShift(sumX, sumY, log2);
+        int variance = sumXX - mulShift(sumX, sumX, log2);
+        if (covariance != 0 && variance > 0) alpha = resolveDivision(covariance, variance, 8);
+        if (alpha == 0) alpha = 256;
+    }
+    beta = ((sumY << 8) - sumX * alpha) / n;
+}
+
+// The combination of inter prediction with a value from intra prediction.
+int blendIntra(int intra, int x, int y) {
+    int weight = 32;
+    uint mode = block.map;
+    if ((mode & WEDGE) != 0u) {
+        ivec2 size = ivec2(block.mapStride & 0xffffu, block.mapStride >> 16);
+        ivec2 ss = planeIndex > 0 ? ivec2(ssX, ssY) : ivec2(0);
+        // The weight of the sample is not the mean of rounded weights, so do not
+        // invert it for the other sign before that.
+        weight = wedgeWeight(findWedge(int(mode & 0xffu), size), ivec2(x, y), ss);
+        if ((mode >> 17 & 1u) != 0u) weight = 64 - weight;
+    } else if (mode != 0u) {
+        int at = mode == 1u ? y : mode == 2u ? x : min(x, y);
+        weight = tables[INTERINTRA_WEIGHTS + at * (128 / max(w, h))];
+    }
+    return round2(weight * intra + (64 - weight) * near(x0 + x, y0 + y), 6);
+}
+
 int predictSample(int x, int y) {
+    if (kind == INTER) return near(x0 + x, y0 + y);
+    if (kind == BAWP) {
+        return clamp((near(x0 + x, y0 + y) * bawpAlpha + bawpBeta) >> 8, 0, maxSample());
+    }
     if (kind == DC) return dcSample(x, y);
     if (kind == DIRECTIONAL) return directionalSample(x, y);
     if (kind == PAETH) return paethSample(x, y);
@@ -542,7 +647,7 @@ void main() {
     if (kind == CFL_MULTI) setReference();
 
     // 1. Edges
-    if (kind != PALETTE && kind != CFL_MULTI) {
+    if (kind < INTER && kind != PALETTE && kind != CFL_MULTI) {
         for (int i = int(id) - 4; i < w + h + 8; i += 64) {
             for (int side = 0; side < 2; side++) {
                 if (i < -1 - line) continue;
@@ -610,11 +715,24 @@ void main() {
     }
     barrier();
 
+    if (kind == BAWP) {
+        Bawp bawp = bawps[block.map];
+        bawpAlpha = bawp.scale;
+        bawpModel(bawp, 0, bawpAlpha, bawpBeta);
+        if (planeIndex > 0) bawpModel(bawp, 1, bawpAlpha, bawpBeta);
+        // The samples around the block do not change, but those in it do.
+    }
+
     // 3. Samples, in pairs
     for (int item = int(id); item < w * h / 2; item += 64) {
         int x = item % (w / 2) * 2, y = item / (w / 2);
-        int first = predictSample(x, y) + residualAt(x, y);
-        int second = predictSample(x + 1, y) + residualAt(x + 1, y);
+        int first = predictSample(x, y), second = predictSample(x + 1, y);
+        if (has(INTERINTRA)) {
+            first = blendIntra(first, x, y);
+            second = blendIntra(second, x + 1, y);
+        }
+        first += residualAt(x, y);
+        second += residualAt(x + 1, y);
         int at = plane.offset + (y0 + y) * plane.stride + x0 + x;
         samples[at >> 1] =
             uint(clamp(first, 0, maxSample()) | clamp(second, 0, maxSample()) << 16);

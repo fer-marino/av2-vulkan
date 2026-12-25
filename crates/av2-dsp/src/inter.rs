@@ -505,26 +505,27 @@ pub mod interintra {
     pub const SMOOTH: u8 = 3;
 }
 
+/// Ii_Weights_1d
+#[rustfmt::skip]
+pub const INTERINTRA_WEIGHTS: [u8; 128] = [
+    60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32,
+    31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16,
+    16, 15, 15, 14, 14, 13, 13, 12, 12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8,
+    8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4,
+    4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
 /// The intra mode variant mask process, section 7.13.3.29.
 pub fn interintra_mask((w, h): (usize, usize), mode: u8) -> Vec<u8> {
-    /// Ii_Weights_1d
-    #[rustfmt::skip]
-    const WEIGHTS: [u8; 128] = [
-        60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32,
-        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16,
-        16, 15, 15, 14, 14, 13, 13, 12, 12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8,
-        8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4,
-        4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2,
-        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    ];
     let scale = 128 / w.max(h);
     let mut mask = Vec::with_capacity(w * h);
     for i in 0..h {
         mask.extend((0..w).map(|j| match mode {
-            interintra::V => WEIGHTS[i * scale],
-            interintra::H => WEIGHTS[j * scale],
-            interintra::SMOOTH => WEIGHTS[i.min(j) * scale],
+            interintra::V => INTERINTRA_WEIGHTS[i * scale],
+            interintra::H => INTERINTRA_WEIGHTS[j * scale],
+            interintra::SMOOTH => INTERINTRA_WEIGHTS[i.min(j) * scale],
             _ => 32,
         }));
     }

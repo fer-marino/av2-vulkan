@@ -24,6 +24,14 @@ pub enum Error {
     /// The size of a request exceeds a limit of the device.
     Limit(&'static str),
     Vulkan(vk::Result),
+    /// The stream is damaged or uses something that is not supported.
+    Stream(av2_bitstream::Error),
+}
+
+impl From<av2_bitstream::Error> for Error {
+    fn from(e: av2_bitstream::Error) -> Self {
+        Self::Stream(e)
+    }
 }
 
 impl From<vk::Result> for Error {
@@ -45,6 +53,7 @@ impl std::fmt::Display for Error {
             Self::NoMemoryType => f.write_str("no suitable Vulkan memory type"),
             Self::Limit(what) => write!(f, "device limit exceeded: {what}"),
             Self::Vulkan(e) => write!(f, "Vulkan error: {e}"),
+            Self::Stream(e) => write!(f, "{e}"),
         }
     }
 }
@@ -117,10 +126,14 @@ impl Context {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        // Every Vulkan 1.3 device has this feature, but it must be enabled.
+        // Every Vulkan 1.3 device has these features, but they must be enabled.
         let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-        let device_info =
-            vk::DeviceCreateInfo::default().queue_create_infos(&queues).push_next(&mut features);
+        let mut addresses =
+            vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut features)
+            .push_next(&mut addresses);
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
             Ok(device) => device,
             Err(e) => {
@@ -391,7 +404,8 @@ impl<T: Copy> Buffer<T> {
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let raw = unsafe { device.create_buffer(&info, None)? };
@@ -414,7 +428,10 @@ impl<T: Copy> Buffer<T> {
             }) else {
                 continue;
             };
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let info = vk::MemoryAllocateInfo::default()
+                .push_next(&mut flags)
                 .allocation_size(needs.size)
                 .memory_type_index(index as u32);
             let allocated = unsafe { device.allocate_memory(&info, None) };
@@ -464,6 +481,12 @@ impl<T: Copy> Buffer<T> {
             *slot = Some(Self::new(context, capacity, memory_use)?);
         }
         Ok(slot.as_mut().expect("filled above"))
+    }
+
+    /// The address for shaders that do not use a descriptor.
+    pub(crate) fn address(&self) -> u64 {
+        let info = vk::BufferDeviceAddressInfo::default().buffer(self.raw);
+        unsafe { self.context.device.get_buffer_device_address(&info) }
     }
 
     /// Copies `data` to the buffer, starting at element `at`.

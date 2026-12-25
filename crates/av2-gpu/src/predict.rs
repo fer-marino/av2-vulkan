@@ -1,4 +1,4 @@
-//! Intra prediction, which also adds the residuals.
+//! Prediction from neighboring blocks, and the sum with the residuals.
 use crate::{
     context::{barrier, SHADER_ACCESS},
     program::{shader, Program},
@@ -7,9 +7,13 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::recon::{Reconstruction, Residual, Step};
+use av2_decoder::{
+    plan::{Blend, BlendStep},
+    recon::{Reconstruction, Residual, Step},
+};
 use av2_dsp::{
     cfl::{self, Alpha},
+    inter::{BawpSite, INTERINTRA_WEIGHTS},
     intra::{DirectionalSetup, Prediction, Site, DR_INTERP_FILTER},
     tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE},
 };
@@ -34,6 +38,19 @@ struct Block {
     colors: [u32; 4],
 }
 
+/// Mirrors `Bawp` in shaders/predict.comp. Pairs are for luma and the plane of the block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Bawp {
+    at: [[i32; 2]; 2],
+    reference: [[i32; 2]; 2],
+    size: [[i32; 2]; 2],
+    scale: i32,
+    reference_index: i32,
+    have_above: i32,
+    have_left: i32,
+}
+
 // Kinds of prediction and flags in Block::info, as in the shader.
 const DC: u32 = 0;
 const PAETH: u32 = 1;
@@ -46,6 +63,8 @@ const PALETTE: u32 = 7;
 const CFL_EXPLICIT: u32 = 8;
 const CFL_DERIVED: u32 = 9;
 const CFL_MULTI: u32 = 10;
+const INTER: u32 = 11;
+const BAWP: u32 = 12;
 const HAVE_ABOVE: u32 = 1 << 12;
 const HAVE_LEFT: u32 = 1 << 13;
 const RESIDUAL: u32 = 1 << 14;
@@ -54,17 +73,28 @@ const IBP: u32 = 1 << 16;
 const CORNER: u32 = 1 << 17;
 const SECOND: u32 = 1 << 18;
 const TRANSPOSE: u32 = 1 << 19;
+const INTERINTRA: u32 = 1 << 20;
 
 /// The tables of the shader, in the order of its constants.
 fn table_data() -> Vec<i32> {
     let mut data: Vec<i32> = DR_INTRA_DERIVATIVE.iter().map(|&v| v.into()).collect();
     data.extend(DR_INTERP_FILTER.as_flattened());
     data.extend(DIP_WEIGHTS.as_flattened().as_flattened().iter().map(|&v| i32::from(v)));
+    data.extend(INTERINTRA_WEIGHTS.map(i32::from));
     data
 }
 
 impl Block {
-    fn new(tx: &TxBlock, site: &Site, step: &Step, plane: &PlaneLayout) -> Self {
+    /// A block whose prediction is complete, or `kind` completes it.
+    fn inter(kind: u32, plane: u8, (x, y): (usize, usize), (w, h): (usize, usize)) -> Self {
+        Self {
+            position: x as u32 | (y as u32) << 16,
+            info: w.ilog2() | h.ilog2() << 3 | u32::from(plane) << 6 | kind << 8,
+            ..Self::default()
+        }
+    }
+
+    fn new(plane_index: u8, site: &Site, step: &Step, plane: &PlaneLayout) -> Self {
         let mut block = Self {
             position: site.x as u32 | (site.y as u32) << 16,
             beyond: site.above_right as u32 | (site.below_left as u32) << 16,
@@ -127,8 +157,8 @@ impl Block {
         };
         flags |= if site.have_above { HAVE_ABOVE } else { 0 };
         flags |= if site.have_left { HAVE_LEFT } else { 0 };
-        let (log2_w, log2_h) = tx.size.log2_dims();
-        block.info = log2_w | log2_h << 3 | u32::from(tx.plane) << 6 | kind << 8 | flags;
+        let (log2_w, log2_h) = (site.w.ilog2(), site.h.ilog2());
+        block.info = log2_w | log2_h << 3 | u32::from(plane_index) << 6 | kind << 8 | flags;
         block
     }
 }
@@ -170,19 +200,17 @@ impl Levels {
             .unwrap_or(0)
     }
 
-    /// Returns the level of the next block in decoding order.
-    fn add(&mut self, plane: usize, site: &Site, step: &Step) -> u32 {
+    /// The highest level around a block, and for steps that use luma also in the luma
+    /// block at the same position.
+    fn around(&self, plane: usize, site: &Site, uses_luma: bool) -> u32 {
         let (x, y, w, h) = (site.x / 4, site.y / 4, site.w / 4, site.h / 4);
         let (right, below) = (site.above_right / 4, site.below_left / 4);
         let (above, left) = (usize::from(site.have_above), usize::from(site.have_left));
-        let mut level = 0;
-        if !matches!(step, Step::Palette { .. }) {
-            // The row above with both corners, then the column to the left.
-            level = self
-                .highest(plane, (x - left, y - above), (left + w + right, above))
-                .max(self.highest(plane, (x - left, y), (left, h + below)));
-        }
-        if matches!(step, Step::Cfl { .. } | Step::CflMulti { .. }) {
+        // The row above with both corners, then the column to the left.
+        let mut level = self
+            .highest(plane, (x - left, y - above), (left + w + right, above))
+            .max(self.highest(plane, (x - left, y), (left, h + below)));
+        if uses_luma {
             // The same area of luma with the block itself. The filters reach one
             // sample further than two chroma samples, so up to two units.
             let (sx, sy) = (|v: usize| v << self.ss.0, |v: usize| v << self.ss.1);
@@ -193,7 +221,19 @@ impl Levels {
                 .max(self.highest(0, (x0, sy(y)), (2 * left, sy(h + below) + 1)))
                 .max(self.highest(0, (sx(x), sy(y)), (sx(w), sy(h))));
         }
-        level += 1;
+        level
+    }
+
+    /// Returns the level of a block that follows the level `after`.
+    fn add(
+        &mut self,
+        plane: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+        after: u32,
+    ) -> u32 {
+        let (x, y, w, h) = (x / 4, y / 4, w / 4, h / 4);
+        let level = after.max(self.highest(plane, (x, y), (w, h))) + 1;
         for row in y..y + h {
             let start = row * self.stride[plane] + x;
             self.units[plane][start..start + w].fill(level);
@@ -204,13 +244,80 @@ impl Levels {
 
 const PUSH_WORDS: usize = 18;
 
-/// Predicts all blocks of an intra frame.
+/// The blocks of a frame with their level, less one.
+#[derive(Default)]
+struct Blocks {
+    blocks: Vec<(usize, Block)>,
+    bawps: Vec<Bawp>,
+}
+
+impl Blocks {
+    fn push(&mut self, level: u32, block: Block) {
+        self.blocks.push((level as usize - 1, block));
+    }
+
+    /// Adds the steps that finish the prediction of an inter block.
+    fn push_blend(&mut self, levels: &mut Levels, step: &BlendStep, layout: &PlaneLayout) {
+        let plane = usize::from(step.plane);
+        match step.blend {
+            Blend::Intra { site, prediction, mode, wedge, size } => {
+                let mut block = Block::new(step.plane, &site, &Step::Intra(prediction), layout);
+                block.info |= INTERINTRA;
+                block.map = mode.into();
+                if let Some((index, sign)) = wedge {
+                    block.map = 1 << 16 | u32::from(sign) << 17 | u32::from(index);
+                }
+                block.map_stride = size.0 as u32 | (size.1 as u32) << 16;
+                let after = levels.around(plane, &site, false);
+                self.push(levels.add(plane, (site.x, site.y), (site.w, site.h), after), block);
+            }
+            Blend::Bawp { luma, site, scale, reference } => {
+                let BawpSite { at: (x, y), size: (w, h), have_above, have_left, .. } = site;
+                let pair = |(a, b): (usize, usize)| [a as i32, b as i32];
+                let index = self.bawps.len() as u32;
+                self.bawps.push(Bawp {
+                    at: [pair(luma.at), pair(site.at)],
+                    reference: [luma.reference, site.reference].map(Into::into),
+                    size: [pair(luma.size), pair(site.size)],
+                    scale: scale.unwrap_or(0),
+                    reference_index: reference.into(),
+                    have_above: have_above.into(),
+                    have_left: have_left.into(),
+                });
+                let neighbors = Site {
+                    x,
+                    y,
+                    w,
+                    h,
+                    have_above,
+                    have_left,
+                    above_right: 0,
+                    below_left: 0,
+                    bit_depth: 0,
+                };
+                let after = levels.around(plane, &neighbors, plane > 0);
+                // Each workgroup handles up to 64x64 samples.
+                for y in (y..(y + h).min(layout.height)).step_by(64) {
+                    for x in (x..(x + w).min(layout.width)).step_by(64) {
+                        let size = (w.min(64), h.min(64));
+                        let mut block = Block::inter(BAWP, step.plane, (x, y), size);
+                        block.map = index;
+                        self.push(levels.add(plane, (x, y), size, after), block);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Predicts all blocks of a frame that need their neighbors, and adds all residuals.
 pub(crate) struct PredictPass {
     context: Arc<Context>,
     program: Program,
     tables: Buffer<i32>,
     // Kept between frames, because allocating is slow.
     blocks: Option<Buffer<Block>>,
+    bawps: Option<Buffer<Bawp>>,
     raw_residuals: Option<Buffer<i32>>,
     color_maps: Option<Buffer<u8>>,
     /// Number of blocks of each level.
@@ -229,9 +336,10 @@ impl PredictPass {
         }
         Ok(Self {
             context: context.clone(),
-            program: Program::new(context, 6, PUSH_WORDS * 4, &[shader!("predict")])?,
+            program: Program::new(context, 8, PUSH_WORDS * 4, &[shader!("predict")])?,
             tables: Buffer::from_slice(context, &table_data())?,
             blocks: None,
+            bawps: None,
             raw_residuals: None,
             color_maps: None,
             levels: Vec::new(),
@@ -240,12 +348,13 @@ impl PredictPass {
     }
 
     /// Uploads the input of a frame except for the residuals that need an inverse
-    /// transform. These are returned.
+    /// transform. These are returned. `blends` are steps of inter blocks.
     pub fn prepare(
         &mut self,
         seq: &SequenceHeader,
         h: &FrameHeader,
         parsed: &ParsedFrame,
+        blends: &[BlendStep],
         layouts: &[PlaneLayout],
     ) -> Result<TransformBatch> {
         let reconstruction = Reconstruction::new(seq, h, parsed);
@@ -253,12 +362,30 @@ impl PredictPass {
         let mut transforms = TransformBatch::default();
         let mut raw = Vec::new();
         let mut levels = Levels::new(layouts, ss);
-        let mut blocks = Vec::with_capacity(parsed.tx_blocks.len());
-        self.levels.clear();
+        let mut blocks = Blocks::default();
+        blocks.blocks.reserve(parsed.tx_blocks.len() + blends.len());
+        let mut blends = blends.iter().peekable();
         for tx in &parsed.tx_blocks {
             let layout = &layouts[usize::from(tx.plane)];
-            let (site, step) = (reconstruction.site(tx), reconstruction.step(tx));
-            let mut block = Block::new(tx, &site, &step, layout);
+            while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+                blocks.push_blend(&mut levels, step, &layouts[usize::from(step.plane)]);
+            }
+            let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
+            let (at, size) = ((site.x, site.y), (site.w, site.h));
+            let (mut block, after) = if parsed.blocks[tx.block as usize].is_inter {
+                if tx.coefs == [None, None] {
+                    continue;
+                }
+                (Block::inter(INTER, tx.plane, at, size), 0)
+            } else {
+                let step = reconstruction.step(tx);
+                let uses_luma = matches!(step, Step::Cfl { .. } | Step::CflMulti { .. });
+                let after = match step {
+                    Step::Palette { .. } => 0,
+                    _ => levels.around(plane, &site, uses_luma),
+                };
+                (Block::new(tx.plane, &site, &step, layout), after)
+            };
             match reconstruction.residual(tx) {
                 None => {}
                 Some(Residual::Transform(kind, coefs)) => {
@@ -272,10 +399,17 @@ impl PredictPass {
                     raw.extend(residual);
                 }
             }
-            let level = levels.add(tx.plane.into(), &site, &step) as usize - 1;
-            self.levels.resize(self.levels.len().max(level + 1), 0);
+            blocks.push(levels.add(plane, at, size, after), block);
+        }
+        for step in blends {
+            blocks.push_blend(&mut levels, step, &layouts[usize::from(step.plane)]);
+        }
+        let Blocks { mut blocks, bawps } = blocks;
+        let level_count = blocks.iter().map(|&(level, _)| level + 1).max().unwrap_or(0);
+        self.levels.clear();
+        self.levels.resize(level_count, 0);
+        for &(level, _) in &blocks {
             self.levels[level] += 1;
-            blocks.push((level, block));
         }
         blocks.sort_by_key(|&(level, _)| level);
         let blocks: Vec<Block> = blocks.into_iter().map(|(_, block)| block).collect();
@@ -283,6 +417,7 @@ impl PredictPass {
         let context = &self.context;
         let upload = MemoryUse::Upload;
         Buffer::reserve(&mut self.blocks, context, blocks.len(), upload)?.write(0, &blocks);
+        Buffer::reserve(&mut self.bawps, context, bawps.len(), upload)?.write(0, &bawps);
         Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?.write(0, &raw);
         // The shader reads whole words.
         let maps = &parsed.color_maps;
@@ -296,8 +431,7 @@ impl PredictPass {
             seq.cfl_ds_filter_index.into(),
         ]);
         for (values, plane) in self.push[6..].chunks_mut(4).zip(layouts) {
-            let plane = [plane.width, plane.height, plane.stride, plane.offset];
-            values.copy_from_slice(&plane.map(|v| v as i32));
+            values.copy_from_slice(&plane.words());
         }
         Ok(transforms)
     }
@@ -308,30 +442,40 @@ impl PredictPass {
     }
 
     /// Records the prediction of the prepared frame. `residuals` must be readable
-    /// by shaders; the caller makes `samples` visible to what follows.
-    pub fn record(&self, commands: vk::CommandBuffer, samples: vk::Buffer, residuals: vk::Buffer) {
-        let (Some(blocks), Some(raw), Some(maps)) =
-            (&self.blocks, &self.raw_residuals, &self.color_maps)
+    /// by shaders; the caller makes `samples` visible to what follows. `references`
+    /// describes the reference frames.
+    pub fn record(
+        &self,
+        commands: vk::CommandBuffer,
+        samples: vk::Buffer,
+        residuals: vk::Buffer,
+        references: vk::Buffer,
+    ) {
+        let (Some(blocks), Some(raw), Some(maps), Some(bawps)) =
+            (&self.blocks, &self.raw_residuals, &self.color_maps, &self.bawps)
         else {
             panic!("prepare() comes first");
         };
-        let buffers = [blocks.raw, samples, residuals, raw.raw, maps.raw, self.tables.raw];
+        let buffers = [
+            blocks.raw,
+            samples,
+            residuals,
+            raw.raw,
+            maps.raw,
+            self.tables.raw,
+            bawps.raw,
+            references,
+        ];
         self.program.set_buffers(&buffers);
         self.program.bind(commands, 0);
         self.program.push(commands, 0, &self.push);
-        let max_groups = self.context.limits.max_compute_work_group_count[0] as usize;
         let mut first = 0;
         for (level, &count) in self.levels.iter().enumerate() {
             if level > 0 {
                 barrier(&self.context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
             }
-            let end = first + count;
-            while first < end {
-                let groups = (end - first).min(max_groups);
-                self.program.push(commands, 0, &[first as i32]);
-                self.program.dispatch(commands, (groups, 1));
-                first += groups;
-            }
+            self.program.dispatch_range(commands, first..first + count);
+            first += count;
         }
     }
 }

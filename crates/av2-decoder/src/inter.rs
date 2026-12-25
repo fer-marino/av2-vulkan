@@ -1,7 +1,9 @@
 //! Prediction of inter blocks, sections 5.20.7.22 and 7.13.3.
+pub mod plan;
+
 use crate::Frame;
 use av2_bitstream::{inter_mode::*, ref_frame::*, *};
-use av2_dsp::inter::{self, Bounds, FlowDelta, Position, Precision, Warp, COMPOUND_BITS};
+use av2_dsp::inter::{self, BawpSite, Bounds, FlowDelta, Position, Precision, Warp, COMPOUND_BITS};
 use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
 use av2_dsp::math::{round2, round2_signed};
 use av2_dsp::plane::Plane;
@@ -106,6 +108,24 @@ impl Unit {
             flow_mvs: Grid::new(rows, cols, [[0; 2]; 2]),
             deltas: Grid::new(rows, cols, [[0; 2]; 2]),
         }
+    }
+}
+
+impl Unit {
+    /// For the parts of a chroma block that several luma blocks share: only the motion
+    /// vectors and filters of these blocks matter, not how they are refined, combined
+    /// or warped.
+    fn simplify(&mut self) {
+        if !self.tip {
+            (self.compound, self.refine, self.flow) = (false, false, false);
+            self.warps = [None; 2];
+        }
+    }
+
+    /// Whether chroma ignores the second reference.
+    fn has_single_chroma(&self) -> bool {
+        let (w, h) = self.size;
+        !self.tip && (w == 4 && h >= 16 || h == 4 && w >= 16)
     }
 }
 
@@ -216,27 +236,30 @@ impl<'a> InterPredictor<'a> {
                 continue;
             }
             // Small luma blocks share a chroma block; each part has its own motion.
-            for r in row..row + b.chroma_mi_size.h4() {
-                for c in col..col + b.chroma_mi_size.w4() {
-                    let map = &self.frame.parsed.block_map[0];
-                    if r >= map.rows || c >= map.cols {
-                        continue;
-                    }
-                    let part = map.at(r, c) as usize;
-                    let near = &self.frame.parsed.blocks[part];
-                    if near.is_inter && (near.mi_row.into(), near.mi_col.into()) == (r, c) {
-                        let mut unit = self.unit(part);
-                        // Only the motion vectors and filters of the parts matter, not
-                        // how they are refined, combined or warped.
-                        if !unit.tip {
-                            (unit.compound, unit.refine, unit.flow) = (false, false, false);
-                            unit.warps = [None; 2];
-                        }
-                        self.predict_unit(planes, &mut unit, rect(plane, r, c, near.size));
-                    }
+            for part in self.chroma_parts(row, col, b.chroma_mi_size) {
+                let near = &self.frame.parsed.blocks[part];
+                let mut unit = self.unit(part);
+                unit.simplify();
+                let r = rect(plane, near.mi_row.into(), near.mi_col.into(), near.size);
+                self.predict_unit(planes, &mut unit, r);
+            }
+        }
+    }
+
+    /// The inter blocks that share the chroma block at a position in 4x4 units.
+    fn chroma_parts(&self, row: usize, col: usize, size: BlockSize) -> Vec<usize> {
+        let parsed = &self.frame.parsed;
+        let map = &parsed.block_map[0];
+        let mut parts = Vec::new();
+        for r in row..(row + size.h4()).min(map.rows) {
+            for c in col..(col + size.w4()).min(map.cols) {
+                let near = &parsed.blocks[map.at(r, c) as usize];
+                if near.is_inter && (near.mi_row.into(), near.mi_col.into()) == (r, c) {
+                    parts.push(map.at(r, c) as usize);
                 }
             }
         }
+        parts
     }
 
     /// The first part of section 7.13.3.1.
@@ -303,14 +326,11 @@ impl<'a> InterPredictor<'a> {
     fn predict_plane(&mut self, planes: &mut [Plane], unit: &mut Unit, r: Rect) {
         let b = &self.frame.parsed.blocks[unit.block];
         let intra = b.inter.interintra_mode.map(|interintra_mode| {
-            self.predict_intra(&mut planes[r.plane], b, &r, interintra_mode);
+            let (site, prediction) = self.intra_part(b, &r, interintra_mode);
+            intra::predict(&mut planes[r.plane], &site, &prediction);
             copy(&planes[r.plane], &r)
         });
-        let thin = {
-            let (w, h) = unit.size;
-            w == 4 && h >= 16 || h == 4 && w >= 16
-        };
-        if r.plane > 0 && !unit.tip && thin {
+        if r.plane > 0 && unit.has_single_chroma() {
             unit.compound = false;
         }
         self.predict_unit(planes, unit, r);
@@ -338,7 +358,8 @@ impl<'a> InterPredictor<'a> {
         });
     }
 
-    fn predict_intra(&self, plane: &mut Plane, b: &Block, r: &Rect, interintra_mode: u8) {
+    /// The intra prediction that is combined with inter prediction.
+    fn intra_part(&self, b: &Block, r: &Rect, interintra_mode: u8) -> (Site, Prediction) {
         let chroma = r.plane > 0;
         let (row, col) =
             if chroma { (b.chroma_mi_row, b.chroma_mi_col) } else { (b.mi_row, b.mi_col) };
@@ -383,7 +404,7 @@ impl<'a> InterPredictor<'a> {
             inter::interintra::H => directional(mode::H),
             _ => Prediction::Basic { mode: mode::SMOOTH, ibp },
         };
-        intra::predict(plane, &site, &prediction);
+        (site, prediction)
     }
 
     /// AvailU and AvailL of a block: whether its neighbors are in the same tile.
@@ -679,11 +700,7 @@ impl<'a> InterPredictor<'a> {
             return predicted;
         }
         let b = &self.frame.parsed.blocks[unit.block];
-        // clamp_mv_row() and clamp_mv_col()
-        let clamp = |v: i32, at: u16, size4: usize, end: u32| {
-            let (at, border) = (i32::from(at), 128);
-            v.clamp(-(at + size4 as i32) * 32 - border, (end as i32 - at) * 32 + border)
-        };
+        let [rows, cols] = self.warp_limits(b);
         let (w, h) = (r.w.min(8), r.h.min(8));
         for y in (0..r.h).step_by(4) {
             for x in (0..r.w).step_by(4) {
@@ -691,10 +708,7 @@ impl<'a> InterPredictor<'a> {
                 let part = Rect { x: r.x + (x & !7), y: r.y + (y & !7), w, h, ..*r };
                 let center = [(part.y + h / 2) << ss.1, (part.x + w / 2) << ss.0];
                 let mv = warp_mv_floor(params, center[0] as i32, center[1] as i32);
-                let mv = [
-                    clamp(mv[0], b.mi_row, b.size.h4(), self.frame.header.mi_rows),
-                    clamp(mv[1], b.mi_col, b.size.w4(), self.frame.header.mi_cols),
-                ];
+                let mv = [mv[0].clamp(rows.0, rows.1), mv[1].clamp(cols.0, cols.1)];
                 let position = self.position(&part, reference, Vectors::Eighths([mv; 2]), 0);
                 let bounds = Bounds::of(plane).around_long(&position, (w, h));
                 let dst = &mut predicted[y * r.w + x..];
@@ -702,6 +716,16 @@ impl<'a> InterPredictor<'a> {
             }
         }
         predicted
+    }
+
+    /// The limits of clamp_mv_row() and clamp_mv_col() for a warp.
+    fn warp_limits(&self, b: &Block) -> [(i32, i32); 2] {
+        let limits = |at: u16, size4: usize, end: u32| {
+            let (at, border) = (i32::from(at), 128);
+            (-(at + size4 as i32) * 32 - border, (end as i32 - at) * 32 + border)
+        };
+        let h = &self.frame.header;
+        [limits(b.mi_row, b.size.h4(), h.mi_rows), limits(b.mi_col, b.size.w4(), h.mi_cols)]
     }
 
     /// The save subpu size process, section 7.13.3.15.
@@ -741,14 +765,13 @@ impl<'a> InterPredictor<'a> {
         }
     }
 
-    /// The block adaptive weighted prediction process, section 7.13.3.25.
-    fn adapt_weights(&self, planes: &mut [Plane], unit: &mut Unit, r: &Rect, bawp: Bawp) {
-        let b = &self.frame.parsed.blocks[unit.block];
-        let m = &b.inter;
+    /// The surroundings of a block for the block adaptive weighted prediction.
+    fn bawp_site(&self, index: usize, r: &Rect) -> BawpSite {
+        let b = &self.frame.parsed.blocks[index];
         let (ss_x, ss_y) = self.subsampling(r.plane);
-        let mv = self.motion.blocks[unit.block].mvs[0].map(|v| (v + 3 + i32::from(v >= 0)) >> 3);
+        let mv = self.motion.blocks[index].mvs[0].map(|v| (v + 3 + i32::from(v >= 0)) >> 3);
         let (have_above, have_left) = self.available(b.mi_row.into(), b.mi_col.into());
-        let site = inter::BawpSite {
+        BawpSite {
             at: (r.x, r.y),
             reference: (
                 (i32::from(b.mi_col) * 4 + mv[1]) >> ss_x,
@@ -757,23 +780,31 @@ impl<'a> InterPredictor<'a> {
             size: (r.w, r.h),
             have_above,
             have_left,
-        };
-        let alpha = if r.plane > 0 {
-            Some(unit.bawp_alpha)
-        } else {
-            bawp.scale.map(|scale| {
-                let distance = self.header.frame_distance[m.ref_frame[0] as usize].abs();
-                let index = match b.y_mode {
-                    NEARMV => 0,
-                    NEWMV if m.use_amvd => 1,
-                    _ => 2,
-                };
-                let step = 16 * (index + 1 + i32::from(distance > 4));
-                256 + if scale == 0 { -step } else { step }
-            })
-        };
+        }
+    }
+
+    /// The factor for luma, if it is not derived from samples.
+    fn bawp_scale(&self, b: &Block, bawp: Bawp) -> Option<i32> {
+        let m = &b.inter;
+        bawp.scale.map(|scale| {
+            let distance = self.header.frame_distance[m.ref_frame[0] as usize].abs();
+            let index = match b.y_mode {
+                NEARMV => 0,
+                NEWMV if m.use_amvd => 1,
+                _ => 2,
+            };
+            let step = 16 * (index + 1 + i32::from(distance > 4));
+            256 + if scale == 0 { -step } else { step }
+        })
+    }
+
+    /// The block adaptive weighted prediction process, section 7.13.3.25.
+    fn adapt_weights(&self, planes: &mut [Plane], unit: &mut Unit, r: &Rect, bawp: Bawp) {
+        let b = &self.frame.parsed.blocks[unit.block];
+        let site = self.bawp_site(unit.block, r);
+        let alpha = if r.plane > 0 { Some(unit.bawp_alpha) } else { self.bawp_scale(b, bawp) };
         let plane = &mut planes[r.plane];
-        let reference = self.reference(m.ref_frame[0], r.plane);
+        let reference = self.reference(b.inter.ref_frame[0], r.plane);
         let model = inter::BawpModel::new(plane, reference, &site, r.plane == 0, alpha);
         if r.plane == 0 {
             unit.bawp_alpha = model.alpha;
@@ -782,41 +813,66 @@ impl<'a> InterPredictor<'a> {
         store(plane, r, |i, j| model.apply(predicted[i * r.w + j] as u16, self.bit_depth));
     }
 
+    /// The size of the parts of a frame that the motion field alone predicts.
+    fn tip_part_size(&self) -> usize {
+        let fine = self.frame.sequence.enable_tip_refinemv
+            && self.header.tip.interp_filter == interp_filter::SHARP;
+        if fine {
+            8
+        } else {
+            16
+        }
+    }
+
+    /// How to predict such a part.
+    fn tip_unit(&self, size: usize) -> Unit {
+        let (seq, header, tip) = (&self.frame.sequence, self.header, &self.header.tip);
+        let refs = header.closest.map(|c| c.map_or(NONE, |c| c as i8));
+        let refs = [refs[0], if tip.weight == 16 { NONE } else { refs[1] }];
+        Unit {
+            build_tip: true,
+            flow: header.opfl_refine != OpflRefine::None
+                && size == 8
+                && refs[1] != NONE
+                && allows_optflow(header, refs),
+            weight: tip.weight,
+            favor_inside: seq.enable_imp_msk_bld
+                && tip.weight == InterBlock::CWP_EQUAL.into()
+                && !self.is_scaled(refs),
+            ..Unit::new(0, refs, (size, size))
+        }
+    }
+
+    /// The motion vectors of such a part at a position in 4x4 units.
+    fn tip_frame_mvs(&self, row: usize, col: usize) -> Mvs {
+        let global = self.header.tip.global_mv;
+        self.motion.field.tip_mvs(row / 2, col / 2).map(|mv| [0, 1].map(|c| mv[c] + global[c]))
+    }
+
+    /// Whether chroma of such a part only reads the samples near its position.
+    fn limits_tip_chroma(&self, unit: &Unit) -> bool {
+        self.frame.sequence.enable_tip_refinemv
+            && self.header.num_future_refs > 0
+            && self.header.num_past_refs > 0
+            && (unit.flow || self.header.tip.interp_filter == interp_filter::SHARP)
+    }
+
     /// The build TIP process, section 7.10.6: predicts a whole frame from the motion
     /// field.
     pub fn build_tip(&mut self, planes: &mut [Plane]) {
-        let (seq, tip) = (&self.frame.sequence, &self.header.tip);
-        let refs = self.header.closest.map(|c| c.map_or(NONE, |c| c as i8));
-        let fine = seq.enable_tip_refinemv && tip.interp_filter == interp_filter::SHARP;
-        let size = if fine { 8 } else { 16 };
-        let both = self.header.num_future_refs > 0 && self.header.num_past_refs > 0;
-        let refs = [refs[0], if tip.weight == 16 { NONE } else { refs[1] }];
+        let size = self.tip_part_size();
         let (rows, cols) = (self.sub_pus[0].rows, self.sub_pus[0].cols);
         for row in (0..rows).step_by(size / 4) {
             for col in (0..cols).step_by(size / 4) {
-                let field = self.motion.field.tip_mvs(row / 2, col / 2);
-                let mvs = field.map(|mv| [0, 1].map(|c| mv[c] + tip.global_mv[c]));
-                let mut unit = Unit {
-                    build_tip: true,
-                    flow: self.header.opfl_refine != OpflRefine::None
-                        && fine
-                        && refs[1] != NONE
-                        && allows_optflow(self.header, refs),
-                    weight: tip.weight,
-                    favor_inside: seq.enable_imp_msk_bld
-                        && tip.weight == InterBlock::CWP_EQUAL.into()
-                        && !self.is_scaled(refs),
-                    ..Unit::new(0, refs, (size, size))
-                };
+                let mvs = self.tip_frame_mvs(row, col);
+                let mut unit = self.tip_unit(size);
+                let refs = unit.refs;
                 for plane in 0..planes.len() {
                     let (ss_x, ss_y) = self.subsampling(plane);
                     let (x, y) = ((col * 4) >> ss_x, (row * 4) >> ss_y);
                     let r = Rect { plane, x, y, w: size >> ss_x, h: size >> ss_y };
-                    let use_area = plane > 0
-                        && seq.enable_tip_refinemv
-                        && both
-                        && (unit.flow || tip.interp_filter == interp_filter::SHARP);
-                    let area = use_area.then(|| self.area(&r, refs, mvs));
+                    let area = (plane > 0 && self.limits_tip_chroma(&unit))
+                        .then(|| self.area(&r, refs, mvs));
                     self.predict_part(planes, &mut unit, &r, (0, 0), mvs, area);
                 }
                 for r in (0..size / 4).step_by(2) {
