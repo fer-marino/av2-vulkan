@@ -13,7 +13,9 @@ use av2_decoder::{
 use av2_dsp::{
     ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*, transform::TxSize,
 };
+use rayon::prelude::*;
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -348,13 +350,14 @@ fn plane_units(
     // whether there is one, log2 of the size, whether it is weak.
     let at = |row: usize, col: usize| {
         let block = &blocks[block_map.at(row << ss_y, col << ss_x) as usize];
-        (tx_map.at(row, col), block)
+        let sub_pu = sub_pus.and_then(|sub_pus| sub_pus.at(row << ss_y, col << ss_x));
+        (tx_map.at(row, col), block, sub_pu)
     };
-    type Unit<'a> = (TxInfo, &'a BlockEdges);
-    let edge = |q: &Unit, p: &Unit, at_q: (usize, usize), at_p: (usize, usize), vertical: bool| {
-        let ((tx_q, block_q), (tx_p, block_p)) = (q, p);
+    type Unit<'a> = (TxInfo, &'a BlockEdges, Option<SubPu>);
+    let edge = |q: &Unit, p: &Unit, (row, col): (usize, usize), vertical: bool| {
+        let ((tx_q, block_q, sub_q), (tx_p, block_p, sub_p)) = (q, p);
         let tx_edge = (tx_q.mi_row, tx_q.mi_col) != (tx_p.mi_row, tx_p.mi_col);
-        if !tx_edge && sub_pus.is_none() {
+        if !tx_edge && sub_q == sub_p {
             return (0, 0, 0);
         }
         let length = |tx: &TxInfo| {
@@ -367,16 +370,12 @@ fn plane_units(
         };
         let (mut size_q, mut size_p) = (length(tx_q), length(tx_p));
         let mut sub_pu_edge = false;
-        if let Some(sub_pus) = sub_pus {
-            let sub_pu = |block: &BlockEdges, (row, col): (usize, usize)| {
-                sub_pus.at(row << ss_y, col << ss_x).unwrap_or(SubPu {
-                    row: block.row,
-                    col: block.col,
-                    w: block.w,
-                    h: block.h,
-                })
+        if sub_pus.is_some() {
+            let sub_pu = |block: &BlockEdges, own: &Option<SubPu>| {
+                let &BlockEdges { row, col, w, h, .. } = block;
+                own.unwrap_or(SubPu { row, col, w, h })
             };
-            let (sub_q, sub_p) = (sub_pu(block_q, at_q), sub_pu(block_p, at_p));
+            let (sub_q, sub_p) = (sub_pu(block_q, sub_q), sub_pu(block_p, sub_p));
             if (sub_q.row, sub_q.col) != (sub_p.row, sub_p.col) {
                 let limit = |size: &mut u32, sub_pu: &SubPu| {
                     let length = usize::from(if vertical { sub_pu.w } else { sub_pu.h });
@@ -389,34 +388,58 @@ fn plane_units(
             }
         }
         let block_edge = if vertical {
-            usize::from(block_q.col) == at_q.1 << ss_x
+            usize::from(block_q.col) == col << ss_x
         } else {
-            usize::from(block_q.row) == at_q.0 << ss_y
+            usize::from(block_q.row) == row << ss_y
         };
         sub_pu_edge &= !block_edge;
         let on = (tx_edge && (block_edge || !block_q.skip)) || sub_pu_edge;
         (u32::from(on), size_q.min(size_p) - 2, u32::from(!tx_edge))
     };
-    units.reserve(rows * cols);
-    for row in 0..rows {
-        let top = row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y));
-        let mut left: Option<Unit> = None;
-        for col in 0..cols {
-            let q = at(row, col);
-            let mut unit = q.1.word | u32::from(q.0.skip) << 10 | u32::from(tile_cols[col]) << 2;
-            if let Some(p) = left.filter(|_| across_tiles || !tile_cols[col]) {
-                let (on, size, weak) = edge(&q, &p, (row, col), (row, col - 1), true);
-                unit |= on | size << 3 | weak << 11;
-            }
-            if top {
-                let p = at(row - 1, col);
-                let (on, size, weak) = edge(&q, &p, (row, col), (row - 1, col), false);
-                unit |= on << 1 | size << 6 | weak << 12;
-            }
-            left = Some(q);
-            units.push(unit);
+    let word = |row: usize, col: usize| {
+        let q = at(row, col);
+        let mut unit = q.1.word | u32::from(q.0.skip) << 10 | u32::from(tile_cols[col]) << 2;
+        if col > 0 && (across_tiles || !tile_cols[col]) {
+            let (on, size, weak) = edge(&q, &at(row, col - 1), (row, col), true);
+            unit |= on | size << 3 | weak << 11;
         }
-    }
+        if row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y)) {
+            let (on, size, weak) = edge(&q, &at(row - 1, col), (row, col), false);
+            unit |= on << 1 | size << 6 | weak << 12;
+        }
+        unit
+    };
+
+    // Most rows are equal to the one above them, except for its top edges.
+    const TOP: u32 = 1 << 1 | 7 << 6 | 1 << 12;
+    const SEGMENT: usize = 16;
+    let equal_above = |row: usize, cols: Range<usize>| {
+        let luma = cols.start << ss_x..cols.end << ss_x;
+        let (luma_row, luma_above) = (row << ss_y, (row - 1) << ss_y);
+        tx_map.row(row)[cols.clone()] == tx_map.row(row - 1)[cols]
+            && block_map.row(luma_row)[luma.clone()] == block_map.row(luma_above)[luma.clone()]
+            && sub_pus.is_none_or(|s| s.row(luma_row)[luma.clone()] == s.row(luma_above)[luma])
+    };
+    let start = units.len();
+    units.resize(start + rows * cols, 0);
+    units[start..].par_chunks_mut(cols * 32).enumerate().for_each(|(band, units)| {
+        for i in 0..units.len() / cols {
+            let row = band * 32 + i;
+            let (above, own) = units.split_at_mut(i * cols);
+            let own = &mut own[..cols];
+            for first in (0..cols).step_by(SEGMENT) {
+                let columns = first..(first + SEGMENT).min(cols);
+                if i > 0 && equal_above(row, first.saturating_sub(1)..columns.end) {
+                    let above = &above[(i - 1) * cols..][columns.clone()];
+                    own[columns].iter_mut().zip(above).for_each(|(own, above)| *own = above & !TOP);
+                } else {
+                    for col in columns {
+                        own[col] = word(row, col);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The filter shaders.

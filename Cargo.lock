@@ -39,6 +39,7 @@ dependencies = [
  "av2-bitstream",
  "av2-decoder",
  "av2-dsp",
+ "rayon",
 ]
 
 [[package]]
