@@ -126,7 +126,8 @@ pub(super) fn estimate<'s>(
     }
 
     let mut mvs = vec![FieldMv::NOTHING; rows * cols];
-    let bands = mvs.par_chunks_mut(cols << unit_log2).enumerate();
+    // Several bands for each task, because starting one takes some time as well.
+    let bands = mvs.par_chunks_mut(cols << unit_log2).enumerate().with_min_len(4);
     bands.for_each_init(SampledField::default, |sampled, (index, mvs)| {
         let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
         let mut band = Band { header, layout, top: index << unit_log2, mvs, sampled };

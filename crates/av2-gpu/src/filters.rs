@@ -509,7 +509,8 @@ fn plane_units(
     };
     let start = units.len();
     units.resize(start + rows * cols, 0);
-    let bands = units[start..].par_chunks_mut(cols * 32).enumerate();
+    // Several bands for each task, because starting one takes some time as well.
+    let bands = units[start..].par_chunks_mut(cols * 32).enumerate().with_min_len(4);
     bands.for_each_init(<[UnitRow; 2]>::default, |[above, own], (band, units)| {
         read((band * 32).saturating_sub(1), None, above);
         for (i, units) in units.chunks_exact_mut(cols).enumerate() {
