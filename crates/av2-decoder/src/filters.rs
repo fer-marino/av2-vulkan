@@ -119,12 +119,12 @@ impl Filters<'_> {
         let mut size = length(q.size).min(length(p.size));
         // Long filters do not reach over the end of the frame.
         let reach = if plane == 0 { 16 } else { 8 };
-        let (x, y) = (col * 4 >> ss_x, row * 4 >> ss_y);
+        let (x, y) = ((col * 4) >> ss_x, (row * 4) >> ss_y);
         let left = if vertical { samples.width - x } else { samples.height - y };
         if left < reach {
             size = size.min(reach);
         }
-        let superblock_edge = if vertical { tile_edge } else { row % 16 == 0 };
+        let superblock_edge = if vertical { tile_edge } else { row.is_multiple_of(16) };
         let (max_width_p, max_width_q) = deblock::max_widths(size, plane > 0, superblock_edge);
         let steps = (1, samples.stride);
         let (across, along) = if vertical { steps } else { (steps.1, steps.0) };
@@ -221,11 +221,11 @@ impl Filters<'_> {
                 bit_depth,
             };
             let (ss_x, ss_y) = self.subsampling(plane);
-            let scale = |r: &Range<usize>, ss: u32| r.start * 4 >> ss..r.end * 4 >> ss;
+            let scale = |r: &Range<usize>, ss: u32| (r.start * 4) >> ss..(r.end * 4) >> ss;
             cdef::filter(
                 &planes[plane],
                 &mut out[plane],
-                (col * 4 >> ss_x, row * 4 >> ss_y),
+                ((col * 4) >> ss_x, (row * 4) >> ss_y),
                 (8 >> ss_x, 8 >> ss_y),
                 (&scale(&cols, ss_x), &scale(&rows, ss_y)),
                 &params,
@@ -244,7 +244,7 @@ impl Filters<'_> {
                     if self.parsed.ccso_blocks[plane].at(row >> shift, col >> shift)
                         && !self.block(plane, row, col).lossless
                     {
-                        let at = (row * 4 >> ss_y, col * 4 >> ss_x);
+                        let at = ((row * 4) >> ss_y, (col * 4) >> ss_x);
                         self.ccso_block(luma, out, at, (ss_x, ss_y), self.region(row, col), params);
                     }
                 }
@@ -380,8 +380,8 @@ impl Stripe<'_> {
         let lr = &h.lr[plane];
         let [tile_rows, tile_cols] = &self.tile;
         let limits = self.limits();
-        let origin = (tile_cols.start * 4 >> ss_x, self.rows.start * 4 >> ss_y);
-        let size = (tile_cols.len() * 4 >> ss_x, self.rows.len() * 4 >> ss_y);
+        let origin = ((tile_cols.start * 4) >> ss_x, (self.rows.start * 4) >> ss_y);
+        let size = ((tile_cols.len() * 4) >> ss_x, (self.rows.len() * 4) >> ss_y);
         let source = Padded::new(origin, size, |x, y| self.sample(plane, &limits, x, y));
         let luma =
             (plane > 0).then(|| Padded::new(origin, size, |x, y| self.luma_sample(&limits, x, y)));
@@ -395,16 +395,16 @@ impl Stripe<'_> {
         // The restoration unit of a position relative to the tile.
         let unit = lr.unit_size.max(1) as usize;
         let unit_index = |tile: &Range<usize>, position: usize, offset: usize, ss: u32| {
-            let units = (((tile.len() * 4 >> ss) + unit / 2) / unit).max(1);
+            let units = ((((tile.len() * 4) >> ss) + unit / 2) / unit).max(1);
             let index = (((position - tile.start) * 4 + offset) >> ss) / unit;
-            (tile.start * 4 >> ss) / unit + index.min(units - 1)
+            ((tile.start * 4) >> ss) / unit + index.min(units - 1)
         };
         for row in self.rows.clone() {
             for col in tile_cols.clone() {
                 if self.filters.block(plane, row, col).lossless {
                     continue;
                 }
-                let (x0, y0) = (col * 4 >> ss_x, row * 4 >> ss_y);
+                let (x0, y0) = ((col * 4) >> ss_x, (row * 4) >> ss_y);
                 let (w, h4) = (4 >> ss_x, 4 >> ss_y);
                 let position = (x0 as isize, y0 as isize);
                 let class = || {

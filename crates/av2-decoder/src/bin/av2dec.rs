@@ -4,24 +4,9 @@
 //! With AV2_DUMP_PLANES=<base> the samples after each stage are appended to
 //! `<base>.<stage>`, always with two bytes.
 use av2_bitstream::ObuIter;
-use av2_decoder::{Decoder, Frame, Stage};
+use av2_decoder::{Decoder, Stage};
 use av2_dsp::plane::Plane;
 use std::io::Write;
-
-fn write_planes(out: &mut Vec<u8>, frame: &Frame, planes: &[Plane], wide: bool) {
-    for (i, plane) in planes.iter().enumerate() {
-        let (w, h) = frame.plane_size(i);
-        for y in 0..h {
-            for &sample in &plane.row(y)[..w] {
-                if wide {
-                    out.extend(sample.to_le_bytes());
-                } else {
-                    out.push(sample as u8);
-                }
-            }
-        }
-    }
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,11 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let path = format!("{}.{name}", dump.as_deref().unwrap_or_default());
             let mut bytes = Vec::new();
-            write_planes(&mut bytes, &frame, planes, true);
+            frame.write_raw(planes, true, &mut bytes);
             std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
         }
         let mut bytes = Vec::new();
-        write_planes(&mut bytes, &frame, &frame.planes, frame.bit_depth > 8);
+        frame.write_raw(&frame.planes, frame.bit_depth > 8, &mut bytes);
         output.write_all(&bytes)?;
     }
     Ok(())

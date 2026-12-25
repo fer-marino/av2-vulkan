@@ -1,5 +1,5 @@
 //! Compares parsed headers with values dumped by the reference decoder
-//! (AVM v1.0.0 with tools/avm-v1.0.0-dump-seq.patch).
+//! (AVM v1.0.0 with tools/avm-v1.0.0-dump.patch).
 use av2_bitstream::*;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 

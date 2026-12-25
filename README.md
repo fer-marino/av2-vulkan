@@ -4,23 +4,29 @@ An AV2 video codec in Rust, with reconstruction in Vulkan compute shaders.
 It targets the [AV2 v1.0.0 specification](https://av2.aomedia.org/). The decoder
 comes first. The encoder will reuse its reconstruction stages.
 
-**Status: early work. It cannot decode video yet.**
+**Status: early work. It decodes key frames on the CPU, not yet on the GPU, and
+no inter frames.**
 
 | Part | State |
 | --- | --- |
-| OBU framing, sequence header | done, compared with the reference decoder on 7 streams |
-| Inverse primary transforms, including lossless | done on CPU and GPU, bit-exact with the reference decoder |
-| Frame headers, symbol decoding, block parsing | not started |
-| Secondary transform, dequantization | not started |
-| Intra and inter prediction | not started |
-| Deblocking, CDEF, CCSO, loop restoration, film grain | not started |
+| Headers, symbol decoding, block parsing | done for intra frames, except intra block copy and user-defined quantizer matrices |
+| Dequantization, transforms, intra prediction | done on the CPU, bit-exact with the reference decoder |
+| Deblocking, CDEF, CCSO, loop restoration, guided detail filter | done on the CPU for intra frames, bit-exact with the reference decoder |
+| Inverse primary transforms on the GPU | done, bit-exact with the CPU |
+| Other reconstruction stages on the GPU | not started |
+| Inter frames, film grain | not started |
 | Encoder | not started |
+
+"Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.
+These cover 8 and 10 bit, 4:0:0 to 4:4:4, lossless, screen content and tiles.
 
 ## Layout
 
-- `crates/av2-bitstream`: header parsing. No unsafe code, no dependencies.
+- `crates/av2-bitstream`: parses headers and tile data. No unsafe code.
 - `crates/av2-dsp`: scalar kernels that follow the specification literally. They
   are the model that the shaders are tested against.
+- `crates/av2-decoder`: the CPU decoder, which is the model for the GPU decoder.
+  It is written for clarity, not speed.
 - `crates/av2-gpu`: Vulkan device handling and compute stages.
 - `docs/architecture.md`: what runs where, and why.
 - `tools`: generators for tables and reference test data.
@@ -31,6 +37,10 @@ Needs Rust and, for the GPU tests, a Vulkan 1.3 driver. A software driver such a
 lavapipe (`mesa-vulkan-drivers`) is enough to check correctness.
 
     cargo test --workspace
+
+To decode a stream of key frames to raw planar video:
+
+    cargo run --release --bin av2dec -- input.obu output.yuv
 
 - `AV2_GPU=<text>` selects the device whose name contains the text.
 - `AV2_VALIDATION=1` enables the Khronos validation layer.
@@ -49,7 +59,7 @@ BSD 2-Clause, see `LICENSE`, except for the third-party material below.
 ## Third-party material
 
 The transform kernels come from the tables attached to the AV2 specification.
-`tools/avm-v1.0.0-dump-seq.patch` contains lines of the AVM reference software,
+`tools/avm-v1.0.0-dump.patch` contains lines of the AVM reference software,
 which is under the BSD 3-Clause Clear License (`third_party/avm/LICENSE`). That
 license grants no patent rights; the Alliance for Open Media Patent License 1.0
 is in `PATENTS`.

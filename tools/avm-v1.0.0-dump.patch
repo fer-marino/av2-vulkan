@@ -1,3 +1,75 @@
+diff --git a/av2/decoder/decodeframe.c b/av2/decoder/decodeframe.c
+index 404d59f..11aa8fd 100644
+--- a/av2/decoder/decodeframe.c
++++ b/av2/decoder/decodeframe.c
+@@ -9824,6 +9824,26 @@ void decoder_avg_tiles_cdfs(AV2Decoder *const pbi) {
+ 
+ void av2_gdf_frame_dec(AV2_COMMON *cm) { gdf_filter_frame(cm); }
+ 
++FILE *av2_trace_file;
++const char *av2_trace_func;
++int av2_trace_line;
++
++// Appends the visible part of all planes to $AV2_DUMP_PLANES.<stage>.
++static void av2_dump_planes(const AV2_COMMON *cm, const char *stage) {
++  const char *base = getenv("AV2_DUMP_PLANES");
++  if (!base) return;
++  char name[1024];
++  snprintf(name, sizeof(name), "%s.%s", base, stage);
++  FILE *f = fopen(name, "ab");
++  const YV12_BUFFER_CONFIG *b = &cm->cur_frame->buf;
++  for (int p = 0; p < av2_num_planes(cm); p++) {
++    const int sx = p ? cm->seq_params.subsampling_x : 0, sy = p ? cm->seq_params.subsampling_y : 0;
++    for (int y = 0; y < (cm->height + sy) >> sy; y++)
++      fwrite(b->buffers[p] + y * b->strides[p > 0], 2, (cm->width + sx) >> sx, f);
++  }
++  fclose(f);
++}
++
+ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+                                     const uint8_t *data_end,
+                                     const uint8_t **p_data_end, int start_tile,
+@@ -9844,6 +9864,7 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+   }
+   if (initialize_flag) setup_frame_info(pbi);
+   const int num_planes = av2_num_planes(cm);
++  if (!av2_trace_file && getenv("AV2_TRACE")) av2_trace_file = fopen(getenv("AV2_TRACE"), "w");
+ #if CONFIG_INSPECTION
+   avm_realloc_frame_buffer(
+       &cm->predicted_pixels, cm->width, cm->height,
+@@ -9877,6 +9898,8 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+   if (end_tile != tiles->rows * tiles->cols - 1) {
+     return;
+   }
++  if (av2_trace_file) fflush(av2_trace_file);
++  av2_dump_planes(cm, "recon");
+ 
+   av2_alloc_cdef_buffers(cm, &pbi->cdef_worker, &pbi->cdef_sync,
+                          pbi->num_workers);
+@@ -9929,6 +9952,7 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+ #endif
+     }
+ 
++    av2_dump_planes(cm, "deblock");
+     const int use_ccso =
+         !pbi->skip_loop_filter && !cm->features.coded_lossless &&
+         (cm->ccso_info.ccso_enable[0] || cm->ccso_info.ccso_enable[1] ||
+@@ -9990,6 +10014,7 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+       mismatch_check_frame(&pbi->common.cur_frame->buf,
+                            cm->current_frame.display_order_hint, num_planes, 1);
+ #endif
++      av2_dump_planes(cm, "cdef");
+       if (use_ccso) {
+         if (pbi->num_workers > 1 &&
+             !cm->seq_params.disable_loopfilters_across_tiles) {
+@@ -10004,6 +10029,7 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
+       mismatch_check_frame(&pbi->common.cur_frame->buf,
+                            cm->current_frame.display_order_hint, num_planes, 2);
+ #endif
++      av2_dump_planes(cm, "ccso");
+       if (do_gdf) {
+         gdf_copy_guided_frame(cm);
+       }
 diff --git a/av2/decoder/obu.c b/av2/decoder/obu.c
 index 97d6740..c0f19a9 100644
 --- a/av2/decoder/obu.c
@@ -127,3 +199,144 @@ index 97d6740..c0f19a9 100644
  
    size_t bits_before_ext = rb->bit_offset - saved_bit_offset;
    seq_params->seq_extension_present_flag = avm_rb_read_bit(rb);
+diff --git a/avm_dsp/bitreader.h b/avm_dsp/bitreader.h
+index 3be50a7..49b4fcb 100644
+--- a/avm_dsp/bitreader.h
++++ b/avm_dsp/bitreader.h
+@@ -16,6 +16,7 @@
+ #include <assert.h>
+ #include <limits.h>
+ 
++#include <stdio.h>
+ #include "config/avm_config.h"
+ #include "config/avm_dsp_rtcd.h"
+ 
+@@ -46,29 +47,47 @@
+ #define ACCT_INFO_ARG(s)
+ #endif
+ 
++// Trace of every entropy coded symbol and bypass bit, for tests of other decoders.
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern FILE *av2_trace_file;
++extern const char *av2_trace_func;
++extern int av2_trace_line;
++#ifdef __cplusplus
++}
++#endif
++#define AV2_AT (av2_trace_func = __func__, av2_trace_line = __LINE__)
++static inline void av2_trace_bits(int value, int bits) {
++  if (av2_trace_file)
++    while (bits-- > 0)
++      fprintf(av2_trace_file, "B %d %s:%d\n", (value >> bits) & 1, av2_trace_func,
++              av2_trace_line);
++}
++
+ #define avm_read(r, prob, ACCT_INFO_NAME) \
+   avm_read_(r, prob ACCT_INFO_ARG(ACCT_INFO_NAME))
+ #define avm_read_bypass(r, ACCT_INFO_NAME) \
+-  avm_read_bypass_(r ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_bypass_(r ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ #define avm_read_bit(r, ACCT_INFO_NAME) \
+-  avm_read_bit_(r ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_bit_(r ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ #define avm_read_tree(r, tree, probs, ACCT_INFO_NAME) \
+   avm_read_tree_(r, tree, probs ACCT_INFO_ARG(ACCT_INFO_NAME))
+ #define avm_read_literal(r, bits, ACCT_INFO_NAME) \
+-  avm_read_literal_(r, bits ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_literal_(r, bits ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ #define avm_read_cdf(r, cdf, nsymbs, ACCT_INFO_NAME) \
+-  avm_read_cdf_(r, cdf, nsymbs ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_cdf_(r, cdf, nsymbs ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ #define avm_read_symbol(r, cdf, nsymbs, ACCT_INFO_NAME) \
+-  avm_read_symbol_(r, cdf, nsymbs ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_symbol_(r, cdf, nsymbs ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ 
+ #define avm_read_unary(r, bits, ACCT_INFO_NAME) \
+-  avm_read_unary_(r, bits ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_unary_(r, bits ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ 
+ #define avm_read_4part(r, cdf, nsymb_bits, ACCT_INFO_NAME) \
+-  avm_read_4part_(r, cdf, nsymb_bits ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_4part_(r, cdf, nsymb_bits ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ #define avm_read_4part_wref(r, ref_symb, cdf, nsymb_bits, ACCT_INFO_NAME) \
+-  avm_read_4part_wref_(r, ref_symb, cdf,                                  \
+-                       nsymb_bits ACCT_INFO_ARG(ACCT_INFO_NAME))
++  (AV2_AT, avm_read_4part_wref_(r, ref_symb, cdf,                                  \
++                       nsymb_bits ACCT_INFO_ARG(ACCT_INFO_NAME)))
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -235,6 +254,7 @@ static INLINE void bitstream_queue_pop_literal(int data, int bits) {
+ 
+ static INLINE int avm_read_bypass_(avm_reader *r ACCT_INFO_PARAM) {
+   int ret = od_ec_decode_literal_bypass(&r->ec, 1);
++  av2_trace_bits(ret, 1);
+ #if CONFIG_BITSTREAM_DEBUG
+   bitstream_queue_pop_literal(ret, 1);
+ #endif  // CONFIG_BITSTREAM_DEBUG
+@@ -252,7 +272,7 @@ static INLINE int avm_read_bypass_(avm_reader *r ACCT_INFO_PARAM) {
+ 
+ static INLINE int avm_read_bit_(avm_reader *r ACCT_INFO_PARAM) {
+   int ret;
+-  ret = avm_read_bypass(r, ACCT_INFO_NAME);
++  ret = avm_read_bypass_(r ACCT_INFO_ARG(ACCT_INFO_NAME));
+ #if CONFIG_ACCOUNTING
+   if (ACCT_INFO_NAME.c_file)
+     avm_process_accounting(r, ret, SYMBOL_BIT_BYPASS, ACCT_INFO_NAME);
+@@ -270,6 +290,7 @@ static INLINE int avm_read_literal_(avm_reader *r, int bits ACCT_INFO_PARAM) {
+     literal += od_ec_decode_literal_bypass(&r->ec, n);
+     n_bits -= n;
+   }
++  av2_trace_bits(literal, bits);
+ #if CONFIG_BITSTREAM_DEBUG
+   bitstream_queue_pop_literal(literal, bits);
+ #endif  // CONFIG_BITSTREAM_DEBUG
+@@ -289,6 +310,8 @@ static INLINE int avm_read_literal_(avm_reader *r, int bits ACCT_INFO_PARAM) {
+ static INLINE int avm_read_unary_(avm_reader *r,
+                                   int max_nbits ACCT_INFO_PARAM) {
+   int ret = od_ec_decode_unary_bypass(&r->ec, max_nbits);
++  for (int i = 0; i < ret; i++) av2_trace_bits(0, 1);
++  if (ret < max_nbits) av2_trace_bits(1, 1);
+ #if CONFIG_BITSTREAM_DEBUG
+   int nbits = ret < max_nbits ? ret + 1 : max_nbits;
+   int data = ret == max_nbits ? 0 : 1;
+@@ -312,6 +335,8 @@ static INLINE int avm_read_cdf_(avm_reader *r, const avm_cdf_prob *cdf,
+   int symb;
+   assert(cdf != NULL);
+   symb = avm_od_ec_decode_cdf_q15(&r->ec, cdf, nsymbs);
++  if (av2_trace_file)
++    fprintf(av2_trace_file, "S%d %d %s:%d\n", nsymbs, symb, av2_trace_func, av2_trace_line);
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {
+@@ -367,7 +392,7 @@ static INLINE int avm_read_cdf_(avm_reader *r, const avm_cdf_prob *cdf,
+ static INLINE int avm_read_symbol_(avm_reader *r, avm_cdf_prob *cdf,
+                                    int nsymbs ACCT_INFO_PARAM) {
+   int ret;
+-  ret = avm_read_cdf(r, cdf, nsymbs, ACCT_INFO_NAME);
++  ret = avm_read_cdf_(r, cdf, nsymbs ACCT_INFO_ARG(ACCT_INFO_NAME));
+   if (r->allow_update_cdf) update_cdf(cdf, ret, nsymbs);
+   return ret;
+ }
+@@ -459,8 +484,8 @@ static INLINE int avm_read_4part_(avm_reader *r, avm_cdf_prob *cdf,
+                        (nsymb_bits - 1) };
+   int part_offs[4] = { 0, 1 << (nsymb_bits - 3), 1 << (nsymb_bits - 2),
+                        1 << (nsymb_bits - 1) };
+-  const int part = avm_read_symbol(r, cdf, 4, ACCT_INFO_NAME);
+-  return avm_read_literal(r, part_bits[part], ACCT_INFO_NAME) + part_offs[part];
++  const int part = avm_read_symbol_(r, cdf, 4 ACCT_INFO_ARG(ACCT_INFO_NAME));
++  return avm_read_literal_(r, part_bits[part] ACCT_INFO_ARG(ACCT_INFO_NAME)) + part_offs[part];
+ }
+ 
+ // Implements a nsymb_bits bit 4-part code that codes a symbol symb given a
+@@ -468,7 +493,7 @@ static INLINE int avm_read_4part_(avm_reader *r, avm_cdf_prob *cdf,
+ static INLINE int avm_read_4part_wref_(avm_reader *r, int ref_symb,
+                                        avm_cdf_prob *cdf,
+                                        int nsymb_bits ACCT_INFO_PARAM) {
+-  const int symb = avm_read_4part(r, cdf, nsymb_bits, ACCT_INFO_NAME);
++  const int symb = avm_read_4part_(r, cdf, nsymb_bits ACCT_INFO_ARG(ACCT_INFO_NAME));
+   return inv_recenter_finite_nonneg(1 << nsymb_bits, ref_symb, symb);
+ }
+ 

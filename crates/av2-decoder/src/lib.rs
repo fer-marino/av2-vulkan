@@ -38,6 +38,22 @@ impl Frame {
         let half = |size: u32, shift: u32| ((size + shift) >> shift) as usize;
         (half(self.width, x), half(self.height, y))
     }
+
+    /// Appends the visible samples of planes of this frame in raster order, with
+    /// one byte per sample or, if `wide`, two in little endian order.
+    pub fn write_raw(&self, planes: &[Plane], wide: bool, out: &mut Vec<u8>) {
+        for (i, plane) in planes.iter().enumerate() {
+            let (w, h) = self.plane_size(i);
+            for y in 0..h {
+                let row = &plane.row(y)[..w];
+                if wide {
+                    out.extend(row.iter().flat_map(|sample| sample.to_le_bytes()));
+                } else {
+                    out.extend(row.iter().map(|&sample| sample as u8));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]

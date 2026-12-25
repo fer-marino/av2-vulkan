@@ -88,17 +88,17 @@ fn choose_width(samples: &[u16], edge: &Edge) -> usize {
     // Both ends of the edge are looked at; `i` counts across, from the first
     // sample of the current block.
     let ends = [edge.start, edge.start + (EDGE - 1) * edge.along];
-    let average = |f: &dyn Fn(&dyn Fn(isize) -> i32) -> i32| {
+    let average = |terms: [(isize, i32); 3]| {
         let [a, b] = ends.map(|start| {
-            f(&|i| {
-                let offset = i * edge.across as isize;
-                i32::from(samples[start.wrapping_add_signed(offset)])
-            })
-            .abs()
+            let term = |(i, weight): (isize, i32)| {
+                let at = start.wrapping_add_signed(i * edge.across as isize);
+                weight * i32::from(samples[at])
+            };
+            terms.map(term).iter().sum::<i32>().abs()
         });
         (a + b + 1) >> 1
     };
-    let second = |i: isize| average(&|s| s(i - 1) - 2 * s(i) + s(i + 1));
+    let second = |i: isize| average([(i - 1, 1), (i, -2), (i + 1, 1)]);
     let outer = second(-2).max(second(1));
     if outer > side {
         return 0;
@@ -114,8 +114,8 @@ fn choose_width(samples: &[u16], edge: &Edge) -> usize {
         return 2;
     }
     // How far the samples at a distance are from the slope next to the edge.
-    let bend_p = |d: isize| average(&|s| s(-1) - s(-d - 1) - d as i32 * (s(-1) - s(-2)));
-    let bend_q = |d: isize| average(&|s| s(0) - s(d) - d as i32 * (s(0) - s(1)));
+    let bend_p = |d: isize| average([(-1, 1 - d as i32), (-2, d as i32), (-d - 1, -1)]);
+    let bend_q = |d: isize| average([(0, 1 - d as i32), (1, d as i32), (d, -1)]);
     let end = (side * 3) >> 4;
     if max_width_p > 2 && bend_p(3) > end || bend_q(3) > end {
         return 2;
