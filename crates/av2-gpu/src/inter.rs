@@ -1,6 +1,6 @@
 //! Inter prediction from reference frames.
 use crate::{
-    context::Commands,
+    context::{Commands, Point},
     program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Picture, PlaneLayout, Result,
 };
@@ -11,7 +11,11 @@ use av2_dsp::{
     inter::SUBPEL_FILTERS,
     tables::inter::{EXT_WARPED_FILTERS, WARPED_FILTERS},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
 
 /// Mirrors `Part` in shaders/inter.comp.
 #[repr(C)]
@@ -91,12 +95,60 @@ struct Warp {
 /// Mirrors `Reference` in shaders/references.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct Reference {
+pub(crate) struct Reference {
     address: [u32; 2],
     scale: [i32; 2],
     distance: i32,
     unused: [i32; 3],
     planes: [[i32; 4]; 3],
+}
+
+/// The references of a frame in the order of `ref_frame_idx`, as far as it uses them.
+#[derive(Default)]
+pub(crate) struct UsedReferences([Option<Arc<Picture>>; REFS_PER_FRAME]);
+
+impl UsedReferences {
+    /// Adds the references with a bit in `used`. `reference` can wait. Returns how long that
+    /// took.
+    pub fn fetch(
+        &mut self,
+        used: u32,
+        reference: impl Fn(usize) -> Result<Arc<Picture>>,
+    ) -> Result<Duration> {
+        let start = Instant::now();
+        for (i, picture) in self.0.iter_mut().enumerate() {
+            if used >> i & 1 != 0 && picture.is_none() {
+                *picture = Some(reference(i)?);
+            }
+        }
+        Ok(start.elapsed())
+    }
+
+    /// When each of them is complete.
+    pub fn ready(&self) -> impl Iterator<Item = Point> + '_ {
+        self.0.iter().flatten().map(|picture| picture.ready)
+    }
+}
+
+impl Reference {
+    pub fn table(h: &FrameHeader, refs: &UsedReferences) -> [Self; REFS_PER_FRAME] {
+        let mut references = [Self::default(); REFS_PER_FRAME];
+        let Some(inter) = &h.inter else { return references };
+        for (i, (reference, picture)) in references.iter_mut().zip(&refs.0).enumerate() {
+            let Some(picture) = picture else { continue };
+            let address = picture.samples.address();
+            *reference = Self {
+                address: [address as u32, (address >> 32) as u32],
+                scale: inter.scales[i],
+                distance: inter.frame_distance[i],
+                ..Self::default()
+            };
+            for (plane, layout) in reference.planes.iter_mut().zip(&picture.layouts) {
+                *plane = layout.words();
+            }
+        }
+        references
+    }
 }
 
 /// The tables of the shader, in the order of its constants.
@@ -115,7 +167,7 @@ const PUSH_WORDS: usize = 18;
 const UNSCALED: [i32; 2] = [1 << 14; 2];
 
 /// The refined motion vectors of the last frame, for each 8x8 block: row and column for
-/// each reference. Another thread can read them.
+/// each reference. Another thread can read them, and all slices of a frame share them.
 #[derive(Clone, Default)]
 pub(crate) struct RefinedMotion(Arc<Mutex<Option<Buffer<RefinedMvs>>>>);
 
@@ -131,28 +183,32 @@ impl RefinedMotion {
         Ok(())
     }
 
-    /// The first `count` ones. The device must be done with the frame.
-    pub fn read(&self, count: usize) -> Result<Vec<RefinedMvs>> {
-        let mut refined = vec![[[0; 2]; 2]; count];
+    /// Those at some positions. The device must be done with them.
+    pub fn read(&self, positions: Range<usize>) -> Result<Vec<RefinedMvs>> {
+        let mut refined = vec![[[0; 2]; 2]; positions.len()];
         if let Some(buffer) = &*self.lock() {
-            buffer.read(0, &mut refined)?;
+            buffer.read(positions.start, &mut refined)?;
         }
         Ok(refined)
     }
 }
 
-/// The input of the shader for a frame, apart from the reference frames.
+/// The input of the shader for some slices of a frame, apart from the reference frames.
 pub(crate) struct InterInput {
     /// One kind after the other
     parts: Vec<Part>,
     /// The end of each kind in `parts`
     ends: [usize; Kind::ALL.len()],
     warps: Vec<Warp>,
-    /// Whether the refined motion vectors matter for later frames.
-    pub stores_mvs: bool,
+    /// A bit for each reference that a part uses.
+    pub used: u32,
 }
 
 impl InterInput {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
     pub fn new(header: &FrameHeader, plan: &InterPlan) -> Self {
         let warp = |warp: &PlannedWarp| {
             let [top, bottom, left, right] = warp.limits;
@@ -171,16 +227,13 @@ impl InterInput {
             parts.extend(plan.parts.iter().filter(is_kind).map(Part::new));
             parts.len()
         });
-        Self {
-            parts,
-            ends,
-            warps: plan.warps.iter().map(warp).collect(),
-            stores_mvs: plan.stores_mvs,
-        }
+        let used = plan.parts.iter().flat_map(|part| part.refs);
+        let used = used.filter_map(|i| usize::try_from(i).ok()).fold(0, |all, i| all | 1 << i);
+        Self { parts, ends, used, warps: plan.warps.iter().map(warp).collect() }
     }
 }
 
-/// Predicts the inter blocks of a frame.
+/// Predicts the inter blocks of some slices of a frame.
 pub(crate) struct InterPass {
     context: Arc<Context>,
     program: Program,
@@ -195,7 +248,8 @@ pub(crate) struct InterPass {
 }
 
 impl InterPass {
-    pub fn new(context: &Arc<Context>) -> Result<Self> {
+    /// `refined` is where the refined motion vectors go.
+    pub fn new(context: &Arc<Context>, refined: RefinedMotion) -> Result<Self> {
         let limits = &context.limits;
         if limits.max_compute_shared_memory_size < SHARED_MEMORY {
             return Err(Error::Limit("maxComputeSharedMemorySize"));
@@ -211,7 +265,7 @@ impl InterPass {
             parts: None,
             warps: None,
             references: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
-            refined: RefinedMotion::default(),
+            refined,
             ends: Default::default(),
             push: [0; PUSH_WORDS],
         })
@@ -224,34 +278,20 @@ impl InterPass {
         seq: &SequenceHeader,
         h: &FrameHeader,
         input: &InterInput,
-        refs: &[Arc<Picture>],
+        refs: &UsedReferences,
         layouts: &[PlaneLayout],
     ) -> Result<()> {
-        let InterInput { parts, ends, warps, stores_mvs } = input;
+        let InterInput { parts, ends, warps, .. } = input;
         self.ends = *ends;
         let Some(inter) = &h.inter else { return Ok(()) };
-        let mut references = [Reference::default(); REFS_PER_FRAME];
-        for (i, (reference, picture)) in references.iter_mut().zip(refs).enumerate() {
-            let address = picture.samples.address();
-            *reference = Reference {
-                address: [address as u32, (address >> 32) as u32],
-                scale: inter.scales[i],
-                distance: inter.frame_distance[i],
-                ..Reference::default()
-            };
-            for (plane, layout) in reference.planes.iter_mut().zip(&picture.layouts) {
-                *plane = layout.words();
-            }
-        }
-        self.references.write(0, &references);
+        self.references.write(0, &Reference::table(h, refs));
 
         let context = &self.context;
         let upload = MemoryUse::Upload;
         Buffer::reserve(&mut self.parts, context, parts.len(), upload)?.write(0, parts);
         Buffer::reserve(&mut self.warps, context, warps.len(), upload)?.write(0, warps);
         let blocks = (h.mi_rows as usize / 2) * (h.mi_cols as usize / 2);
-        let count = if *stores_mvs { blocks } else { 0 };
-        self.refined.reserve(context, count)?;
+        self.refined.reserve(context, blocks)?;
 
         let (ss_x, ss_y) = seq.chroma_format.subsampling();
         let threshold = if inter.tip.mode == TipFrameMode::AsOutput { 15 } else { 6 };
@@ -266,11 +306,6 @@ impl InterPass {
             values.copy_from_slice(&plane.words());
         }
         Ok(())
-    }
-
-    /// The buffer that describes the reference frames.
-    pub fn references(&self) -> vk::Buffer {
-        self.references.raw
     }
 
     /// Records the prediction of the prepared frame into `samples`.
@@ -295,9 +330,5 @@ impl InterPass {
             }
             start = end;
         }
-    }
-
-    pub fn refined(&self) -> RefinedMotion {
-        self.refined.clone()
     }
 }

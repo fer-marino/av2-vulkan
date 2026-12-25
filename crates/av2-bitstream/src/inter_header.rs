@@ -47,10 +47,16 @@ impl RefFrame {
     }
 }
 
-/// The stored motion of a frame, which can become known on another thread. `None` if the
+/// The stored motion of each slice of a frame, which can become known on another thread. `None` if the
 /// frame has errors.
-#[derive(Debug, Default)]
-pub(crate) struct SharedMotion(pub OnceLock<Option<SavedMotion>>);
+#[derive(Debug)]
+pub(crate) struct SharedMotion(pub Vec<OnceLock<Option<SavedMotion>>>);
+
+impl SharedMotion {
+    pub fn new(h: &FrameHeader) -> Self {
+        Self(vec![OnceLock::new(); (h.mi_rows as usize).div_ceil(crate::SLICE_ROWS)])
+    }
+}
 
 /// What the symbols of later frames depend on. `None` if the frame has errors.
 pub(crate) type SharedSymbols = Arc<OnceLock<Option<RefSymbols>>>;

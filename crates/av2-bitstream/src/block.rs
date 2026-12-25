@@ -428,6 +428,13 @@ impl<T: Copy> Grid<T> {
         &self.data[row * self.cols..][..self.cols]
     }
 
+    /// Adds the rows of a grid of the same width.
+    pub(crate) fn append(&mut self, mut other: Self) {
+        debug_assert_eq!(self.cols, other.cols);
+        self.rows += other.rows;
+        self.data.append(&mut other.data);
+    }
+
     pub fn row_mut(&mut self, row: usize) -> &mut [T] {
         &mut self.data[row * self.cols..][..self.cols]
     }

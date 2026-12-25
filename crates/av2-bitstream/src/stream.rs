@@ -14,9 +14,9 @@ use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
-    derive_motion, BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameMotion, FrameType, Obu,
-    ObuType, ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SequenceHeader, TileData,
-    TileGroup,
+    BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, MotionDeriver, Obu, ObuType,
+    ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SavedRows, SequenceHeader, TileData,
+    TileGroup, SLICE_ROWS,
 };
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -41,13 +41,19 @@ pub struct CodedFrame {
 }
 
 /// The owner of a [`SharedMotion`]. If it never gets a value, others must not wait for it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MotionSource(Arc<SharedMotion>);
 
 impl Drop for MotionSource {
     fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+impl MotionSource {
+    fn abandon(&self) {
         // This does nothing if there is a value.
-        let _ = self.0 .0.set(None);
+        self.0 .0.iter().for_each(|slice| drop(slice.set(None)));
     }
 }
 
@@ -101,28 +107,35 @@ impl CodedFrame {
         reference(&self.header, &self.refs, index)
     }
 
-    /// Shares the stored motion with the later frames of the stream, or that there will be
-    /// none because of an error. Only the first call has an effect.
-    pub fn share_motion(&self, motion: Option<SavedMotion>) {
-        let _ = self.motion.0 .0.set(motion);
+    /// Shares the stored motion of a slice with the later frames of the stream, or that there
+    /// will be none because of an error. Only the first call has an effect.
+    pub fn share_motion(&self, slice: usize, motion: Option<SavedMotion>) {
+        let _ = self.motion.0 .0[slice].set(motion);
     }
 
-    /// Waits until [`CodedFrame::share_motion`] was called.
+    /// Tells the later frames that they get no more motion from this one because of an error.
+    pub fn abandon_motion(&self) {
+        self.motion.abandon();
+    }
+
+    /// Waits until [`CodedFrame::share_motion`] was called for all slices.
     pub fn wait_for_motion(&self) {
-        self.motion.0 .0.wait();
+        for slice in &self.motion.0 .0 {
+            slice.wait();
+        }
     }
 
-    /// Like [`derive_motion`], but with the motion that the earlier frames share. Waits
-    /// for those that matter, and also returns how long that took.
-    pub fn derive_motion(&self) -> Result<(FrameMotion, Duration)> {
+    /// Derives the next slice with the motion that the earlier frames share. Waits for those
+    /// that matter. Returns how long that took.
+    pub fn derive_slice<'a>(&'a self, deriver: &mut MotionDeriver<'a>) -> Result<Duration> {
         let waited = Cell::new(Duration::ZERO);
-        let saved = |i| {
+        deriver.derive_slice(|i, slice| {
             let start = Instant::now();
-            let motion = self.reference(i)?.motion.0.wait().as_ref();
+            let motion = self.reference(i)?.motion.0.get(slice)?.wait().as_ref();
             waited.set(waited.get() + start.elapsed());
-            motion
-        };
-        Ok((derive_motion(self, saved)?, waited.get()))
+            Some(SavedRows { motion: motion?, first: slice * SLICE_ROWS / 2 })
+        })?;
+        Ok(waited.get())
     }
 }
 
@@ -454,12 +467,12 @@ impl StreamParser {
         let task = FrameTask {
             id,
             sequence: seq.clone(),
+            motion: Arc::new(MotionSource(Arc::new(SharedMotion::new(&header)))),
             header,
             refs: self.refs.clone(),
             pool: self.pool.clone(),
             tiles: Vec::new(),
             symbols: SharedSymbols::default(),
-            motion: Arc::default(),
         };
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
         self.current = Some(PendingFrame { task, tlayer_id, mlayer_id });

@@ -1,6 +1,6 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
-use super::{Mv, SavedMotion, MV_LIMIT};
+use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS8};
 use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
@@ -92,12 +92,8 @@ impl MotionField {
     }
 }
 
-/// Motion field estimation and the setup of the TIP motion field. `saved` has the
-/// stored motion of each reference.
-pub(super) fn estimate<'s>(
-    frame: &CodedFrame,
-    saved: impl Fn(usize) -> Option<&'s SavedMotion>,
-) -> (MotionField, Trajectories<'s>) {
+/// Prepares the motion field estimation and the setup of the TIP motion field.
+pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
     let Some(header) = frame.header.inter.as_ref().filter(|h| h.use_ref_frame_mvs) else {
         return Default::default();
     };
@@ -106,13 +102,9 @@ pub(super) fn estimate<'s>(
     let sb64 = frame.header.superblock_size.mi_log2() == 4;
     let unit_log2 = if sb64 || header.proj_step == 1 { 3 } else { 4 };
     let estimator = Estimator { frame, header, order_hint: frame.header.order_hint };
-    let projections: Vec<_> = estimator
-        .choose_projections()
-        .into_iter()
-        .filter_map(|projection| estimator.prepare(projection, &saved))
-        .collect();
+    let projections = estimator.choose_projections();
+    let projections = projections.into_iter().map(|p| estimator.prepare(p)).collect();
     let mut tip_offsets = [0; 3];
-    let mut tip_distance = None;
     if header.tip.mode != TipFrameMode::Disabled {
         if let [Some(past), Some(future)] = header.closest {
             let hint = |i: u8| header.order_hints[usize::from(i)];
@@ -121,25 +113,8 @@ pub(super) fn estimate<'s>(
             let distance = if both { distance } else { -distance }.min(MAX_FRAME_DISTANCE);
             let to = |i: u8| relative_dist(frame.header.order_hint, hint(i));
             tip_offsets = [distance, to(past), to(future)];
-            tip_distance = Some(distance);
         }
     }
-
-    let mut mvs = vec![FieldMv::NOTHING; rows * cols];
-    // Several bands for each task, because starting one takes some time as well.
-    let bands = mvs.par_chunks_mut(cols << unit_log2).enumerate().with_min_len(4);
-    bands.for_each_init(SampledField::default, |sampled, (index, mvs)| {
-        let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
-        let mut band = Band { header, layout, top: index << unit_log2, mvs, sampled };
-        for projection in &projections {
-            band.project_frame(projection);
-        }
-        if header.tip.mode == TipFrameMode::Disabled {
-            band.fill_gaps();
-        } else if let Some(distance) = tip_distance {
-            band.prepare_tip(distance);
-        }
-    });
     let trajectories = Trajectories {
         projections,
         references,
@@ -148,7 +123,49 @@ pub(super) fn estimate<'s>(
     };
     let [offset, past, future] = tip_offsets;
     let tip_scales = [past, future].map(|to| scale_factor(to, offset));
+    let mvs = vec![FieldMv::NOTHING; rows * cols];
     (MotionField { mvs, cols, tip_offsets, tip_scales }, trajectories)
+}
+
+impl MotionField {
+    /// Computes the next slice. `saved` has its rows of the stored motion of each reference.
+    pub(super) fn add_slice<'s>(
+        &mut self,
+        header: &InterHeader,
+        trajectories: &mut Trajectories<'s>,
+        slice: usize,
+        saved: impl Fn(usize) -> Option<SavedRows<'s>>,
+    ) {
+        if self.mvs.is_empty() {
+            return;
+        }
+        for projection in &mut trajectories.projections {
+            projection.saved.push(saved(projection.source));
+        }
+        let projections = &trajectories.projections;
+        let Layout { unit_log2, cols, .. } = trajectories.layout;
+        let first = slice * SLICE_ROWS8 * cols;
+        let last = self.mvs.len().min(first + SLICE_ROWS8 * cols);
+        let tip_distance = match header.closest {
+            [Some(_), Some(_)] => Some(self.tip_offsets[0]),
+            _ => None,
+        };
+        // Several bands for each task, because starting one takes some time as well.
+        let bands = self.mvs[first..last].par_chunks_mut(cols << unit_log2).enumerate();
+        bands.with_min_len(4).for_each_init(SampledField::default, |sampled, (index, mvs)| {
+            let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
+            let top = slice * SLICE_ROWS8 + (index << unit_log2);
+            let mut band = Band { header, layout, top, mvs, sampled };
+            for projection in projections {
+                band.project_frame(projection);
+            }
+            if header.tip.mode == TipFrameMode::Disabled {
+                band.fill_gaps();
+            } else if let Some(distance) = tip_distance {
+                band.prepare_tip(distance);
+            }
+        });
+    }
 }
 
 /// A recorded projection of the motion vectors of one list of a reference.
@@ -165,7 +182,8 @@ struct PreparedProjection<'a> {
     source: usize,
     backward: bool,
     target: Option<usize>,
-    saved: &'a SavedMotion,
+    /// The rows of each slice so far, if the reference has no errors.
+    saved: Vec<Option<SavedRows<'a>>>,
     /// For each reference of the reference
     ends: Vec<End>,
 }
@@ -321,13 +339,8 @@ impl Estimator<'_> {
         chosen
     }
 
-    fn prepare<'s>(
-        &self,
-        projection: Projection,
-        saved: impl Fn(usize) -> Option<&'s SavedMotion>,
-    ) -> Option<PreparedProjection<'s>> {
+    fn prepare<'s>(&self, projection: Projection) -> PreparedProjection<'s> {
         let Projection { reference: source, backward, target } = projection;
-        let saved = saved(source)?;
         let hints = &self.header.order_hints[..self.header.num_refs()];
         let sign = if backward { -1 } else { 1 };
         let to_current = relative_dist(hints[source], self.order_hint) * sign;
@@ -347,7 +360,7 @@ impl Estimator<'_> {
             }
         };
         let ends = self.hints_of(source).iter().map(end).collect();
-        Some(PreparedProjection { source, backward, target, saved, ends })
+        PreparedProjection { source, backward, target, saved: Vec::new(), ends }
     }
 }
 
@@ -538,7 +551,8 @@ impl UnitTrajectories {
     }
 
     fn project_frame(&mut self, projection: &PreparedProjection, top: usize, cols: Range<usize>) {
-        let &PreparedProjection { source, backward, target, saved, ref ends } = projection;
+        let &PreparedProjection { source, backward, target, ref saved, ref ends } = projection;
+        let Some(saved) = saved[top / SLICE_ROWS8] else { return };
         let list = usize::from(backward);
         let Layout { step, unit_log2, rows, .. } = self.layout;
         let mut index = 0;
@@ -604,7 +618,8 @@ struct Band<'a> {
 impl Band<'_> {
     /// The projection process of section 7.9.3 without the trajectories.
     fn project_frame(&mut self, projection: &PreparedProjection) {
-        let &PreparedProjection { backward, target, saved, ref ends, .. } = projection;
+        let &PreparedProjection { backward, target, ref saved, ref ends, .. } = projection;
+        let Some(saved) = saved[self.top / SLICE_ROWS8] else { return };
         let sign = if backward { -1 } else { 1 };
         let list = usize::from(backward);
         let layout = self.layout;

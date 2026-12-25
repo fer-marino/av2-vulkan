@@ -11,7 +11,7 @@ use av2_dsp::inter::wedge_mask;
 pub use field::MotionField;
 use field::{project, Trajectories};
 use stack::{lower_precision, Target};
-use std::ops::Range;
+use std::{ops::Range, sync::LazyLock};
 use warp::Area;
 pub use warp::{warp_mv_floor, Shear};
 
@@ -49,9 +49,37 @@ pub struct FrameMotion {
     /// In the order of [`ParsedFrame::blocks`].
     pub blocks: Vec<BlockMotion>,
     warps: Vec<[WarpParams; 2]>,
+    /// Ranges of the blocks in each slice, one for each tile there.
+    slices: Vec<Vec<Range<usize>>>,
+}
+
+/// Number of rows of a slice in 4x4 units. The motion of a slice depends only on the same
+/// rows of the stored motion of earlier frames, so that several frames can be derived at
+/// the same time. This is the size of the largest superblock.
+pub const SLICE_ROWS: usize = 64;
+/// The same in 8x8 units.
+const SLICE_ROWS8: usize = SLICE_ROWS / 2;
+
+/// Rows of [`SavedMotion`].
+#[derive(Clone, Copy, Debug)]
+pub struct SavedRows<'a> {
+    pub motion: &'a SavedMotion,
+    /// The row of the frame where `motion` starts, in 8x8 units.
+    pub first: usize,
+}
+
+impl<'a> SavedRows<'a> {
+    fn row(&self, row8: usize) -> &'a [SavedMv] {
+        self.motion.row(row8 - self.first)
+    }
 }
 
 impl FrameMotion {
+    /// The blocks of a slice, tile by tile.
+    pub fn blocks_in(&self, slice: usize) -> impl Iterator<Item = usize> + '_ {
+        self.slices.get(slice).into_iter().flatten().cloned().flatten()
+    }
+
     /// LocalWarpParams of a block, if its motion mode uses them.
     pub fn warp_params(&self, block: usize) -> Option<&[WarpParams; 2]> {
         self.warps.get((self.blocks[block].warp as usize).wrapping_sub(1))
@@ -140,6 +168,7 @@ struct Deriver<'a> {
     header: &'a InterHeader,
     motion: FrameMotion,
     trajectories: Trajectories<'a>,
+    next_slice: usize,
     mi_rows: usize,
     mi_cols: usize,
     /// Superblock size in 4x4 units.
@@ -160,56 +189,110 @@ struct Deriver<'a> {
 /// Derives the motion of all blocks. `saved` returns the stored motion of a reference of
 /// the frame. It is only called for those that matter.
 pub fn derive_motion<'s>(
-    frame: &CodedFrame,
+    frame: &'s CodedFrame,
     saved: impl Fn(usize) -> Option<&'s SavedMotion>,
 ) -> Result<FrameMotion> {
-    if frame.header.inter.is_none() && frame.header.intrabc.is_none() {
-        return Ok(FrameMotion::default());
+    let mut deriver = MotionDeriver::new(frame);
+    while !deriver.is_complete() {
+        deriver.derive_slice(|i, _| Some(SavedRows { motion: saved(i)?, first: 0 }))?;
     }
-    let mut motion = FrameMotion::default();
-    motion.blocks.reserve(frame.parsed.blocks.len());
-    // Intra block copy uses nothing of the header for inter frames.
-    let empty = InterHeader::default();
-    let header = frame.header.inter.as_ref().unwrap_or(&empty);
-    let mut trajectories = Trajectories::default();
-    if frame.header.inter.is_some() {
-        (motion.field, trajectories) = field::estimate(frame, saved);
-    }
-    let mut deriver = Deriver {
-        frame,
-        header,
-        motion,
-        trajectories,
-        mi_rows: frame.header.mi_rows as usize,
-        mi_cols: frame.header.mi_cols as usize,
-        sb4: 1 << frame.header.superblock_size.mi_log2(),
-        tile_rows: 0..0,
-        tile_cols: 0..0,
-        mv_banks: Default::default(),
-        warp_banks: Default::default(),
-        warp_hits: 0,
-        mv_hits: 0,
-        remaining_hits: 0,
-        unit_hits: 0,
-    };
-    let mut superblock = None;
-    for (index, block) in frame.parsed.blocks.iter().enumerate() {
-        let (row, col) = (usize::from(block.mi_row), usize::from(block.mi_col));
-        let current = (row / deriver.sb4, col / deriver.sb4);
-        if superblock != Some(current) {
-            superblock = Some(current);
-            deriver.start_superblock(index, current.0 * deriver.sb4, current.1 * deriver.sb4);
+    Ok(deriver.finish())
+}
+
+/// Derives the motion of the blocks of a frame slice by slice.
+pub struct MotionDeriver<'a>(Deriver<'a>);
+
+impl<'a> MotionDeriver<'a> {
+    pub fn new(frame: &'a CodedFrame) -> Self {
+        // Intra block copy uses nothing of the header for inter frames.
+        static EMPTY: LazyLock<InterHeader> = LazyLock::new(InterHeader::default);
+        let header = frame.header.inter.as_ref().unwrap_or(&EMPTY);
+        let mut motion = FrameMotion::default();
+        let mut trajectories = Trajectories::default();
+        let mi_rows = frame.header.mi_rows as usize;
+        motion.slices = vec![Vec::new(); mi_rows.div_ceil(SLICE_ROWS)];
+        if frame.header.inter.is_some() || frame.header.intrabc.is_some() {
+            let blocks = &frame.parsed.blocks;
+            motion.blocks = vec![BlockMotion::default(); blocks.len()];
+            let mut start = 0;
+            let slice_of = |block: &Block| usize::from(block.mi_row) / SLICE_ROWS;
+            for run in blocks.chunk_by(|a, b| slice_of(a) == slice_of(b)) {
+                motion.slices[slice_of(&run[0])].push(start..start + run.len());
+                start += run.len();
+            }
         }
-        if !frame.parsed.active.at(row / 16, col / 16) {
-            // The motion vector is zero, and the banks do not change.
-            deriver.motion.blocks.push(BlockMotion { cwp: block.inter.cwp, ..Default::default() });
-            continue;
+        if frame.header.inter.is_some() {
+            (motion.field, trajectories) = field::start(frame);
         }
-        let motion = if block.is_inter { deriver.derive(index)? } else { BlockMotion::default() };
-        deriver.motion.blocks.push(motion);
-        deriver.update_banks(index);
+        Self(Deriver {
+            frame,
+            header,
+            motion,
+            trajectories,
+            next_slice: 0,
+            mi_rows,
+            mi_cols: frame.header.mi_cols as usize,
+            sb4: 1 << frame.header.superblock_size.mi_log2(),
+            tile_rows: 0..0,
+            tile_cols: 0..0,
+            mv_banks: Default::default(),
+            warp_banks: Default::default(),
+            warp_hits: 0,
+            mv_hits: 0,
+            remaining_hits: 0,
+            unit_hits: 0,
+        })
     }
-    Ok(deriver.motion)
+
+    /// Whether there are no more slices.
+    pub fn is_complete(&self) -> bool {
+        self.0.next_slice == self.0.motion.slices.len()
+    }
+
+    /// The motion of the slices so far.
+    pub fn motion(&self) -> &FrameMotion {
+        &self.0.motion
+    }
+
+    pub fn finish(self) -> FrameMotion {
+        self.0.motion
+    }
+
+    /// Derives the next slice. `saved` returns the rows of a slice of the stored motion of a
+    /// reference of the frame. It is only called for the references that matter.
+    pub fn derive_slice(
+        &mut self,
+        saved: impl Fn(usize, usize) -> Option<SavedRows<'a>>,
+    ) -> Result<()> {
+        let deriver = &mut self.0;
+        let (frame, slice) = (deriver.frame, deriver.next_slice);
+        deriver.next_slice += 1;
+        let Deriver { header, motion, trajectories, .. } = deriver;
+        motion.field.add_slice(header, trajectories, slice, |i| saved(i, slice));
+        for run in motion.slices[slice].clone() {
+            let mut superblock = None;
+            for index in run {
+                let block = &frame.parsed.blocks[index];
+                let (row, col) = (usize::from(block.mi_row), usize::from(block.mi_col));
+                let sb4 = deriver.sb4;
+                let current = (row / sb4, col / sb4);
+                if superblock != Some(current) {
+                    superblock = Some(current);
+                    deriver.start_superblock(index, current.0 * sb4, current.1 * sb4);
+                }
+                if !frame.parsed.active.at(row / 16, col / 16) {
+                    // The motion vector is zero, and the banks do not change.
+                    deriver.motion.blocks[index].cwp = block.inter.cwp;
+                    continue;
+                }
+                if block.is_inter {
+                    deriver.motion.blocks[index] = deriver.derive(index)?;
+                }
+                deriver.update_banks(index);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Deriver<'_> {
@@ -557,83 +640,168 @@ pub fn save_motion(
     motion: &FrameMotion,
     refined: impl Fn(usize, usize) -> [Mv; 2],
 ) -> SavedMotion {
-    let (rows, cols) = (frame.header.mi_rows as usize / 2, frame.header.mi_cols as usize / 2);
-    const NO_MOTION: SavedMv = SavedMv { refs: [NONE; 2], mvs: [[0; 2]; 2] };
-    let mut saved = Grid::new(rows, cols, NO_MOTION);
-    let Some(header) = &frame.header.inter else { return saved };
-    if !frame.sequence.enable_ref_frame_mvs {
-        return saved;
-    }
-    let closest = header.closest.map(|c| c.map_or(NONE, |c| c as i8));
-    let tip_refs = [closest[0], if header.tip.weight == 16 { NONE } else { closest[1] }];
-    if header.tip.mode == TipFrameMode::AsOutput {
-        for row8 in 0..rows {
-            for col8 in 0..cols {
-                let mvs = refined(row8 * 2, col8 * 2);
-                saved.set(row8, col8, pack(header, tip_refs, mvs));
-            }
-        }
-        return saved;
-    }
-    for (index, b) in frame.parsed.blocks.iter().enumerate() {
-        if !b.is_inter {
-            // Several small blocks can share an entry; the last one counts.
-            if b.has_luma && b.size.w4().min(b.size.h4()) == 1 {
-                let size = (b.size.h4().div_ceil(2), b.size.w4().div_ceil(2));
-                saved.fill((usize::from(b.mi_row) / 2, usize::from(b.mi_col) / 2), size, NO_MOTION);
-            }
-            continue;
-        }
-        let m = &b.inter;
-        let tip = m.ref_frame[0] == TIP;
-        let is_refined = stores_refined_mvs(frame, b);
-        let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
-        let mask = match m.compound_type {
-            CompoundType::Wedge { index, sign } if is_reference(m.ref_frame[1]) => {
-                Some(wedge_mask(b.size.width(), b.size.height(), index.into(), sign))
-            }
-            _ => None,
-        };
-        for r in (0..b.size.h4()).step_by(2) {
-            for c in (0..b.size.w4()).step_by(2) {
-                let (row4, col4) = (row + r, col + c);
-                if row4 >= rows * 2 || col4 >= cols * 2 {
-                    continue;
-                }
-                let mut refs = if tip { tip_refs } else { m.ref_frame };
-                if let Some(mask) = &mask {
-                    let at = |i: usize| (r * 4 + i / 8) * b.size.width() + c * 4 + i % 8;
-                    if (0..64).filter(|&i| mask[at(i)] > 60).count() >= 60 {
-                        refs[1] = NONE;
-                    } else if (0..64).filter(|&i| mask[at(i)] < 4).count() >= 60 {
-                        refs[0] = NONE;
-                    }
-                }
-                let warp_mv =
-                    |params| warp::mv_at(params, row4 as i32 * 4 + 4, col4 as i32 * 4 + 4, 0);
-                let mvs = if is_refined {
-                    refined(row4, col4)
-                } else if tip {
-                    motion.tip_mvs(frame, index, row4, col4)
-                } else {
-                    [0, 1].map(|list| match motion.warp_params(index) {
-                        _ if !(0..TIP).contains(&refs[list]) => [0; 2],
-                        Some(params) if !header.force_integer_mv => warp_mv(&params[list]),
-                        _ if matches!(b.y_mode, GLOBALMV | GLOBAL_GLOBALMV)
-                            && header.gm_warped[refs[list] as usize]
-                            && b.size.w4().min(b.size.h4()) >= 2
-                            && !header.force_integer_mv =>
-                        {
-                            warp_mv(&header.gm_params[refs[list] as usize])
-                        }
-                        _ => motion.blocks[index].mvs[list],
-                    })
-                };
-                saved.set(row4 / 2, col4 / 2, pack(header, refs, mvs));
-            }
-        }
+    let cols = frame.header.mi_cols as usize / 2;
+    let mut saved = Grid::new(0, cols, NO_MOTION);
+    for slice in 0..(frame.header.mi_rows as usize).div_ceil(SLICE_ROWS) {
+        let rows = UnrefinedMotion::new(frame, motion, slice)
+            .finish(frame, |index| refined(index / cols * 2, index % cols * 2));
+        saved.append(rows);
     }
     saved
+}
+
+const NO_MOTION: SavedMv = SavedMv { refs: [NONE; 2], mvs: [[0; 2]; 2] };
+
+/// The motion vectors that a slice of a frame stores for later frames, before those that
+/// the prediction refines are known.
+pub struct UnrefinedMotion {
+    motion: SavedMotion,
+    /// The first position of the slice
+    first: usize,
+    /// The positions in `motion` that need refined motion vectors, and the references of
+    /// these.
+    refined: Vec<(u32, [i8; 2])>,
+}
+
+impl UnrefinedMotion {
+    /// The slice must be derived.
+    pub fn new(frame: &CodedFrame, motion: &FrameMotion, slice: usize) -> Self {
+        let cols = frame.header.mi_cols as usize / 2;
+        let end = (frame.header.mi_rows as usize / 2).min((slice + 1) * SLICE_ROWS8);
+        let top = slice * SLICE_ROWS8;
+        let mut new = Self {
+            motion: Grid::new(end - top, cols, NO_MOTION),
+            first: top * cols,
+            refined: Vec::new(),
+        };
+        let header = frame.header.inter.as_ref();
+        if let Some(header) = header.filter(|_| frame.sequence.enable_ref_frame_mvs) {
+            new.fill(frame, header, motion, slice);
+        }
+        new
+    }
+
+    fn fill(
+        &mut self,
+        frame: &CodedFrame,
+        header: &InterHeader,
+        motion: &FrameMotion,
+        slice: usize,
+    ) {
+        let Self { motion: saved, refined, .. } = self;
+        let (top, rows, cols) = (slice * SLICE_ROWS, saved.rows * 2, saved.cols * 2);
+        let closest = header.closest.map(|c| c.map_or(NONE, |c| c as i8));
+        let tip_refs = [closest[0], if header.tip.weight == 16 { NONE } else { closest[1] }];
+        if header.tip.mode == TipFrameMode::AsOutput {
+            refined.extend((0..saved.rows * saved.cols).map(|at| (at as u32, tip_refs)));
+            return;
+        }
+        for index in motion.blocks_in(slice) {
+            let b = &frame.parsed.blocks[index];
+            // Rows count from the start of the slice.
+            let (row, col) = (usize::from(b.mi_row) - top, usize::from(b.mi_col));
+            let at = (row / 2, col / 2);
+            let size = (b.size.h4().div_ceil(2), b.size.w4().div_ceil(2));
+            if !b.is_inter {
+                // Several small blocks can share an entry; the last one counts.
+                if b.has_luma && b.size.w4().min(b.size.h4()) == 1 {
+                    saved.fill(at, size, NO_MOTION);
+                }
+                continue;
+            }
+            let m = &b.inter;
+            let tip = m.ref_frame[0] == TIP;
+            let is_refined = stores_refined_mvs(frame, b);
+            let mask = match m.compound_type {
+                CompoundType::Wedge { index, sign } if is_reference(m.ref_frame[1]) => {
+                    Some(wedge_mask(b.size.width(), b.size.height(), index.into(), sign))
+                }
+                _ => None,
+            };
+            let is_global = |reference: i8| {
+                matches!(b.y_mode, GLOBALMV | GLOBAL_GLOBALMV)
+                    && header.gm_warped[reference as usize]
+                    && b.size.w4().min(b.size.h4()) >= 2
+                    && !header.force_integer_mv
+            };
+            let warps = motion.warp_params(index);
+            let is_global = |&reference: &i8| (0..TIP).contains(&reference) && is_global(reference);
+            let is_uniform = !tip && !is_refined && mask.is_none() && warps.is_none();
+            if is_uniform && !m.ref_frame.iter().any(is_global) {
+                let mvs = std::array::from_fn(|list| {
+                    let used = (0..TIP).contains(&m.ref_frame[list]);
+                    if used {
+                        motion.blocks[index].mvs[list]
+                    } else {
+                        [0; 2]
+                    }
+                });
+                saved.fill(at, size, pack(header, m.ref_frame, mvs));
+                continue;
+            }
+            for r in (0..b.size.h4()).step_by(2) {
+                for c in (0..b.size.w4()).step_by(2) {
+                    let (row4, col4) = (row + r, col + c);
+                    if row4 >= rows || col4 >= cols {
+                        continue;
+                    }
+                    let mut refs = if tip { tip_refs } else { m.ref_frame };
+                    if let Some(mask) = &mask {
+                        let at = |i: usize| (r * 4 + i / 8) * b.size.width() + c * 4 + i % 8;
+                        if (0..64).filter(|&i| mask[at(i)] > 60).count() >= 60 {
+                            refs[1] = NONE;
+                        } else if (0..64).filter(|&i| mask[at(i)] < 4).count() >= 60 {
+                            refs[0] = NONE;
+                        }
+                    }
+                    let warp_mv = |params| {
+                        let (y, x) = ((top + row4) as i32 * 4 + 4, col4 as i32 * 4 + 4);
+                        warp::mv_at(params, y, x, 0)
+                    };
+                    let mvs = if is_refined {
+                        let at = row4 / 2 * saved.cols + col4 / 2;
+                        refined.push((at as u32, refs));
+                        continue;
+                    } else if tip {
+                        motion.tip_mvs(frame, index, top + row4, col4)
+                    } else {
+                        [0, 1].map(|list| match warps {
+                            _ if !(0..TIP).contains(&refs[list]) => [0; 2],
+                            Some(params) if !header.force_integer_mv => warp_mv(&params[list]),
+                            _ if is_global(&refs[list]) => {
+                                warp_mv(&header.gm_params[refs[list] as usize])
+                            }
+                            _ => motion.blocks[index].mvs[list],
+                        })
+                    };
+                    saved.set(row4 / 2, col4 / 2, pack(header, refs, mvs));
+                }
+            }
+        }
+    }
+
+    /// Whether nothing is missing.
+    pub fn is_complete(&self) -> bool {
+        self.refined.is_empty()
+    }
+
+    /// The first and the end of the positions of the slice, in 8x8 units in raster order.
+    pub fn positions(&self) -> Range<usize> {
+        self.first..self.first + self.motion.rows * self.motion.cols
+    }
+
+    /// `refined` returns the refined motion vectors at a position of the frame.
+    pub fn finish(self, frame: &CodedFrame, refined: impl Fn(usize) -> [Mv; 2]) -> SavedMotion {
+        let Self { mut motion, first, refined: missing } = self;
+        if let Some(header) = &frame.header.inter {
+            for (at, refs) in missing {
+                let at = at as usize;
+                let (row, col) = (at / motion.cols, at % motion.cols);
+                motion.set(row, col, pack(header, refs, refined(first + at)));
+            }
+        }
+        motion
+    }
 }
 
 /// Drops motion vectors that are too long, orders the others by their reference

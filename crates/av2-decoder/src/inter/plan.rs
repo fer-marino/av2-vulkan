@@ -115,7 +115,7 @@ pub struct InterPlan {
     /// In decoding order. They follow the prediction of all parts.
     pub blends: Vec<BlendStep>,
     pub sub_pus: SubPus,
-    /// Whether any part has [`part_flags::STORE`].
+    /// Whether any of `parts` has [`part_flags::STORE`].
     pub stores_mvs: bool,
 }
 
@@ -124,29 +124,52 @@ const PART: usize = 16;
 impl InterPlan {
     pub fn new(frame: &CodedFrame, motion: &FrameMotion) -> Self {
         let mut plan = Self::default();
+        for slice in 0..(frame.header.mi_rows as usize).div_ceil(SLICE_ROWS) {
+            plan.add_slice(frame, motion, slice);
+        }
+        plan.finish();
+        plan
+    }
+
+    /// Adds the blocks of a slice of the frame, whose motion must be known.
+    pub fn add_slice(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
         let Some(header) = &frame.header.inter else {
             if frame.header.intrabc.is_some() {
-                (0..frame.parsed.blocks.len()).for_each(|i| plan.add_copies(frame, motion, i));
+                motion.blocks_in(slice).for_each(|i| self.add_copies(frame, motion, i));
             }
-            return plan;
+            return;
         };
         let mut predictor = InterPredictor::new(frame, header, motion, &[]);
+        let start = self.parts.len();
         if predictor.is_tip_output() {
-            plan.add_tip(&predictor);
+            self.add_tip(&predictor, slice);
         } else {
-            for index in 0..frame.parsed.blocks.len() {
+            predictor.sub_pus = self.sub_pus.take();
+            for index in motion.blocks_in(slice) {
                 let b = &frame.parsed.blocks[index];
                 predictor.start_block(b);
                 if b.inter.intrabc.is_some() {
-                    plan.add_copies(frame, motion, index);
+                    self.add_copies(frame, motion, index);
                 } else if b.is_inter {
-                    plan.add_block(&mut predictor, index);
+                    self.add_block(&mut predictor, index);
                 }
             }
+            self.sub_pus = predictor.sub_pus;
         }
-        plan.stores_mvs = plan.parts.iter().any(|p| p.flags & STORE != 0);
-        plan.sub_pus = predictor.sub_pus;
-        plan
+        self.stores_mvs |= self.parts[start..].iter().any(|p| p.flags & STORE != 0);
+    }
+
+    /// Must follow the last slice.
+    pub fn finish(&mut self) {
+        // Slices take blocks from several tiles.
+        self.blends.sort_by_key(|step| step.block);
+    }
+
+    /// Makes room for the parts of other slices.
+    pub fn clear_parts(&mut self) {
+        self.parts.clear();
+        self.warps.clear();
+        self.stores_mvs = false;
     }
 
     fn add_copies(&mut self, frame: &CodedFrame, motion: &FrameMotion, index: usize) {
@@ -295,11 +318,12 @@ impl InterPlan {
     }
 
     /// The parts of a frame that the motion field alone predicts.
-    fn add_tip(&mut self, predictor: &InterPredictor) {
+    fn add_tip(&mut self, predictor: &InterPredictor, slice: usize) {
         let (rows, cols) = predictor.size;
         let chroma = if predictor.has_chroma() { CHROMA } else { 0 };
         let size = predictor.tip_part_size();
-        for row in (0..rows).step_by(size / 4) {
+        let slice = slice * SLICE_ROWS..rows.min((slice + 1) * SLICE_ROWS);
+        for row in slice.step_by(size / 4) {
             for col in (0..cols).step_by(size / 4) {
                 let unit = predictor.tip_unit(size);
                 let flag = |on: bool, flag: u32| if on { flag } else { 0 };

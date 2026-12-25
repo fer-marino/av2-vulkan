@@ -1,5 +1,5 @@
 use crate::{
-    frame::{PreparedFrame, SaveTask, Savers, Slot},
+    frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions, MISSING_REFERENCE},
     Context, Error, FrameTimes, GrainPass, Picture, Result,
 };
 use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
@@ -21,7 +21,7 @@ const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one.
 const MAX_FRAME_THREADS: usize = 16;
 /// Threads that store refined motion vectors. Mostly they wait for the device.
-const SAVE_THREADS: usize = 3;
+const SAVE_THREADS: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -53,6 +53,8 @@ impl PendingPicture {
 
 /// A frame for one of the threads.
 struct Job {
+    /// The position in the stream
+    number: u64,
     task: Option<FrameTask>,
     refs: Vec<Option<PendingPicture>>,
     picture: PendingPicture,
@@ -86,22 +88,19 @@ struct Trace {
 }
 
 impl Trace {
-    const HEADER: &str = "display order, ms: start, symbols, prepared (waited for motion), \
-        references, slot, submitted\n";
+    const HEADER: &str = "display order, ms: start, symbols, prepared, slot, submitted \
+        (waited for motion, references)\n";
 
     fn new() -> Option<Self> {
         let path = std::env::var_os("AV2_TRACE")?;
         Some(Self { path, start: Instant::now(), lines: Mutex::new(Self::HEADER.into()) })
     }
 
-    fn add(&self, order: i32, steps: [Instant; 6], waited: Duration) {
-        let [start, symbols, prepared, references, slot, submitted] =
-            steps.map(|step| (step - self.start).as_secs_f64() * 1e3);
-        let waited = waited.as_secs_f64() * 1e3;
-        *lock(&self.lines) += &format!(
-            "{order}: {start:.2} {symbols:.2} {prepared:.2} ({waited:.2}) {references:.2} \
-             {slot:.2} {submitted:.2}\n"
-        );
+    fn add(&self, order: i32, steps: [Instant; 5], waits: [Duration; 2]) {
+        let steps = steps.map(|step| format!("{:.2}", (step - self.start).as_secs_f64() * 1e3));
+        let [motion, references] = waits.map(|wait| wait.as_secs_f64() * 1e3);
+        let steps = steps.join(" ");
+        *lock(&self.lines) += &format!("{order}: {steps} ({motion:.2} {references:.2})\n");
     }
 }
 
@@ -113,13 +112,56 @@ impl Drop for Trace {
     }
 }
 
+struct Slots {
+    /// Those that no thread uses, the one with the oldest frame first.
+    free: VecDeque<Slot>,
+    /// The number of the job that gets the next one.
+    next: u64,
+}
+
+/// The right of a job to take a slot. Frames take them in the order of the stream, because
+/// they wait for earlier frames while they have one. A job that ends early passes.
+struct Turn<'a> {
+    workshop: &'a Workshop,
+    number: u64,
+    is_over: bool,
+}
+
+impl<'a> Turn<'a> {
+    fn wait(&self, needs_slot: bool) -> MutexGuard<'a, Slots> {
+        let slots = lock(&self.workshop.slots);
+        let must_wait =
+            |slots: &mut Slots| slots.next != self.number || needs_slot && slots.free.is_empty();
+        let slots = self.workshop.slots_changed.wait_while(slots, must_wait);
+        slots.unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until the device is done with an old frame.
+    fn take_slot(mut self) -> Slot {
+        let mut slots = self.wait(true);
+        self.is_over = true;
+        slots.next += 1;
+        let slot = slots.free.pop_front().expect("there is one");
+        drop(slots);
+        self.workshop.slots_changed.notify_all();
+        slot
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.is_over {
+            self.wait(false).next += 1;
+            self.workshop.slots_changed.notify_all();
+        }
+    }
+}
+
 /// What the threads that decode frames share.
 struct Workshop {
-    context: Arc<Context>,
     jobs: Mutex<Receiver<Job>>,
-    /// Those that no thread uses, the one with the oldest frame first.
-    slots: Mutex<VecDeque<Slot>>,
-    slot_returned: Condvar,
+    slots: Mutex<Slots>,
+    slots_changed: Condvar,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
     trace: Option<Trace>,
 }
@@ -138,46 +180,45 @@ impl Workshop {
     }
 
     fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<Arc<Picture>> {
+        let turn = Turn { workshop: self, number: job.number, is_over: false };
         let task = job.task.take().ok_or(Error::Stopped)?;
-        let taken = Instant::now();
+        let start = Instant::now();
         let frame = task.run()?;
         let symbols = Instant::now();
         let order = frame.header.order_hint;
-        let frame = PreparedFrame::new(&self.context, frame.into())?;
-        let waited = frame.times().wait;
-        let start = Instant::now();
-        let missing = av2_bitstream::Error::Invalid("missing reference frame");
-        // The threads never wait for each other while they use a slot.
-        let refs = job.refs.iter().map(|r| r.as_ref()?.wait().cloned());
-        let refs = refs.collect::<Option<Vec<_>>>().ok_or(missing)?;
-        let submitted = Instant::now();
-        let mut slot = self.take_slot();
+        let frame = PreparedFrame::new(frame.into());
+        let prepared = Instant::now();
+        let mut slot = turn.take_slot();
         let finished = slot.finish();
         let free = Instant::now();
+        let reference = |i: usize| {
+            let picture = job.refs.get(i).and_then(Option::as_ref).and_then(PendingPicture::wait);
+            Ok(picture.ok_or(MISSING_REFERENCE)?.clone())
+        };
+        let slices = Submissions::Slices;
+        let decoded = match &finished {
+            Ok(_) => slot.start(frame, reference, Stage::Restoration, slices, saver),
+            Err(_) => Err(Error::Stopped),
+        };
         {
             let (times, waits) = &mut *lock(&self.times);
+            let own = slot.times().copied().unwrap_or_default();
             waits.frames += 1;
-            waits.motion += waited;
-            waits.references += submitted - start;
-            waits.device += free - submitted;
+            waits.motion += own.wait;
+            waits.references += own.references;
+            waits.device += free - prepared;
             if let Ok(Some(last)) = finished {
                 *times = last;
             }
+            if let Some(trace) = &self.trace {
+                let steps = [start, symbols, prepared, free, Instant::now()];
+                trace.add(order, steps, [own.wait, own.references]);
+            }
         }
-        let decoded = finished.and_then(|_| slot.start(frame, refs, Stage::Restoration, saver));
-        if let Some(trace) = &self.trace {
-            let steps = [taken, symbols, start, submitted, free, Instant::now()];
-            trace.add(order, steps, waited);
-        }
-        lock(&self.slots).push_back(slot);
-        self.slot_returned.notify_one();
+        lock(&self.slots).free.push_back(slot);
+        self.slots_changed.notify_all();
+        finished?;
         Ok(decoded?.picture)
-    }
-
-    fn take_slot(&self) -> Slot {
-        let slots = lock(&self.slots);
-        let slots = self.slot_returned.wait_while(slots, |slots| slots.is_empty());
-        slots.unwrap_or_else(|e| e.into_inner()).pop_front().expect("there is one")
     }
 }
 
@@ -215,10 +256,9 @@ impl Decoder {
         let (jobs, tasks) = channel();
         let times = Arc::<Mutex<_>>::default();
         let workshop = Arc::new(Workshop {
-            context: context.clone(),
             jobs: Mutex::new(tasks),
-            slots: Mutex::new(slots),
-            slot_returned: Condvar::new(),
+            slots: Mutex::new(Slots { free: slots, next: 0 }),
+            slots_changed: Condvar::new(),
             times: times.clone(),
             trace: Trace::new(),
         });
@@ -226,6 +266,7 @@ impl Decoder {
         let parse = move || {
             let mut parser = StreamParser::default();
             let mut store = FrameStore::<PendingPicture>::default();
+            let mut numbers = 0..;
             let mut read = |obu: Option<&Obu>| -> Result<OutputPart> {
                 let part = ParsedPart::read(&mut parser, obu)?;
                 let mut decoded = Vec::new();
@@ -233,8 +274,9 @@ impl Decoder {
                     let picture = PendingPicture::default();
                     decoded.push(picture.clone());
                     let (task, refs) = (Some(task), refs.to_vec());
+                    let number = numbers.next().unwrap_or_default();
                     // Fails only if the other threads are gone. Then the picture tells so.
-                    let _ = jobs.send(Job { task, refs, picture: picture.clone() });
+                    let _ = jobs.send(Job { number, task, refs, picture: picture.clone() });
                     Ok::<_, Error>(picture)
                 })?;
                 Ok((decoded, shown))

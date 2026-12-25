@@ -333,21 +333,18 @@ pub(crate) struct Submission {
     pool: vk::CommandPool,
     /// `TIMESTAMPS` queries; null if the queue does not support them.
     queries: vk::QueryPool,
-    buffers: [vk::CommandBuffer; Self::PARTS],
+    buffers: Vec<vk::CommandBuffer>,
     used: usize,
     last: Point,
 }
 
 impl Submission {
-    /// Command buffers between two resets.
-    const PARTS: usize = 2;
-
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         let mut new = Self {
             context: context.clone(),
             pool: vk::CommandPool::null(),
             queries: vk::QueryPool::null(),
-            buffers: Default::default(),
+            buffers: Vec::new(),
             used: 0,
             last: Point::default(),
         };
@@ -356,10 +353,6 @@ impl Submission {
             .queue_family_index(context.queue_family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         new.pool = unsafe { device.create_command_pool(&info, None)? };
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(new.pool)
-            .command_buffer_count(Self::PARTS as u32);
-        new.buffers.copy_from_slice(&unsafe { device.allocate_command_buffers(&info)? });
         if context.timestamp_bits != 0 {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
@@ -393,6 +386,12 @@ impl Submission {
         record: impl FnOnce(Commands),
     ) -> Result<Point> {
         let device = &self.context.device;
+        if self.used == self.buffers.len() {
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .command_buffer_count(1);
+            self.buffers.extend(unsafe { device.allocate_command_buffers(&info)? });
+        }
         let commands = Commands { raw: self.buffers[self.used], queries: self.queries };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
