@@ -324,7 +324,7 @@ fn read_units<T: Copy>(row: &[T], ss_x: u32, cols: usize, to: &mut Vec<T>) {
     if ss_x == 0 {
         to.extend_from_slice(&row[..cols]);
     } else {
-        to.extend(row.chunks_exact(2).take(cols).map(|pair| pair[0]));
+        to.extend(row.as_chunks::<2>().0.iter().take(cols).map(|pair| pair[0]));
     }
 }
 

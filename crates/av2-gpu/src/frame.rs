@@ -138,22 +138,6 @@ impl RestTask {
 }
 
 impl PreparedFrame {
-    pub fn tmp(&self) -> [f64; 5] {
-        let s = Instant::now();
-        if self.inter.stores_mvs {
-            self.frame
-                .share_motion(Some(save_motion(&self.frame, &self.motion, |_, _| [[0; 2]; 2])));
-        }
-        let r = self.rest.recv().unwrap();
-        let m = |d: Duration| d.as_secs_f64() * 1e3;
-        [
-            m(self.times.motion),
-            m(self.times.prepare),
-            m(self.times.save) + m(s.elapsed()),
-            m(r.time),
-            0.0,
-        ]
-    }
     /// Waits for the motion vectors of earlier frames. If the device refines these, the
     /// frames must be passed to [`FramePass::submit`] in the meantime.
     pub fn new(context: &Context, frame: Arc<CodedFrame>) -> Result<Self> {
