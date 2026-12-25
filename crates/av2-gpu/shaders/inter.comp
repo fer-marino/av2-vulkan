@@ -383,6 +383,17 @@ ivec4 limits[2];
 ivec2 blockSize[2];
 int blockRows[2];
 
+// Whether the whole part moves by the same vector in a reference without scaling, as most
+// do. Then all of its samples have the same filters.
+bool plain[2];
+struct Plain {
+    ivec2 start;         // the sample that the first one of the part moves to
+    ivec2 phase;         // of the filters
+    int offset, stride;  // of the reference
+    int across[8], down[8];
+};
+Plain plains[2];
+
 bool isWarped(int list) { return has(WARP << list); }
 
 ivec2 motionOf(int list, ivec2 block) {
@@ -520,6 +531,69 @@ int vertical(int list, ivec2 at) {
     return round2(sum, postRound);
 }
 
+void preparePlain(int list) {
+    Track t = blockTrack(list, ivec2(0));
+    ivec2 phase = t.start >> 6 & 15;
+    int index = referenceIndex(list);
+    plains[list].start = (t.start >> 10) + position - origin;
+    plains[list].phase = phase;
+    plains[list].offset = references[index].planes[plane].offset;
+    plains[list].stride = references[index].planes[plane].stride;
+    int across = subpelFilter(originSize.x) + phase.x * 8;
+    int down = subpelFilter(originSize.y) + phase.y * 8;
+    for (int i = 0; i < 8; i++) {
+        plains[list].across[i] = tables[across + i];
+        plains[list].down[i] = tables[down + i];
+    }
+}
+
+// Like horizontal() and vertical(). The filters for phase 0 only have the weight 128 at
+// index 3.
+int plainHorizontal(int list, int x, int row) {
+    ivec2 at = plains[list].start + ivec2(x, row - 3);
+    int line = plains[list].offset
+        + clamp(at.y, limits[list].y, limits[list].w) * plains[list].stride;
+    Picture picture = Picture(references[referenceIndex(list)].address);
+    if (plains[list].phase.x == 0) {
+        int i = line + clamp(at.x, limits[list].x, limits[list].z);
+        return int(picture.words[i >> 1] >> ((i & 1) * 16) & 0xffffu) << 4;
+    }
+    at.x -= 3;
+    int sum = 0;
+    if (at.x >= limits[list].x && at.x + 7 <= limits[list].z) {
+        // The eight samples are in five words if the first one is odd.
+        int i = line + at.x;
+        bool odd = (i & 1) != 0;
+        uint word = picture.words[i >> 1];
+        for (int t = 0; t < 8; t += 2) {
+            uint next = t < 6 || odd ? picture.words[(i >> 1) + t / 2 + 1] : 0u;
+            uint pair = odd ? word >> 16 | next << 16 : word;
+            sum += plains[list].across[t] * int(pair & 0xffffu)
+                + plains[list].across[t + 1] * int(pair >> 16);
+            word = next;
+        }
+    } else {
+        for (int t = 0; t < 8; t++) {
+            int i = line + clamp(at.x + t, limits[list].x, limits[list].z);
+            sum += plains[list].across[t]
+                * int(picture.words[i >> 1] >> ((i & 1) * 16) & 0xffffu);
+        }
+    }
+    return round2(sum, 3);
+}
+
+int plainVertical(int list, ivec2 at) {
+    int i = at.y * 16 + at.x;
+    if (plains[list].phase.y == 0) return round2(filtered[list][i + 48] << 7, postRound);
+    int sum = 0;
+    for (int t = 0; t < 8; t++) sum += plains[list].down[t] * filtered[list][i + t * 16];
+    return round2(sum, postRound);
+}
+
+int predicted(int list, ivec2 at) {
+    return plain[list] ? plainVertical(list, at) : vertical(list, at);
+}
+
 // Whether the sample at `at` moves to a position inside the reference frame.
 int isInside(int list, ivec2 at) {
     Track t = blockTrack(list, at / blockSize[list]);
@@ -537,9 +611,9 @@ int maskAt(ivec2 at) {
 }
 
 int combined(ivec2 at, Wedge wedge) {
-    int first = vertical(0, at);
+    int first = predicted(0, at);
     if (listCount == 1) return clip(first);
-    int second = vertical(1, at);
+    int second = predicted(1, at);
     if (has(WEDGE | DIFFERENCE)) {
         int weight;
         if (has(WEDGE)) {
@@ -595,6 +669,7 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
     for (int list = 0; list < 2; list++) {
         blockSize[list] = ownSize;
         blockRows[list] = ownSize.y + 7;
+        plain[list] = false;
         if (list >= listCount) continue;
         ivec2 scale = references[referenceIndex(list)].scale;
         bool scaled = scale != ivec2(UNSCALED);
@@ -612,10 +687,22 @@ void predictPlane(int id, ivec2 lumaPosition, ivec2 lumaSize) {
                 ivec2 mv = list == 0 ? limitMvs.xy : limitMvs.zw;
                 limits[list] = areaOf(list, plane, position, size, mv);
             }
+            plain[list] = !flow && !scaled;
+            if (plain[list]) preparePlain(list);
         }
     }
 
     for (int list = 0; list < listCount; list++) {
+        if (plain[list]) {
+            // Without a vertical filter, only the rows of the part itself.
+            bool only = plains[list].phase.y == 0;
+            int first = only ? 3 : 0, count = (only ? size.y : size.y + 7) * size.x;
+            for (int i = id; i < count; i += 64) {
+                int row = first + i / size.x, x = i % size.x;
+                filtered[list][row * 16 + x] = plainHorizontal(list, x, row);
+            }
+            continue;
+        }
         int rows = (size.y + blockSize[list].y - 1) / blockSize[list].y * blockRows[list];
         for (int i = id; i < rows * size.x; i += 64) {
             filtered[list][i / size.x * 16 + i % size.x] = horizontal(list, i % size.x, i / size.x);
