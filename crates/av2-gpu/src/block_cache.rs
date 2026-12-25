@@ -2,7 +2,10 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ptr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Mutex, MutexGuard,
+    },
 };
 
 /// An allocator that keeps large blocks for later use instead of returning them to the
@@ -17,25 +20,24 @@ use std::{
 /// static ALLOCATOR: av2_gpu::BlockCache = av2_gpu::BlockCache::new();
 /// ```
 pub struct BlockCache {
-    free: Mutex<Free>,
-}
-
-struct Free {
-    /// For each size class the first unused block. Each of these starts with a pointer to
-    /// the next one.
-    lists: [*mut u8; CLASSES],
+    /// For each size class
+    lists: [Mutex<List>; CLASSES],
     /// Size of all unused blocks.
-    size: usize,
+    size: AtomicUsize,
 }
 
-// The blocks belong to the lists.
-unsafe impl Send for Free {}
+/// The first unused block of a size class. Each of these starts with a pointer to the next
+/// one.
+struct List(*mut u8);
 
-const MIN_LOG2: u32 = 16;
+// The blocks belong to the list.
+unsafe impl Send for List {}
+
+const MIN_LOG2: u32 = 12;
 /// Smaller blocks come from the system.
 const MIN_SIZE: usize = 1 << MIN_LOG2;
 /// Each power of two has four classes. The last one is for 224 MiB.
-const CLASSES: usize = 48;
+const CLASSES: usize = 64;
 const ALIGNMENT: usize = 64;
 /// More than that goes back to the system.
 const MAX_CACHED: usize = 1 << 30;
@@ -55,22 +57,23 @@ fn class(layout: Layout) -> Option<(usize, Layout)> {
 
 impl BlockCache {
     pub const fn new() -> Self {
-        Self { free: Mutex::new(Free { lists: [ptr::null_mut(); CLASSES], size: 0 }) }
+        let lists = [const { Mutex::new(List(ptr::null_mut())) }; CLASSES];
+        Self { lists, size: AtomicUsize::new(0) }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Free> {
-        self.free.lock().unwrap_or_else(|e| e.into_inner())
+    fn list(&self, class: usize) -> MutexGuard<'_, List> {
+        self.lists[class].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn take(&self, class: usize, size: usize) -> Option<*mut u8> {
-        let mut free = self.lock();
-        let block = free.lists[class];
+        let mut list = self.list(class);
+        let block = list.0;
         if block.is_null() {
             return None;
         }
         // The block is unused and starts with this pointer, see dealloc().
-        free.lists[class] = unsafe { block.cast::<*mut u8>().read() };
-        free.size -= size;
+        list.0 = unsafe { block.cast::<*mut u8>().read() };
+        self.size.fetch_sub(size, Relaxed);
         Some(block)
     }
 }
@@ -107,14 +110,13 @@ unsafe impl GlobalAlloc for BlockCache {
         let Some((class, layout)) = class(layout) else {
             return unsafe { System.dealloc(block, layout) };
         };
-        let mut free = self.lock();
-        if free.size + layout.size() > MAX_CACHED {
-            drop(free);
+        if self.size.fetch_add(layout.size(), Relaxed) + layout.size() > MAX_CACHED {
+            self.size.fetch_sub(layout.size(), Relaxed);
             return unsafe { System.dealloc(block, layout) };
         }
-        unsafe { block.cast::<*mut u8>().write(free.lists[class]) };
-        free.lists[class] = block;
-        free.size += layout.size();
+        let mut list = self.list(class);
+        unsafe { block.cast::<*mut u8>().write(list.0) };
+        list.0 = block;
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
