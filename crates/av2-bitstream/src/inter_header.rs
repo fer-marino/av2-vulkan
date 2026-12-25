@@ -2,6 +2,7 @@
 //! their reference frames, sections 5.18, 7.7 and 7.8.
 use crate::film_grain::GrainModels;
 use crate::frame::{signed_subexp_with_ref, FrameHeader, FrameType};
+use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::{
     BitReader, CcsoPlane, Cdfs, Error, FilmGrain, Grid, ObuHeader, ObuType, OpflRefine, Result,
@@ -46,6 +47,7 @@ pub(crate) struct HeaderContext<'a> {
     /// AllowedFrames
     pub allowed: u32,
     pub grain_models: &'a GrainModels,
+    pub multi_frame_headers: &'a MultiFrameHeaders,
 }
 
 impl<'a> HeaderContext<'a> {

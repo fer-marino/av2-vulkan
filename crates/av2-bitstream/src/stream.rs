@@ -6,6 +6,7 @@
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
 use crate::inter_header::{HeaderContext, TipFrameMode, NUM_REF_FRAMES};
+use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
@@ -82,6 +83,7 @@ pub struct StreamParser {
     /// OlkTUOrderHint
     open_loop_hint: i32,
     grain_models: GrainModels,
+    multi_frame_headers: MultiFrameHeaders,
 }
 
 impl StreamParser {
@@ -101,9 +103,8 @@ impl StreamParser {
             QuantizationMatrix => {
                 return Err(Error::Unsupported("user defined quantizer matrices"))
             }
-            MultiFrameHeader | Switch | RasFrame | BridgeFrame | Msdo => {
-                return Err(Error::Unsupported("OBU type"))
-            }
+            MultiFrameHeader => self.multi_frame_headers.update(obu.payload)?,
+            Switch | RasFrame | BridgeFrame | Msdo => return Err(Error::Unsupported("OBU type")),
             LeadingSef | RegularSef => self.show_existing(obu, &mut events)?,
             LeadingTip | RegularTip => {
                 self.start_frame(obu, &mut events)?;
@@ -137,8 +138,8 @@ impl StreamParser {
             }
             _ => u32::MAX,
         };
-        let (refs, grain_models) = (&self.refs, &self.grain_models);
-        HeaderContext { seq, obu: obu.header, refs, allowed, grain_models }
+        let Self { refs, grain_models, multi_frame_headers, .. } = self;
+        HeaderContext { seq, obu: obu.header, refs, allowed, grain_models, multi_frame_headers }
     }
 
     /// The start of frame_header_info()
@@ -175,12 +176,7 @@ impl StreamParser {
         let seq = self.sequence()?;
         let cx = self.context(&seq, obu);
         let r = &mut BitReader::new(obu.payload);
-        if r.uvlc()? != 0 {
-            return Err(Error::Unsupported("multi-frame header"));
-        }
-        if r.uvlc()? != seq.seq_header_id {
-            return Err(Error::Invalid("seq_header_id_in_frame_header"));
-        }
+        cx.multi_frame_headers.select(r, seq.seq_header_id)?;
         let index = r.f(ceil_log2(seq.num_ref_frames.into()))? as usize;
         let frame = self.refs[index].clone().ok_or(Error::Invalid("empty reference slot"))?;
         let (id, own_hint) = (frame.id, frame.header.order_hint);

@@ -258,18 +258,19 @@ impl FrameHeader {
     /// frame_header_info() of a frame that is not an existing one.
     pub(crate) fn parse(r: &mut BitReader, cx: &HeaderContext) -> Result<Self> {
         let (seq, obu_type) = (cx.seq, cx.obu.obu_type);
-        if r.uvlc()? != 0 {
-            return Err(Error::Unsupported("multi-frame header"));
-        }
-        if r.uvlc()? != seq.seq_header_id {
-            return Err(Error::Invalid("seq_header_id_in_frame_header"));
-        }
+        let shared = cx.multi_frame_headers.select(r, seq.seq_header_id)?;
         let mono = seq.chroma_format == ChromaFormat::Monochrome;
         let planes = if mono { 1 } else { 3 };
         let single = seq.single_picture_header;
         let key = obu_type == ObuType::ClosedLoopKey || obu_type == ObuType::OpenLoopKey;
         let tip_frame = matches!(obu_type, ObuType::LeadingTip | ObuType::RegularTip);
         let mut h = Self::new(seq);
+        let max_size = (seq.max_frame_width, seq.max_frame_height);
+        let size = shared.and_then(|shared| shared.size).unwrap_or(max_size);
+        if size.0 > max_size.0 || size.1 > max_size.1 {
+            return Err(Error::Invalid("frame size"));
+        }
+        h.set_size(size);
         if !single {
             if key {
                 h.long_term_id_plus_1 = r.f(seq.long_term_frame_id_bits)?;
@@ -333,7 +334,11 @@ impl FrameHeader {
         h.choose_primary_ref_frame(cx, signal_primary)?;
         let max_segments = if seq.enable_ext_seg { 16 } else { 8 };
         if r.flag()? {
-            h.segmentation = Some(match &seq.segmentation {
+            let known = match shared.and_then(|shared| shared.segmentation.as_ref()) {
+                Some(s) => Some(s).filter(|s| s.features.len() == max_segments),
+                None => seq.segmentation.as_ref(),
+            };
+            h.segmentation = Some(match known {
                 Some(s) if !s.allow_change || r.flag()? => s.clone(),
                 _ => SegmentationParams {
                     allow_change: false,
@@ -389,7 +394,7 @@ impl FrameHeader {
             if let Some(inter) = h.inter.as_mut().filter(|_| seq.enable_df_sub_pu) {
                 inter.allow_df_sub_pu = r.flag()?;
             }
-            h.parse_deblock(r, seq, mono)?;
+            h.parse_deblock(r, seq, mono, shared.and_then(|shared| shared.deblock))?;
             h.parse_gdf(r, seq)?;
             h.parse_cdef(r, seq, mono)?;
             h.parse_lr(r, cx, planes)?;
@@ -515,21 +520,20 @@ impl FrameHeader {
         Ok(())
     }
 
-    /// frame_size()
+    /// frame_size(), if the frame already has the size without the override.
     pub(crate) fn parse_size(
         &mut self,
         r: &mut BitReader,
         seq: &SequenceHeader,
         size_override: bool,
     ) -> Result<()> {
-        let mut size = (seq.max_frame_width, seq.max_frame_height);
         if size_override {
-            size = (r.f(seq.frame_width_bits)? + 1, r.f(seq.frame_height_bits)? + 1);
+            let size = (r.f(seq.frame_width_bits)? + 1, r.f(seq.frame_height_bits)? + 1);
             if size.0 > seq.max_frame_width || size.1 > seq.max_frame_height {
                 return Err(Error::Invalid("frame size"));
             }
+            self.set_size(size);
         }
-        self.set_size(size);
         Ok(())
     }
 
@@ -601,12 +605,20 @@ impl FrameHeader {
         Ok(())
     }
 
-    fn parse_deblock(&mut self, r: &mut BitReader, seq: &SequenceHeader, mono: bool) -> Result<()> {
-        self.deblock[0] = r.flag()?;
-        self.deblock[1] = r.flag()?;
+    /// `shared` are the flags of a multi-frame header.
+    fn parse_deblock(
+        &mut self,
+        r: &mut BitReader,
+        seq: &SequenceHeader,
+        mono: bool,
+        shared: Option<[bool; 4]>,
+    ) -> Result<()> {
+        let mut flag = |i: usize| shared.map_or_else(|| r.flag(), |flags| Ok(flags[i]));
+        self.deblock[0] = flag(0)?;
+        self.deblock[1] = flag(1)?;
         if !mono && (self.deblock[0] || self.deblock[1]) {
-            self.deblock[2] = r.flag()?;
-            self.deblock[3] = r.flag()?;
+            self.deblock[2] = flag(2)?;
+            self.deblock[3] = flag(3)?;
         }
         for i in 0..4 {
             if self.deblock[i] {

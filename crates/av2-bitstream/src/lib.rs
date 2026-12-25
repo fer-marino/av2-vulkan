@@ -11,6 +11,7 @@ mod film_grain;
 mod frame;
 mod inter_header;
 mod motion;
+mod multi_frame;
 mod obu;
 mod sequence;
 mod stream;
