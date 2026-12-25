@@ -287,7 +287,7 @@ impl TransformPass {
                 let (w, h) = TxSize::from_index(key.0).unwrap().coded_dims();
                 let per_group = (64 / (w * h)).max(1) as u32;
                 // Blocks do not overlap, so dispatches need no barriers between them.
-                for chunk in blocks.chunks((max_groups * per_group) as usize) {
+                for chunk in blocks.chunks(max_groups.saturating_mul(per_group) as usize) {
                     let count = chunk.len() as u32;
                     let push = [first, count, batch.stride as u32, bit_depth];
                     let bytes: Vec<u8> = push.iter().flat_map(|v| v.to_ne_bytes()).collect();
