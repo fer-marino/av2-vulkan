@@ -28,6 +28,15 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     fn refill(&mut self) {
+        if let Some(next) = self.data.get(self.loaded..self.loaded + 8) {
+            // The same as below for all bytes at once
+            let word = !u64::from_be_bytes(next.try_into().expect("8 bytes"));
+            let bytes = (48 - self.count) / 8;
+            self.window |= (word >> (64 - 8 * bytes)) << (48 - self.count - 8 * bytes);
+            self.loaded += bytes as usize;
+            self.count += 8 * bytes;
+            return;
+        }
         while self.count <= 40 {
             let byte = !self.data.get(self.loaded).copied().unwrap_or(0);
             self.window |= u64::from(byte) << (40 - self.count);
@@ -48,6 +57,12 @@ impl<'a> SymbolDecoder<'a> {
     #[inline]
     #[cfg_attr(feature = "trace", track_caller)]
     pub fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        if LEN >= 5 {
+            let symbol = self.symbol_in_lanes(cdf);
+            #[cfg(feature = "trace")]
+            println!("S{} {symbol} {}", LEN - 1, std::panic::Location::caller());
+            return symbol;
+        }
         let n = LEN - 1;
         let increments = &PROB_INC[n - 2];
         let value = (self.window >> 48) as u32;
@@ -63,16 +78,71 @@ impl<'a> SymbolDecoder<'a> {
             previous = current;
             symbol += 1;
         };
-        self.window -= u64::from(current) << 48;
-        let range = previous - current;
-        let bits = range.leading_zeros() - 16;
-        self.range = range << bits;
-        self.consume(bits);
+        self.narrow(previous, current);
         if self.update_cdfs {
             adapt(cdf, symbol);
         }
         #[cfg(feature = "trace")]
         println!("S{n} {symbol} {}", std::panic::Location::caller());
+        symbol
+    }
+
+    /// Limits the range to that of a symbol, from `current` to `previous`.
+    #[inline(always)]
+    fn narrow(&mut self, previous: u32, current: u32) {
+        self.window -= u64::from(current) << 48;
+        let range = previous - current;
+        let bits = range.leading_zeros() - 16;
+        self.range = range << bits;
+        self.consume(bits);
+    }
+
+    /// Like the other code in [`SymbolDecoder::symbol`], but without branches that depend
+    /// on the symbol. The compiler turns the operations on eight lanes into single
+    /// instructions.
+    #[inline]
+    fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        type Lanes = [u16; 8];
+        #[inline(always)]
+        fn lanes(f: impl Fn(usize) -> u16) -> Lanes {
+            let mut lanes = [0; 8];
+            for i in 0..8 {
+                lanes[i] = f(i);
+            }
+            lanes
+        }
+        let n = LEN - 1;
+        let value = (self.window >> 48) as u16;
+        let range = (self.range & 0xff00) as u16;
+        // The first n - 1 lanes are probabilities. The others do not matter.
+        let count = LEN.min(8);
+        let mut p = [0u16; 8];
+        p[..count].copy_from_slice(&cdf[..count]);
+        let increments = &INCREMENTS[n - 2];
+        let used = &USED[n - 1];
+        let rest = lanes(|i| 32768u16.wrapping_sub(p[i]));
+        // Where the range of each symbol starts, zero for the last one:
+        // ((range >> 8) * scaled >> 7) << 3
+        let scaled = lanes(|i| (((rest[i] >> 7) << 4) + increments[i]) << 1);
+        let start = lanes(|i| ((u32::from(range) * u32::from(scaled[i])) >> 16) as u16);
+        let start = lanes(|i| (start[i] << 3) & used[i]);
+        // All bits are set for the symbol and those after it.
+        let after = lanes(|i| if start[i] <= value { u16::MAX } else { 0 });
+        let symbol = lanes(|i| !after[i] & 1).iter().sum::<u16>() as usize & 7;
+        if self.update_cdfs {
+            let uses = cdf[n];
+            let interval = usize::from(uses > 15) + usize::from(uses > 31);
+            let adjustment = PARA_ADJUSTMENT_LIST[usize::from(cdf[n - 1])][interval];
+            let rate = (3 + interval as i32 + n.ilog2().min(2) as i32 + i32::from(adjustment)) & 15;
+            let less = lanes(|i| p[i] >> rate);
+            let more = lanes(|i| rest[i] >> rate);
+            let change = lanes(|i| (more[i] & after[i]).wrapping_sub(less[i] & !after[i]));
+            let p = lanes(|i| p[i].wrapping_add(change[i] & used[i]));
+            cdf[..count].copy_from_slice(&p[..count]);
+            cdf[n] = uses + u16::from(uses < 32);
+        }
+        let previous = if symbol > 0 { start[symbol - 1].into() } else { self.range };
+        self.narrow(previous, start[symbol].into());
         symbol
     }
 
@@ -141,3 +211,33 @@ fn adapt<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
     }
     cdf[n] += u16::from(uses < 32);
 }
+
+/// For each number of probabilities, the lanes that contain them.
+static USED: [[u16; 8]; 8] = {
+    let mut used = [[0; 8]; 8];
+    let mut count = 0;
+    while count < 8 {
+        let mut i = 0;
+        while i < count {
+            used[count][i] = u16::MAX;
+            i += 1;
+        }
+        count += 1;
+    }
+    used
+};
+
+/// PROB_INC with 16 bits.
+static INCREMENTS: [[u16; 8]; 7] = {
+    let mut increments = [[0; 8]; 7];
+    let mut n = 0;
+    while n < 7 {
+        let mut i = 0;
+        while i < 8 {
+            increments[n][i] = PROB_INC[n][i] as u16;
+            i += 1;
+        }
+        n += 1;
+    }
+    increments
+};
