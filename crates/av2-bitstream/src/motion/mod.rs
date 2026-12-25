@@ -8,8 +8,8 @@ mod warp;
 
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
-use field::project;
 pub use field::MotionField;
+use field::{project, Trajectories};
 use stack::{lower_precision, Target};
 use std::ops::Range;
 use warp::Area;
@@ -139,6 +139,7 @@ struct Deriver<'a> {
     frame: &'a CodedFrame,
     header: &'a InterHeader,
     motion: FrameMotion,
+    trajectories: Trajectories<'a>,
     mi_rows: usize,
     mi_cols: usize,
     /// Superblock size in 4x4 units.
@@ -170,13 +171,15 @@ pub fn derive_motion<'s>(
     // Intra block copy uses nothing of the header for inter frames.
     let empty = InterHeader::default();
     let header = frame.header.inter.as_ref().unwrap_or(&empty);
+    let mut trajectories = Trajectories::default();
     if frame.header.inter.is_some() {
-        motion.field = field::estimate(frame, saved);
+        (motion.field, trajectories) = field::estimate(frame, saved);
     }
     let mut deriver = Deriver {
         frame,
         header,
         motion,
+        trajectories,
         mi_rows: frame.header.mi_rows as usize,
         mi_cols: frame.header.mi_cols as usize,
         sb4: 1 << frame.header.superblock_size.mi_log2(),

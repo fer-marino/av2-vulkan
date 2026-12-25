@@ -471,7 +471,13 @@ impl Deriver<'_> {
         }
         let distance = |list: usize| self.header.signed_distance(target.refs[list] as usize);
         let mv = |list: usize| {
-            self.motion.field.mv(target.refs[list] as usize, distance(list), row >> 1, col >> 1)
+            self.trajectories.mv(
+                &self.motion.field,
+                target.refs[list] as usize,
+                distance(list),
+                row >> 1,
+                col >> 1,
+            )
         };
         let Some(first) = mv(0) else { return };
         let (mut mvs, mut weight) = ([first, [0; 2]], 1);
@@ -537,7 +543,7 @@ impl Deriver<'_> {
         };
         let (reference, other) = (target.refs[0] as usize, other as usize);
         let (row8, col8) = (target.area.row as usize / 2, target.area.col as usize / 2);
-        let trajectory = |i: usize| self.motion.field.trajectory(i, row8, col8);
+        let trajectory = |i: usize| self.trajectories.at(i, row8, col8);
         let distance = |i: usize| self.header.frame_distance[i];
         let projected = match (trajectory(reference), trajectory(other)) {
             (Some(ours), Some(theirs)) => shift(mv, ours, theirs),
@@ -585,8 +591,7 @@ impl Deriver<'_> {
         refs: [i8; 2],
     ) {
         let (row8, col8) = (target.area.row as usize / 2, target.area.col as usize / 2);
-        let trajectory =
-            |frame: i8| self.motion.field.trajectory(usize::try_from(frame).ok()?, row8, col8);
+        let trajectory = |frame: i8| self.trajectories.at(usize::try_from(frame).ok()?, row8, col8);
         if target.refs[0] != target.refs[1] {
             for list in 0..2 {
                 let ours = target.refs.map(trajectory);
