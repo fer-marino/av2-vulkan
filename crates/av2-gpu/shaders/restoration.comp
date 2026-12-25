@@ -3,17 +3,28 @@
 // Loop restoration and the guided detail filter, AV2 specification section
 // 7.20. An invocation handles the area of a 4x4 luma unit in one plane, from B
 // (and A across stripe borders) to C.
+//
+// A workgroup covers 32x32 luma samples. Its rows start 8 samples above a multiple of
+// 32, so that they all belong to one stripe.
+#include "atomics.glsl"
 #include "filters.glsl"
+
+// Whether this is for planes with chroma, and with the guided detail filter.
+layout(constant_id = 0) const bool CHROMA = false;
+layout(constant_id = 1) const bool GDF = false;
+// Whether the filters can read the same area in each whole workgroup. Then the samples
+// are read from shared memory.
+layout(constant_id = 2) const bool WINDOW = false;
 
 // Positions in tables[], see table_data() in src/filters.rs.
 const int PC_WIENER_FILTERS = 0;
 const int PC_WIENER_LUT_TO_CLASS = PC_WIENER_FILTERS + 4 * 64 * 13;
 const int PC_WIENER_SUB_CLASSIFY = PC_WIENER_LUT_TO_CLASS + 4096;
-const int GDF_ALPHA = PC_WIENER_SUB_CLASSIFY + 4 * 256;
-const int GDF_BIAS = GDF_ALPHA + 6 * 6 * 22 * 4;
+// Pairs: the limit, then three weights with 10 bits each.
+const int GDF_WEIGHTS = PC_WIENER_SUB_CLASSIFY + 4 * 256;
+const int GDF_BIAS = GDF_WEIGHTS + 6 * 6 * 22 * 4 * 2;
 const int GDF_INTRA_ERROR = GDF_BIAS + 6 * 6 * 3;
 const int GDF_INTER_ERROR = GDF_INTRA_ERROR + 6 * 4096;
-const int GDF_WEIGHT = GDF_INTER_ERROR + 5 * 6 * 1000;
 
 const int NONE = 0, PC_WIENER = 1, WIENER_NONSEP = 2;
 
@@ -30,6 +41,15 @@ const ivec2 GDF_TAPS[18] = ivec2[](
     ivec2(-1, 2), ivec2(2, 1), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1), ivec2(-2, 1),
     ivec2(6, 0), ivec2(5, 0), ivec2(4, 0), ivec2(3, 0), ivec2(2, 0), ivec2(1, 0));
 
+// How far the filters reach.
+const int REACH = CHROMA ? 2 : GDF ? 6 : 4;
+const int MAX_WINDOW = 32 + 2 * 6, MAX_LUMA_WINDOW = 32 + 2 * 2;
+// The results of source() and lumaSource() for the workgroup and what is around it.
+shared int window[MAX_WINDOW * MAX_WINDOW];
+shared int lumaWindow[MAX_LUMA_WINDOW * MAX_LUMA_WINDOW];
+shared uint needed;
+ivec2 windowStart;
+
 int stripe;    // unclippedStripeStartY
 ivec4 region;  // of luma, ends are inclusive
 
@@ -45,10 +65,16 @@ int source(int plane, int x, int y) {
     return sampleB(position(plane, x, y));
 }
 
-int source(ivec2 at) { return source(planeIndex, at.x, at.y); }
+int source(ivec2 at) {
+    if (WINDOW) {
+        at -= windowStart;
+        return window[at.y * MAX_WINDOW + at.x];
+    }
+    return source(planeIndex, at.x, at.y);
+}
 
 // get_luma_sample(): luma at the resolution of the chroma planes.
-int lumaSource(ivec2 at) {
+int loadLuma(ivec2 at) {
     int ssX = planes[1].ssX, ssY = planes[1].ssY;
     int x = clamp(at.x << ssX, region.x, region.y - ssX);
     int y = clamp(at.y << ssY, 0, miRows * 4 - 1 - ssY);
@@ -59,39 +85,58 @@ int lumaSource(ivec2 at) {
         + source(0, x + 1, y + 1)) >> 2;
 }
 
+int lumaSource(ivec2 at) {
+    if (WINDOW) {
+        at -= windowStart;
+        return lumaWindow[at.y * MAX_LUMA_WINDOW + at.x];
+    }
+    return loadLuma(at);
+}
+
+// Loads this invocation's share of a window.
+void loadWindow(ivec2 size) {
+    size += 2 * REACH;
+    for (int i = int(gl_LocalInvocationIndex); i < size.x * size.y; i += 64) {
+        ivec2 at = ivec2(i % size.x, i / size.x);
+        ivec2 from = windowStart + at;
+        window[at.y * MAX_WINDOW + at.x] = source(planeIndex, from.x, from.y);
+        if (CHROMA) lumaWindow[at.y * MAX_LUMA_WINDOW + at.x] = loadLuma(from);
+    }
+}
+
 // Coefficients are packed four per word.
 int coefficient(int filterAt, int i) {
     return bitfieldExtract(side[filterAt + i / 4], (i & 3) * 8, 8);
 }
 
-int wienerNonsep(ivec2 at, int filterAt) {
+// Of the filter for the unit. The last one of PC_WIENER is that of the center.
+int coefs[18];
+
+int wienerNonsep(ivec2 at) {
     int center = source(at);
     int sum = center << 7;
-    if (planeIndex == 0) {
+    if (!CHROMA) {
         for (int i = 0; i < 16; i++) {
             int pair = source(at + LUMA_TAPS[i]) + source(at - LUMA_TAPS[i]);
-            sum += (pair - 2 * center) * coefficient(filterAt, i);
+            sum += (pair - 2 * center) * coefs[i];
         }
     } else {
         int luma = lumaSource(at);
         for (int i = 0; i < 6; i++) {
             ivec2 tap = CHROMA_TAPS[i];
-            sum += (source(at + tap) + source(at - tap) - 2 * center) * coefficient(filterAt, i);
-            sum += (lumaSource(at + tap) - luma) * coefficient(filterAt, 6 + 2 * i);
-            sum += (lumaSource(at - tap) - luma) * coefficient(filterAt, 7 + 2 * i);
+            sum += (source(at + tap) + source(at - tap) - 2 * center) * coefs[i];
+            sum += (lumaSource(at + tap) - luma) * coefs[6 + 2 * i];
+            sum += (lumaSource(at - tap) - luma) * coefs[7 + 2 * i];
         }
     }
     return clip(round2(sum, 7));
 }
 
-int pcWiener(ivec2 at, int category) {
-    int set = pcWienerSet;
-    int index = tables[PC_WIENER_SUB_CLASSIFY + set * 256 + category];
-    int filterAt = PC_WIENER_FILTERS + (set * 64 + index) * 13;
+int pcWiener(ivec2 at) {
     int center = source(at);
-    int sum = center * (128 + tables[filterAt + 12]);
+    int sum = center * (128 + coefs[12]);
     for (int i = 0; i < 12; i++)
-        sum += (source(at + LUMA_TAPS[i]) + source(at - LUMA_TAPS[i])) * tables[filterAt + i];
+        sum += (source(at + LUMA_TAPS[i]) + source(at - LUMA_TAPS[i])) * coefs[i];
     return clip(round2(sum, 7));
 }
 
@@ -142,32 +187,47 @@ void gdfGradients(ivec2 at, out ivec4 sums, out int category) {
     category = int(sums[0] <= sums[1]) + 2 * int(sums[2] <= sums[3]);
 }
 
-int gdfError(ivec2 at, ivec4 sums, int category) {
+// The changes to the samples of a 2x2 block, row by row.
+ivec4 gdfErrors(ivec2 block, ivec4 sums, int category) {
     int scale = gdfReference == 0 ? 8 : 5, set = gdfReference * 6 + gdf;
-    int center = source(at);
-    ivec3 index = ivec3(0);
-    for (int k = 0; k < 22; k++) {
-        int alpha = tables[GDF_ALPHA + (set * 22 + k) * 4 + category];
-        int value;
-        if (k < 18) {
-            ivec2 pair = ivec2(source(at - GDF_TAPS[k]), source(at + GDF_TAPS[k])) - center;
-            pair = clamp(pair << (10 - bitDepth), -alpha, alpha);
-            value = clamp(pair.x + pair.y, -512, 511);
-        } else {
-            value = min(sums[k - 18] >> (bitDepth == 8 ? 2 : 4), alpha);
-        }
-        for (int i = 0; i < 3; i++)
-            index[i] += value * tables[GDF_WEIGHT + ((set * 3 + i) * 22 + k) * 4 + category];
+    int center[4];
+    ivec3 index[4];
+    for (int i = 0; i < 4; i++) {
+        center[i] = source(block + ivec2(i & 1, i >> 1));
+        index[i] = ivec3(0);
     }
-    int position = 0;
-    for (int i = 0; i < 3; i++) {
-        int v = round2Signed((index[i] + tables[GDF_BIAS + set * 3 + i]) * scale, 15);
-        position = position * scale * 2 + clamp(v, -scale, scale - 1) + scale;
+    for (int k = 0; k < 22; k++) {
+        int row = GDF_WEIGHTS + ((set * 22 + k) * 4 + category) * 2;
+        int alpha = tables[row], packed = tables[row + 1];
+        ivec3 weights = ivec3(bitfieldExtract(packed, 0, 10), bitfieldExtract(packed, 10, 10),
+            bitfieldExtract(packed, 20, 10));
+        if (k < 18) {
+            for (int i = 0; i < 4; i++) {
+                ivec2 at = block + ivec2(i & 1, i >> 1);
+                ivec2 pair = ivec2(source(at - GDF_TAPS[k]), source(at + GDF_TAPS[k])) - center[i];
+                pair = clamp(pair << (10 - bitDepth), -alpha, alpha);
+                index[i] += clamp(pair.x + pair.y, -512, 511) * weights;
+            }
+        } else {
+            ivec3 equal = min(sums[k - 18] >> (bitDepth == 8 ? 2 : 4), alpha) * weights;
+            for (int i = 0; i < 4; i++) index[i] += equal;
+        }
     }
     int errors = gdfReference == 0 ? GDF_INTRA_ERROR + gdf * 4096
                                    : GDF_INTER_ERROR + ((gdfReference - 1) * 6 + gdf) * 1000;
-    int error = tables[errors + position] * gdfPixScale;
-    return round2Signed(error, 12 - bitDepth);
+    ivec3 bias = ivec3(tables[GDF_BIAS + set * 3], tables[GDF_BIAS + set * 3 + 1],
+        tables[GDF_BIAS + set * 3 + 2]);
+    ivec4 result;
+    for (int i = 0; i < 4; i++) {
+        ivec3 scaled = (index[i] + bias) * scale;
+        int position = 0;
+        for (int j = 0; j < 3; j++) {
+            int v = clamp(round2Signed(scaled[j], 15), -scale, scale - 1);
+            position = position * scale * 2 + v + scale;
+        }
+        result[i] = round2Signed(tables[errors + position] * gdfPixScale, 12 - bitDepth);
+    }
+    return result;
 }
 
 // The restoration unit of a luma position, for one dimension.
@@ -178,34 +238,41 @@ int unitIndex(int start, int end, int position, int offset, int ss) {
     return (start >> ss) / size + min(index, count - 1);
 }
 
-void main() {
-    Plane plane = planes[planeIndex];
-    ivec2 unit = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(unit, ivec2(miCols, miRows)))) return;
-    if ((unitAt(planeIndex, unit.x >> plane.ssX, unit.y >> plane.ssY) & LOSSLESS) != 0u) return;
-    ivec2 luma = unit * 4;
-    int cell = cellAt(luma.x, luma.y);
-    ivec4 tile = bounds(cell + CELL_TILE);
-    region = bounds(cell + CELL_REGION) - ivec4(0, 1, 0, 1);
-    stripe = tile.z + ((luma.y - tile.z + 8) & ~63) - 8;
+Plane plane;
+ivec4 tile;
+int filterAt;
+bool useGdf;
 
+// Finds out how to filter a unit. Returns a type.
+int unitType(ivec2 unit) {
+    ivec2 luma = unit * 4;
+    if ((unitAt(planeIndex, unit.x >> plane.ssX, unit.y >> plane.ssY) & LOSSLESS) != 0u) {
+        return NONE;
+    }
     // The state of the whole stripe is that of its last rows.
     int flags = side[cellAt(luma.x, min(tile.w - 4, (luma.y + 8) & ~63)) + CELL_FLAGS];
-    if ((flags & 16) != 0) return;
+    if ((flags & 16) != 0) return NONE;
+    useGdf = GDF && (flags >> 3 & 1) != 0;
+    if (plane.lrUnitSize == 0) return NONE;
+    int row = unitIndex(tile.z, tile.w, luma.y, 8, plane.ssY);
+    int col = unitIndex(tile.x, tile.y, luma.x, 0, plane.ssX);
+    int lrUnit = plane.lrUnits + (row * plane.lrUnitCols + col) * 6;
+    filterAt = plane.lrFilterCount > 0 ? plane.lrFilters : lrUnit + 1;
+    return side[lrUnit];
+}
 
-    int type = NONE, filterAt = 0, category = 0;
-    if (plane.lrUnitSize != 0) {
-        int row = unitIndex(tile.z, tile.w, luma.y, 8, plane.ssY);
-        int col = unitIndex(tile.x, tile.y, luma.x, 0, plane.ssX);
-        int lrUnit = plane.lrUnits + (row * plane.lrUnitCols + col) * 6;
-        type = side[lrUnit];
-        filterAt = plane.lrFilterCount > 0 ? plane.lrFilters : lrUnit + 1;
-    }
-    bool useGdf = planeIndex == 0 && gdf >= 0 && (flags >> 3 & 1) != 0;
-    if (type == NONE && !useGdf) return;
-    if (type == PC_WIENER || (type == WIENER_NONSEP && plane.lrFilterCount > 1)) {
+void filterUnit(ivec2 luma, int type) {
+    int category = 0;
+    if (!CHROMA && (type == PC_WIENER || (type == WIENER_NONSEP && plane.lrFilterCount > 1))) {
         category = classify(luma, tile);
         if (type == WIENER_NONSEP) filterAt += side[subclasses + category] * 5;
+    }
+    if (type == WIENER_NONSEP) {
+        for (int i = 0; i < (CHROMA ? 18 : 16); i++) coefs[i] = coefficient(filterAt, i);
+    } else if (type == PC_WIENER) {
+        int index = tables[PC_WIENER_SUB_CLASSIFY + pcWienerSet * 256 + category];
+        int from = PC_WIENER_FILTERS + (pcWienerSet * 64 + index) * 13;
+        for (int i = 0; i < 13; i++) coefs[i] = tables[from + i];
     }
 
     ivec2 origin = luma >> ivec2(plane.ssX, plane.ssY);
@@ -213,16 +280,20 @@ void main() {
     for (int blockY = 0; blockY < size.y; blockY += 2) {
         for (int blockX = 0; blockX < size.x; blockX += 2) {
             ivec2 block = origin + ivec2(blockX, blockY);
-            ivec4 sums;
-            int gdfCategory;
-            if (useGdf) gdfGradients(block, sums, gdfCategory);
+            ivec4 errors = ivec4(0);
+            if (useGdf) {
+                ivec4 sums;
+                int gdfCategory;
+                gdfGradients(block, sums, gdfCategory);
+                errors = gdfErrors(block, sums, gdfCategory);
+            }
             for (int y = 0; y < 2; y++) {
                 ivec2 result;
                 for (int x = 0; x < 2; x++) {
                     ivec2 at = block + ivec2(x, y);
-                    int value = type == PC_WIENER ? pcWiener(at, category)
-                        : type == WIENER_NONSEP ? wienerNonsep(at, filterAt) : source(at);
-                    if (useGdf) value = clip(value + gdfError(at, sums, gdfCategory));
+                    int value = !CHROMA && type == PC_WIENER ? pcWiener(at)
+                        : type == WIENER_NONSEP ? wienerNonsep(at) : source(at);
+                    if (useGdf) value = clip(value + errors[y * 2 + x]);
                     result[x] = value;
                 }
                 c[position(planeIndex, block.x, block.y + y) >> 1] =
@@ -230,4 +301,31 @@ void main() {
             }
         }
     }
+}
+
+void main() {
+    plane = planes[planeIndex];
+    ivec2 unit = ivec2(gl_GlobalInvocationID.xy) - ivec2(0, 2);
+    // The other units of the workgroup only help to load the samples.
+    ivec2 inside = clamp(unit, ivec2(0), ivec2(miCols, miRows) - 1);
+    ivec2 luma = inside * 4;
+    int cell = cellAt(luma.x, luma.y);
+    tile = bounds(cell + CELL_TILE);
+    region = bounds(cell + CELL_REGION) - ivec4(0, 1, 0, 1);
+    stripe = tile.z + ((luma.y - tile.z + 8) & ~63) - 8;
+    useGdf = false;
+    int type = unit == inside ? unitType(unit) : NONE;
+    bool isActive = type != NONE || useGdf;
+
+    if (WINDOW) {
+        ivec2 ss = ivec2(plane.ssX, plane.ssY);
+        windowStart = ((ivec2(gl_WorkGroupID.xy) * 32 - ivec2(0, 8)) >> ss) - REACH;
+        if (gl_LocalInvocationIndex == 0u) needed = 0u;
+        barrier();
+        if (isActive) ADD(needed, 1u);
+        barrier();
+        if (needed != 0u) loadWindow(ivec2(32) >> ss);
+        barrier();
+    }
+    if (isActive) filterUnit(luma, type);
 }

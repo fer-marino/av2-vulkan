@@ -94,10 +94,16 @@ int filterSample(ivec2 at, int direction, int primary, int secondary, int dampin
     ivec2 weights = (primary >> (bitDepth - 8) & 1) == 0 ? ivec2(4, 2) : ivec2(3, 3);
     int shiftP = shiftFor(damping, primary), shiftS = shiftFor(damping, secondary);
     int sum = 0;
-    for (int k = 0; k < 2; k++) {
-        sum += weights[k] * taps(at, direction, k, primary, shiftP);
-        sum += (2 - k) * taps(at, direction + 6, k, secondary, shiftS);
-        sum += (2 - k) * taps(at, direction + 2, k, secondary, shiftS);
+    // Taps without strength add nothing. Leaving them out of the range changes nothing
+    // either: the other taps alone move the sample by at most 3/4 of their difference.
+    if (primary != 0) {
+        for (int k = 0; k < 2; k++) sum += weights[k] * taps(at, direction, k, primary, shiftP);
+    }
+    if (secondary != 0) {
+        for (int k = 0; k < 2; k++) {
+            sum += (2 - k) * taps(at, direction + 6, k, secondary, shiftS);
+            sum += (2 - k) * taps(at, direction + 2, k, secondary, shiftS);
+        }
     }
     return clamp(center + ((8 + sum - int(sum < 0)) >> 4), low, high);
 }
@@ -117,11 +123,16 @@ void main() {
     int cell = cellAt(block.x * 8, block.y * 8);
     int index = side[cell + CELL_CDEF];
     if (index < 0 || lossless(0, block)) return;
-    ivec2 found = findDirection(block * 8);
     int planeCount = planeIndex;
+    int all = cdefStrengths + index * 4;
+    // The direction only matters for the primary strengths.
+    ivec2 found = ivec2(0);
+    if (side[all] != 0 || (planeCount > 1 && side[all + 2] != 0)) {
+        found = findDirection(block * 8);
+    }
     for (planeId = 0; planeId < planeCount; planeId++) {
         if (planeId == 1 && lossless(1, block)) return;
-        int strengths = cdefStrengths + index * 4 + (planeId > 0 ? 2 : 0);
+        int strengths = all + (planeId > 0 ? 2 : 0);
         int primary = side[strengths] << (bitDepth - 8);
         int secondary = side[strengths + 1] << (bitDepth - 8);
         ivec2 ss = ivec2(planes[planeId].ssX, planes[planeId].ssY);
@@ -132,6 +143,8 @@ void main() {
             int log2 = min(findMSB(max(found.y >> 6, 1)), 12);
             primary = found.y != 0 ? (primary * (4 + log2) + 8) >> 4 : 0;
         }
+        // B already has the samples of A.
+        if (primary == 0 && secondary == 0) continue;
         int damping = cdefDamping + bitDepth - 8 - (planeId > 0 ? 1 : 0);
         region = bounds(cell + CELL_REGION) >> ivec4(ss.xx, ss.yy);
         ivec2 origin = block * 8 >> ss, size = ivec2(8) >> ss;

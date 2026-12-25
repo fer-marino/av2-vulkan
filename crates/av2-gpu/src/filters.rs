@@ -73,12 +73,17 @@ fn table_data() -> Vec<i32> {
     data.extend(PC_WIENER_LUT_TO_CLASS.iter().map(|&v| i32::from(v)));
     data.extend(PC_WIENER_SUB_CLASSIFY.as_flattened().iter().map(|&v| i32::from(v)));
     let values = |values: &[i16]| values.iter().map(|&v| i32::from(v)).collect::<Vec<_>>();
-    data.extend(values(GDF_ALPHA.as_flattened().as_flattened().as_flattened()));
+    for (alphas, weights) in GDF_ALPHA.iter().flatten().zip(GDF_WEIGHT.iter().flatten()) {
+        for (k, alphas) in alphas.iter().enumerate() {
+            for (category, &alpha) in alphas.iter().enumerate() {
+                let bits = |i: usize| (i32::from(weights[i][k][category]) & 0x3ff) << (10 * i);
+                data.extend([alpha.into(), bits(0) | bits(1) | bits(2)]);
+            }
+        }
+    }
     data.extend(values(GDF_BIAS.as_flattened().as_flattened()));
     data.extend(GDF_INTRA_ERROR.as_flattened().iter().map(|&v| i32::from(v)));
     data.extend(GDF_INTER_ERROR.as_flattened().as_flattened().iter().map(|&v| i32::from(v)));
-    let weights = GDF_WEIGHT.as_flattened().as_flattened().as_flattened().as_flattened();
-    data.extend(values(weights));
     data
 }
 
@@ -455,14 +460,16 @@ fn plane_units(
     });
 }
 
-/// The filter shaders.
-#[derive(Clone, Copy)]
-enum FilterStage {
-    Deblocking,
-    Cdef,
-    Ccso,
-    Restoration,
-}
+// Indices of the shaders in the program.
+const DEBLOCKING: usize = 0;
+const CDEF: usize = 1;
+const CCSO: usize = 2;
+/// The first of those in [`RESTORATION_CONSTANTS`].
+const RESTORATION: usize = 3;
+
+/// Specialization constants: chroma, with GDF, [`FilterPass::same_region`].
+const RESTORATION_CONSTANTS: [[u32; 3]; 6] =
+    [[0, 0, 0], [0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 1, 1], [1, 0, 1]];
 
 /// Where the time of one [`FilterPass::run`] went.
 #[derive(Clone, Copy, Debug, Default)]
@@ -484,7 +491,7 @@ const BINDINGS: usize = 7;
 /// Applies the in-loop filters to reconstructed frames.
 pub struct FilterPass {
     context: Arc<Context>,
-    /// The shaders are in the order of [`FilterStage`].
+    /// The shaders are at [`DEBLOCKING`] and the indices after it.
     program: Program,
     tables: Buffer<i32>,
     // Kept between runs, because allocating is slow.
@@ -498,6 +505,9 @@ pub struct FilterPass {
     spare: Vec<Buffer<u16>>,
     result: Option<Buffer<u16>>,
     layouts: Vec<PlaneLayout>,
+    /// Whether the filters can read the same area from everywhere in a group of rows
+    /// that contains the end of a tile.
+    same_region: bool,
     times: FilterTimes,
 }
 
@@ -509,10 +519,13 @@ impl FilterPass {
         {
             return Err(Error::Limit("compute workgroup or storage buffers"));
         }
-        let shaders =
-            [shader!("deblock"), shader!("cdef"), shader!("ccso"), shader!("restoration")];
+        let shaders = [shader!("deblock"), shader!("cdef"), shader!("ccso")];
+        let mut program = Program::new(context, BINDINGS, 8, &shaders)?;
+        for constants in RESTORATION_CONSTANTS {
+            program.add(shader!("restoration"), &constants)?;
+        }
         Ok(Self {
-            program: Program::new(context, BINDINGS, 8, &shaders)?,
+            program,
             tables: Buffer::from_slice(context, &table_data())?,
             frame: Buffer::new(context, 1, MemoryUse::Upload)?,
             context: context.clone(),
@@ -523,6 +536,7 @@ impl FilterPass {
             spare: Vec::new(),
             result: None,
             layouts: Vec::new(),
+            same_region: true,
             times: FilterTimes::default(),
         })
     }
@@ -543,7 +557,7 @@ impl FilterPass {
     ) -> Result<()> {
         let h = &frame.header;
         let max_groups = self.context.limits.max_compute_work_group_count;
-        if h.mi_cols.div_ceil(8) > max_groups[0] || h.mi_rows.div_ceil(8) > max_groups[1] {
+        if h.mi_cols.div_ceil(8) > max_groups[0] || (h.mi_rows + 2).div_ceil(8) > max_groups[1] {
             return Err(Error::Limit("maxComputeWorkGroupCount"));
         }
         let start = Instant::now();
@@ -554,6 +568,8 @@ impl FilterPass {
         let start = Instant::now();
         let (context, upload) = (&self.context, MemoryUse::Upload);
         self.layouts = layouts.to_vec();
+        self.same_region =
+            !frame.sequence.disable_loopfilters_across_tiles || h.tiles.row_starts.len() <= 1;
         let count = self.sample_count();
         self.frame.write(0, &[input.frame]);
         let units = Buffer::reserve(&mut self.units, context, input.units.len(), upload)?;
@@ -614,8 +630,8 @@ impl FilterPass {
         let size = self.sample_count() as u64 * 2;
         let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let wait = || barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
-        let dispatch = |stage: FilterStage, push: [usize; 2], (w, h): (usize, usize)| {
-            self.program.bind(commands, stage as usize);
+        let dispatch = |stage: usize, push: [usize; 2], (w, h): (usize, usize)| {
+            self.program.bind(commands, stage);
             self.program.push(commands, 0, &push.map(|v| v as i32));
             self.program.dispatch(commands, (w.div_ceil(8), h.div_ceil(8)));
         };
@@ -627,7 +643,7 @@ impl FilterPass {
             for pass in 0..2 {
                 for plane in 0..layouts.len() {
                     if tip.is_some() || h.deblock[if plane == 0 { pass } else { plane + 1 }] {
-                        dispatch(FilterStage::Deblocking, [plane, pass], units(plane));
+                        dispatch(DEBLOCKING, [plane, pass], units(plane));
                     }
                 }
                 wait();
@@ -643,7 +659,7 @@ impl FilterPass {
             current = 1;
             if h.cdef.is_some() {
                 let blocks = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
-                dispatch(FilterStage::Cdef, [layouts.len(), 0], blocks);
+                dispatch(CDEF, [layouts.len(), 0], blocks);
                 wait();
             }
         }
@@ -651,7 +667,7 @@ impl FilterPass {
 
         if last >= Stage::Ccso {
             for plane in (0..layouts.len()).filter(|&plane| h.ccso[plane].is_some()) {
-                dispatch(FilterStage::Ccso, [plane, 0], units(plane));
+                dispatch(CCSO, [plane, 0], units(plane));
             }
         }
         context.write_timestamp(commands, timestamp + 2);
@@ -663,7 +679,12 @@ impl FilterPass {
             context.copy_buffer(commands, b, c, size);
             current = 2;
             for plane in (0..layouts.len()).filter(active) {
-                dispatch(FilterStage::Restoration, [plane, 0], (mi_cols, mi_rows));
+                let constants =
+                    [plane > 0, plane == 0 && h.gdf.is_some(), self.same_region].map(u32::from);
+                let shader = RESTORATION_CONSTANTS.iter().position(|&c| c == constants);
+                let shader = RESTORATION + shader.expect("chroma has no GDF");
+                // The workgroups start two units above the frame.
+                dispatch(shader, [plane, 0], (mi_cols, mi_rows + 2));
             }
         }
         context.write_timestamp(commands, timestamp + 3);
