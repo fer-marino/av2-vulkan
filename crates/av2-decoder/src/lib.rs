@@ -4,6 +4,7 @@
 //! are the bit-exact model for the GPU decoder.
 #![forbid(unsafe_code)]
 
+mod filters;
 mod recon;
 
 use av2_bitstream::*;
@@ -13,6 +14,10 @@ use av2_dsp::plane::Plane;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Reconstruction,
+    Deblocking,
+    Cdef,
+    Ccso,
+    Restoration,
 }
 
 /// A decoded frame. Planes contain the coded area, `width` and `height` the
@@ -84,8 +89,17 @@ impl Decoder {
             return Ok(None);
         }
         let (header, parsed, _) = self.current.take().unwrap();
-        let planes = recon::reconstruct(seq, &header, &parsed);
-        inspect(Stage::Reconstruction, &planes);
+        let mut deblocked = recon::reconstruct(seq, &header, &parsed);
+        inspect(Stage::Reconstruction, &deblocked);
+        let filters = filters::Filters { seq, h: &header, parsed: &parsed };
+        filters.deblock(&mut deblocked);
+        inspect(Stage::Deblocking, &deblocked);
+        let mut planes = filters.cdef(&deblocked);
+        inspect(Stage::Cdef, &planes);
+        filters.ccso(&deblocked[0], &mut planes);
+        inspect(Stage::Ccso, &planes);
+        let planes = filters.restore(&deblocked, planes);
+        inspect(Stage::Restoration, &planes);
         Ok(Some(Frame {
             width: header.width,
             height: header.height,

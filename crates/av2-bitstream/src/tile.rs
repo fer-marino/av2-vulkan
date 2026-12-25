@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::{BitReader, Error, Result, SuperblockSize};
 
 const MAX_TILE_COLS: u32 = 64;
@@ -55,6 +57,27 @@ fn uniform_starts(tile_log2: u32, mis: u32, shift: u32) -> Vec<u32> {
 }
 
 impl TileInfo {
+    /// Rows and columns of a tile in 4x4 units, for a frame of the given size.
+    pub fn bounds(&self, tile: usize, mi_rows: u32, mi_cols: u32) -> [Range<usize>; 2] {
+        let limits = |starts: &[u32], i: usize, end: u32| {
+            let at = |i: usize| starts.get(i).map_or(end, |s| s << self.sb_shift) as usize;
+            at(i)..at(i + 1)
+        };
+        let columns = self.col_starts.len();
+        [
+            limits(&self.row_starts, tile / columns, mi_rows),
+            limits(&self.col_starts, tile % columns, mi_cols),
+        ]
+    }
+
+    /// The tile that contains a position in 4x4 units.
+    pub fn containing(&self, mi_row: usize, mi_col: usize) -> usize {
+        let index = |starts: &[u32], at: usize| {
+            starts.iter().filter(|&&s| (s as usize) << self.sb_shift <= at).count() - 1
+        };
+        index(&self.row_starts, mi_row) * self.col_starts.len() + index(&self.col_starts, mi_col)
+    }
+
     pub(crate) fn parse(
         r: &mut BitReader,
         (width, height): (u32, u32),

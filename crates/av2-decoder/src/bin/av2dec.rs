@@ -43,6 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (stage, planes) in &stages {
             let name = match stage {
                 Stage::Reconstruction => "recon",
+                Stage::Deblocking => "deblock",
+                Stage::Cdef => "cdef",
+                Stage::Ccso => "ccso",
+                Stage::Restoration => "restored",
             };
             let path = format!("{}.{name}", dump.as_deref().unwrap_or_default());
             let mut bytes = Vec::new();

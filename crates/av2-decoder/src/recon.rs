@@ -111,21 +111,15 @@ impl Reconstructor<'_> {
     }
 
     fn predict_cfl(&mut self, plane: usize, b: &Block, site: &Site) {
-        // The end of the tile that contains the block, in 4x4 units.
-        let end = |starts: &[u32], position: u16, total: u32| {
-            let shift = self.h.tiles.sb_shift;
-            starts
-                .iter()
-                .map(|s| s << shift)
-                .find(|&start| start > u32::from(position))
-                .map_or(total, |start| start.min(total)) as usize
-        };
+        let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
+        let tiles = &self.h.tiles;
+        let [rows, cols] = tiles.bounds(tiles.containing(row, col), self.h.mi_rows, self.h.mi_cols);
         let context = cfl::Context {
             ss: self.ss,
             filter: self.seq.cfl_ds_filter_index,
-            superblock_top: (usize::from(b.mi_row) * 4) >> self.sb_log2 << self.sb_log2,
-            tile_right: end(&self.h.tiles.col_starts, b.mi_col, self.h.mi_cols) * 4,
-            tile_bottom: end(&self.h.tiles.row_starts, b.mi_row, self.h.mi_rows) * 4,
+            superblock_top: (row * 4) >> self.sb_log2 << self.sb_log2,
+            tile_right: cols.end * 4,
+            tile_bottom: rows.end * 4,
         };
         let (luma, chroma) = self.planes.split_at_mut(1);
         let (luma, chroma) = (&luma[0], &mut chroma[plane - 1]);

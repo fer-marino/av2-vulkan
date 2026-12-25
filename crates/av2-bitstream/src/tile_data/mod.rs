@@ -116,14 +116,7 @@ pub fn parse_tile(
     data: &[u8],
     out: &mut ParsedFrame,
 ) -> Result<()> {
-    let tiles = &h.tiles;
-    let (row, col) = (tile / tiles.col_starts.len(), tile % tiles.col_starts.len());
-    let limits = |starts: &[u32], i: usize, end: u32| {
-        let at = |i: usize| starts.get(i).map_or(end, |s| s << tiles.sb_shift) as usize;
-        (at(i), at(i + 1))
-    };
-    let (row_start, row_end) = limits(&tiles.row_starts, row, h.mi_rows);
-    let (col_start, col_end) = limits(&tiles.col_starts, col, h.mi_cols);
+    let [rows, cols] = h.tiles.bounds(tile, h.mi_rows, h.mi_cols);
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
     let sb4 = 1 << h.superblock_size.mi_log2();
     // Blocks can extend past the frame up to the end of the superblock.
@@ -150,10 +143,10 @@ pub fn parse_tile(
         ss: seq.chroma_format.subsampling(),
         mi_rows,
         mi_cols,
-        row_start,
-        row_end,
-        col_start,
-        col_end,
+        row_start: rows.start,
+        row_end: rows.end,
+        col_start: cols.start,
+        col_end: cols.end,
         sb4,
         above: std::array::from_fn(|_| edge(padded_cols)),
         left: std::array::from_fn(|_| edge(padded_rows)),

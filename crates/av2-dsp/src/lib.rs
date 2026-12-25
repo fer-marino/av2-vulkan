@@ -6,10 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod ccso;
+pub mod cdef;
 pub mod cfl;
+pub mod deblock;
 pub mod intra;
 pub mod math;
 pub mod plane;
+pub mod restoration;
 pub mod scan;
 pub mod secondary;
 pub mod tables;
