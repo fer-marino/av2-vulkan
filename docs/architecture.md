@@ -43,6 +43,14 @@ candidate scan depends on neighbouring blocks. Decide with measurements.
 Intra blocks need reconstructed neighbours, so stage 3 runs them as a wavefront.
 Inter blocks can run all at once. Key frames are the hard case for the GPU.
 
+The CPU gives each transform block a level: one more than the highest level among
+the blocks whose samples it reads. Blocks of a level run in one dispatch, with a
+barrier between levels. All residuals are computed before that, in parallel.
+Test streams have about 40 levels for each step along the diagonal of 64x64
+blocks in detailed pictures, and fewer in smooth ones. If that also holds at
+3840x2160, a detailed key frame needs a few thousand small dispatches, so the cost
+of a barrier decides its speed. This is an estimate; measure it on the real device.
+
 There is no AV2 profile in Vulkan Video at the time of writing, so there is no
 fixed-function path to use instead.
 
