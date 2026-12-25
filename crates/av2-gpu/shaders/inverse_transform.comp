@@ -3,7 +3,7 @@
 //
 // One pipeline per transform size. A workgroup handles one block, or several
 // when blocks have fewer coefficients than the workgroup has invocations.
-// Only core Vulkan 1.1 compute features are used. Samples are packed two per
+// Only core Vulkan 1.3 compute features are used. Samples are packed two per
 // word. Every transform is at least 4 samples wide and 4-aligned, so blocks
 // never share a word.
 

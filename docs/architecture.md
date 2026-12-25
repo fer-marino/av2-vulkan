@@ -49,7 +49,7 @@ fixed-function path to use instead.
 ## Portability
 
 The primary target is the Radeon RX 7900 XT (RDNA 3). The baseline is core
-Vulkan 1.1 compute, 64 invocations per workgroup and 32-bit storage. Faster paths
+Vulkan 1.3 compute, 64 invocations per workgroup and 32-bit storage. Faster paths
 (8- and 16-bit storage, chosen subgroup sizes, integer dot product) are to be
 detected at run time and must have a fallback.
 

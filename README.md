@@ -27,7 +27,7 @@ comes first. The encoder will reuse its reconstruction stages.
 
 ## Build and test
 
-Needs Rust and, for the GPU tests, a Vulkan 1.1 driver. A software driver such as
+Needs Rust and, for the GPU tests, a Vulkan 1.3 driver. A software driver such as
 lavapipe (`mesa-vulkan-drivers`) is enough to check correctness.
 
     cargo test --workspace
@@ -38,7 +38,7 @@ lavapipe (`mesa-vulkan-drivers`) is enough to check correctness.
 `glslangValidator` is used if installed; otherwise the build uses the checked-in
 SPIR-V. After a shader change, update that file too:
 
-    glslangValidator -V --target-env vulkan1.1 \
+    glslangValidator -V --target-env vulkan1.3 \
       crates/av2-gpu/shaders/inverse_transform.comp \
       -o crates/av2-gpu/shaders/inverse_transform.spv
 
