@@ -12,8 +12,8 @@ use av2_decoder::{plan::InterPlan, recon::Reconstruction, Stage};
 use av2_dsp::plane::Plane;
 use std::{
     sync::{
-        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
-        Arc, OnceLock,
+        mpsc::{channel, Sender},
+        Arc, Mutex, OnceLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -90,66 +90,39 @@ pub struct DecodedFrame {
     pub picture: Arc<Picture>,
 }
 
-/// A frame that is ready for [`FramePass::submit`]. Different threads can prepare different
-/// frames of a stream.
-pub struct PreparedFrame {
+/// A frame with everything that its inter prediction needs. Different threads can prepare
+/// different frames of a stream.
+pub(crate) struct PreparedFrame {
     frame: Arc<CodedFrame>,
     motion: FrameMotion,
     layouts: Vec<PlaneLayout>,
     inter: InterInput,
-    rest: Receiver<Rest>,
+    rest: RestTask,
     times: FrameTimes,
 }
 
-impl AsRef<CodedFrame> for PreparedFrame {
-    fn as_ref(&self) -> &CodedFrame {
-        &self.frame
-    }
-}
-
-/// The input of the steps after the inter prediction.
-struct Rest {
-    predict: PredictInput,
-    filters: FilterInput,
-    time: Duration,
-}
-
-/// Prepares the steps after the inter prediction.
-pub(crate) struct RestTask {
-    frame: Arc<CodedFrame>,
-    layouts: Vec<PlaneLayout>,
+/// Prepares the input of the steps after the inter prediction. The device can already work
+/// on that at the same time.
+struct RestTask {
     blocks: PreparedBlocks,
     plan: InterPlan,
     can_wait: bool,
-    result: SyncSender<Rest>,
 }
 
 impl RestTask {
-    pub fn run(self) {
-        let Self { frame, layouts, blocks, plan, can_wait, result } = self;
-        let start = Instant::now();
-        let (predict, filters) = rayon::join(
-            || PredictInput::new(&frame, blocks, &plan.blends, &layouts, can_wait),
-            || FilterInput::new(&frame, &plan.sub_pus, &layouts),
-        );
-        // Fails only if nobody needs the frame any more.
-        let _ = result.send(Rest { predict, filters, time: start.elapsed() });
+    fn run(self, frame: &CodedFrame, layouts: &[PlaneLayout]) -> (PredictInput, FilterInput) {
+        let Self { blocks, plan, can_wait } = self;
+        rayon::join(
+            || PredictInput::new(frame, blocks, &plan.blends, layouts, can_wait),
+            || FilterInput::new(frame, &plan.sub_pus, layouts),
+        )
     }
 }
 
 impl PreparedFrame {
-    /// Waits for the motion vectors of earlier frames. If the device refines these, the
-    /// frames must be passed to [`FramePass::submit`] in the meantime.
+    /// Waits for the motion vectors of earlier frames. If the device refines these, other
+    /// threads must submit the frames in the meantime.
     pub fn new(context: &Context, frame: Arc<CodedFrame>) -> Result<Self> {
-        let (frame, rest) = Self::start(context, frame)?;
-        rest.run();
-        Ok(frame)
-    }
-
-    /// Like [`PreparedFrame::new`], but leaves a task that another thread can run while
-    /// the device already works on the frame. Later frames can need motion vectors that
-    /// the device refines, so it should start early.
-    pub(crate) fn start(context: &Context, frame: Arc<CodedFrame>) -> Result<(Self, RestTask)> {
         let mut times = FrameTimes::default();
         let start = Instant::now();
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
@@ -171,21 +144,17 @@ impl PreparedFrame {
             frame.share_motion(Some(save_motion(&frame, &motion, |_, _| [[0; 2]; 2])));
             times.save = start.elapsed();
         }
-        let (result, rest) = sync_channel(1);
-        let task = RestTask {
-            frame: frame.clone(),
-            layouts: layouts.clone(),
-            blocks,
-            plan,
-            can_wait: context.runs_all_workgroups,
-            result,
-        };
-        Ok((Self { frame, motion, layouts, inter, rest, times }, task))
+        let rest = RestTask { blocks, plan, can_wait: context.runs_all_workgroups };
+        Ok(Self { frame, motion, layouts, inter, rest, times })
+    }
+
+    pub fn times(&self) -> &FrameTimes {
+        &self.times
     }
 }
 
 /// Stores the motion vectors of a frame for later frames when the device has refined them.
-struct SaveTask {
+pub(crate) struct SaveTask {
     context: Arc<Context>,
     frame: Arc<CodedFrame>,
     motion: FrameMotion,
@@ -231,16 +200,8 @@ struct Pending {
     times: FrameTimes,
 }
 
-/// How long the thread that submits frames had to wait. A wait for the device shows that
-/// the device limits the speed, one for the host that the preparation of the frames does.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Waits {
-    pub device: Duration,
-    pub host: Duration,
-}
-
 /// Everything for one frame in flight.
-struct Slot {
+pub(crate) struct Slot {
     context: Arc<Context>,
     transform: TransformPass,
     inter: InterPass,
@@ -254,8 +215,15 @@ struct Slot {
     pending: Option<Pending>,
 }
 
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // The device can still use the buffers. An error means that it is lost.
+        let _ = self.submission.wait();
+    }
+}
+
 impl Slot {
-    fn new(context: &Arc<Context>) -> Result<Self> {
+    pub fn new(context: &Arc<Context>) -> Result<Self> {
         Ok(Self {
             context: context.clone(),
             transform: TransformPass::for_residuals(context)?,
@@ -269,16 +237,16 @@ impl Slot {
         })
     }
 
-    /// Uploads and submits a frame. The slot must not have a pending one.
-    fn start(
+    /// Uploads and submits a frame, whose references `refs` must be submitted. The slot must
+    /// not have a pending one.
+    pub fn start(
         &mut self,
         frame: PreparedFrame,
         refs: Vec<Arc<Picture>>,
         last: Stage,
         saver: &Sender<SaveTask>,
-        waited: &mut Duration,
     ) -> Result<DecodedFrame> {
-        let decoded = self.try_start(frame, refs, last, saver, waited);
+        let decoded = self.try_start(frame, refs, last, saver);
         if decoded.is_err() {
             // The device can already work on a part of the frame.
             self.submission.wait()?;
@@ -294,7 +262,6 @@ impl Slot {
         refs: Vec<Arc<Picture>>,
         last: Stage,
         saver: &Sender<SaveTask>,
-        waited: &mut Duration,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         self.submission.reset()?;
@@ -343,23 +310,20 @@ impl Slot {
         }
 
         let start = Instant::now();
-        let rest = rest.recv().map_err(|_| Error::Stopped)?;
-        *waited += start.elapsed();
-        pending.times.wait += start.elapsed();
-        let start = Instant::now();
-        let batch = &rest.predict.transforms;
+        let (predict_input, filter_input) = rest.run(&frame, &layouts);
+        let batch = &predict_input.transforms;
         let (transforms, others) = rayon::join(
             || transform.prepare(batch),
             || {
-                filters.prepare(&rest.filters)?;
-                predict.prepare(&frame, &rest.predict, &layouts)
+                filters.prepare(&filter_input)?;
+                predict.prepare(&frame, &predict_input, &layouts)
             },
         );
         transforms.and(others)?;
         let count = layouts.iter().map(|plane| plane.len).sum();
         let device_only = MemoryUse::Device;
         let residuals = Buffer::reserve(&mut self.residuals, context, count, device_only)?.raw;
-        pending.times.prepare += rest.time + start.elapsed();
+        pending.times.prepare += start.elapsed();
         pending.times.levels = predict.level_count();
 
         let mut result = 0;
@@ -401,7 +365,7 @@ impl Slot {
     }
 
     /// Waits for the pending frame. Returns its times.
-    fn finish(&mut self) -> Result<Option<FrameTimes>> {
+    pub fn finish(&mut self) -> Result<Option<FrameTimes>> {
         self.submission.wait()?;
         self.finish_motion();
         let Some(pending) = self.pending.take() else { return Ok(None) };
@@ -415,23 +379,53 @@ impl Slot {
     }
 }
 
-/// Reconstructs and filters frames.
+/// Threads that run each [`SaveTask`] as soon as the device allows it.
+pub(crate) struct Savers {
+    /// `None` when dropped
+    tasks: Option<Sender<SaveTask>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Savers {
+    pub fn new(count: usize) -> Result<Self> {
+        let (sender, tasks) = channel::<SaveTask>();
+        let tasks = Arc::new(Mutex::new(tasks));
+        let mut new = Self { tasks: Some(sender), threads: Vec::new() };
+        for _ in 0..count {
+            let tasks = tasks.clone();
+            let save = move || loop {
+                let next = tasks.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(task) = next else { return };
+                // After an error of the device, submitting the next frame fails too.
+                let _ = task.run();
+            };
+            let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(save);
+            new.threads.push(thread.map_err(Error::Thread)?);
+        }
+        Ok(new)
+    }
+
+    pub fn sender(&self) -> &Sender<SaveTask> {
+        self.tasks.as_ref().expect("only drop() removes it")
+    }
+}
+
+impl Drop for Savers {
+    /// The threads end when there are no more senders.
+    fn drop(&mut self) {
+        self.tasks = None;
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Reconstructs and filters frames in stream order.
 pub struct FramePass {
     slots: Vec<Slot>,
     next: usize,
     times: FrameTimes,
-    waits: Waits,
-    /// `None` when dropped
-    saver: Option<(Sender<SaveTask>, JoinHandle<()>)>,
-}
-
-impl Drop for FramePass {
-    fn drop(&mut self) {
-        if let Some((sender, thread)) = self.saver.take() {
-            drop(sender);
-            let _ = thread.join();
-        }
-    }
+    savers: Savers,
 }
 
 impl FramePass {
@@ -439,26 +433,12 @@ impl FramePass {
     /// [`FramePass::start`] waits.
     pub fn new(context: &Arc<Context>, frames: usize) -> Result<Self> {
         let slots = (0..frames.max(1)).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        let (sender, tasks) = channel::<SaveTask>();
-        let save = move || {
-            for task in tasks {
-                // After an error of the device, submitting the next frame fails too.
-                let _ = task.run();
-            }
-        };
-        let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(save);
-        let saver = Some((sender, thread.map_err(Error::Thread)?));
-        Ok(Self { slots, next: 0, times: FrameTimes::default(), waits: Waits::default(), saver })
+        Ok(Self { slots, next: 0, times: FrameTimes::default(), savers: Savers::new(1)? })
     }
 
     /// The times of the last frame that is complete.
     pub fn times(&self) -> FrameTimes {
         self.times
-    }
-
-    /// The waits of all frames so far.
-    pub fn waits(&self) -> Waits {
-        self.waits
     }
 
     /// Lets the device decode a frame up to and including the stage `last`. `refs` are
@@ -473,20 +453,10 @@ impl FramePass {
         refs: &[Option<DecodedFrame>],
         last: Stage,
     ) -> Result<DecodedFrame> {
-        let context = &self.slots[0].context;
-        self.submit(PreparedFrame::new(context, frame.clone())?, refs, last)
-    }
-
-    /// Like [`FramePass::start`] for a frame that is already prepared.
-    pub fn submit(
-        &mut self,
-        mut frame: PreparedFrame,
-        refs: &[Option<DecodedFrame>],
-        last: Stage,
-    ) -> Result<DecodedFrame> {
         let refs: Option<Vec<_>> =
             refs.iter().map(|r| r.as_ref().map(|r| r.picture.clone())).collect();
         let refs = refs.ok_or(av2_bitstream::Error::Invalid("missing reference frame"))?;
+        let mut frame = PreparedFrame::new(&self.slots[0].context, frame.clone())?;
         let start = Instant::now();
         let index = self.next;
         self.next = (index + 1) % self.slots.len();
@@ -494,11 +464,8 @@ impl FramePass {
         if let Some(times) = slot.finish()? {
             self.times = times;
         }
-        let waited = start.elapsed();
-        self.waits.device += waited;
-        frame.times.wait += waited;
-        let (saver, _) = self.saver.as_ref().expect("only drop() removes it");
-        slot.start(frame, refs, last, saver, &mut self.waits.host)
+        frame.times.wait += start.elapsed();
+        slot.start(frame, refs, last, self.savers.sender())
     }
 
     /// Waits until all frames are complete.

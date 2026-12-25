@@ -7,8 +7,8 @@
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
 use crate::inter_header::{
-    HeaderContext, RefSymbols, SharedMotion, SharedSymbols, TipFrameMode, NUM_REF_FRAMES,
-    RESTRICTED,
+    HeaderContext, InterHeader, RefSymbols, SharedMotion, SharedSymbols, TipFrameMode,
+    NUM_REF_FRAMES, RESTRICTED,
 };
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
@@ -57,11 +57,48 @@ impl Drop for CodedFrame {
     }
 }
 
+/// The frame that `ref_frame_idx[index]` refers to.
+fn reference<'a>(h: &FrameHeader, refs: &'a RefSlots, index: usize) -> Option<&'a Arc<RefFrame>> {
+    let slot = *h.inter.as_ref()?.ref_frame_idx.get(index)?;
+    refs[usize::from(slot)].as_ref()
+}
+
+/// The ids of a frame and of its references in the order of `ref_frame_idx`.
+#[derive(Clone, Debug)]
+pub struct FrameIds {
+    pub own: u64,
+    pub refs: Vec<Option<u64>>,
+}
+
+impl FrameIds {
+    fn new(own: u64, h: &FrameHeader, refs: &RefSlots) -> Self {
+        let count = h.inter.as_ref().map_or(0, InterHeader::num_refs);
+        Self { own, refs: (0..count).map(|i| Some(reference(h, refs, i)?.id)).collect() }
+    }
+}
+
+impl From<&CodedFrame> for FrameIds {
+    fn from(frame: &CodedFrame) -> Self {
+        Self::new(frame.id, &frame.header, &frame.refs)
+    }
+}
+
+impl From<&Arc<CodedFrame>> for FrameIds {
+    fn from(frame: &Arc<CodedFrame>) -> Self {
+        Self::from(&**frame)
+    }
+}
+
+impl From<&FrameTask> for FrameIds {
+    fn from(task: &FrameTask) -> Self {
+        Self::new(task.id, &task.header, &task.refs)
+    }
+}
+
 impl CodedFrame {
     /// The frame that `ref_frame_idx[index]` refers to.
     pub fn reference(&self, index: usize) -> Option<&Arc<RefFrame>> {
-        let slot = *self.header.inter.as_ref()?.ref_frame_idx.get(index)?;
-        self.refs[usize::from(slot)].as_ref()
+        reference(&self.header, &self.refs, index)
     }
 
     /// Shares the stored motion with the later frames of the stream, or that there will be

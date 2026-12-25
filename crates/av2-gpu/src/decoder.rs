@@ -1,30 +1,144 @@
 use crate::{
-    Context, DecodedFrame, Error, FramePass, FrameTimes, GrainPass, Picture, PreparedFrame, Result,
-    Waits,
+    frame::{PreparedFrame, SaveTask, Savers, Slot},
+    Context, Error, FrameTimes, GrainPass, Picture, Result,
 };
 use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
 use av2_decoder::{FrameStore, ParsedPart, Shown, Stage};
 use std::{
+    collections::VecDeque,
     sync::{
-        mpsc::{channel, sync_channel, Receiver, SyncSender},
-        Arc, Mutex,
+        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 /// Frames that the device can work on at the same time.
-const FRAMES_IN_FLIGHT: usize = 6;
+const FRAMES_IN_FLIGHT: usize = 8;
 /// OBUs that wait for the parser.
 const QUEUE_LENGTH: usize = 4;
-/// Most threads that decode symbols and motion vectors. Each needs memory for a frame.
+/// Most threads that decode frames. Each needs memory for one.
 const MAX_FRAME_THREADS: usize = 16;
+/// Threads that store refined motion vectors. Mostly they wait for the device.
+const SAVE_THREADS: usize = 3;
 
-type Prepared = Result<PreparedFrame>;
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-/// Decodes a stream to pictures in output order. One thread parses the headers, some more
-/// the symbols of different frames and prepare the work of the GPU, and another one submits
-/// it in order.
+/// The picture of a frame that another thread may still have to submit.
+#[derive(Clone, Default)]
+struct PendingPicture(Arc<PictureState>);
+
+#[derive(Default)]
+struct PictureState {
+    /// `None` after an error
+    picture: OnceLock<Option<Arc<Picture>>>,
+    error: Mutex<Option<Error>>,
+}
+
+impl PendingPicture {
+    /// Waits until the frame is submitted.
+    fn wait(&self) -> Option<&Arc<Picture>> {
+        self.0.picture.wait().as_ref()
+    }
+
+    /// Like `wait`, but for the one who reports the error.
+    fn result(&self) -> Result<Arc<Picture>> {
+        let error = || lock(&self.0.error).take().unwrap_or(Error::Stopped);
+        self.wait().cloned().ok_or_else(error)
+    }
+}
+
+/// A frame for one of the threads.
+struct Job {
+    task: Option<FrameTask>,
+    refs: Vec<Option<PendingPicture>>,
+    picture: PendingPicture,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // The other threads must not wait for ever after an error. This has no effect after a
+        // success.
+        let _ = self.picture.0.picture.set(None);
+    }
+}
+
+/// How much time the frames spent with waiting, as the sum over all threads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Waits {
+    pub frames: u32,
+    /// For the motion vectors of earlier frames.
+    pub motion: Duration,
+    /// Until all references were submitted.
+    pub references: Duration,
+    /// Until the device was done with an older frame.
+    pub device: Duration,
+}
+
+/// What the threads that decode frames share.
+struct Workshop {
+    context: Arc<Context>,
+    jobs: Mutex<Receiver<Job>>,
+    /// Those that no thread uses, the one with the oldest frame first.
+    slots: Mutex<VecDeque<Slot>>,
+    slot_returned: Condvar,
+    times: Arc<Mutex<(FrameTimes, Waits)>>,
+}
+
+impl Workshop {
+    fn run(&self, saver: &Sender<SaveTask>) {
+        loop {
+            // Threads take the tasks in order, see FrameTask::run().
+            let next = lock(&self.jobs).recv();
+            let Ok(mut job) = next else { return };
+            match self.decode(&mut job, saver) {
+                Ok(picture) => drop(job.picture.0.picture.set(Some(picture))),
+                Err(error) => *lock(&job.picture.0.error) = Some(error),
+            }
+        }
+    }
+
+    fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<Arc<Picture>> {
+        let task = job.task.take().ok_or(Error::Stopped)?;
+        let frame = PreparedFrame::new(&self.context, task.run()?.into())?;
+        let start = Instant::now();
+        let missing = av2_bitstream::Error::Invalid("missing reference frame");
+        // The threads never wait for each other while they use a slot.
+        let refs = job.refs.iter().map(|r| r.as_ref()?.wait().cloned());
+        let refs = refs.collect::<Option<Vec<_>>>().ok_or(missing)?;
+        let submitted = Instant::now();
+        let mut slot = self.take_slot();
+        let finished = slot.finish();
+        {
+            let (times, waits) = &mut *lock(&self.times);
+            waits.frames += 1;
+            waits.motion += frame.times().wait;
+            waits.references += submitted - start;
+            waits.device += submitted.elapsed();
+            if let Ok(Some(last)) = finished {
+                *times = last;
+            }
+        }
+        let decoded = finished.and_then(|_| slot.start(frame, refs, Stage::Restoration, saver));
+        lock(&self.slots).push_back(slot);
+        self.slot_returned.notify_one();
+        Ok(decoded?.picture)
+    }
+
+    fn take_slot(&self) -> Slot {
+        let slots = lock(&self.slots);
+        let slots = self.slot_returned.wait_while(slots, |slots| slots.is_empty());
+        slots.unwrap_or_else(|e| e.into_inner()).pop_front().expect("there is one")
+    }
+}
+
+/// Decodes a stream to pictures in output order. One thread parses the headers. Some more
+/// decode one frame each, from its symbols to the submission to the device: a frame waits for
+/// its references, but not for others that come earlier in the stream. Another thread
+/// collects the pictures to show in order.
 pub struct Decoder {
     /// `None` at the end of the stream.
     input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
@@ -33,102 +147,90 @@ pub struct Decoder {
     times: Arc<Mutex<(FrameTimes, Waits)>>,
 }
 
+/// The pictures that a part of the stream decodes, and those that it shows.
+type OutputPart = (Vec<PendingPicture>, Vec<Shown<PendingPicture>>);
+
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         // For measurements
         let in_flight = std::env::var("AV2_FRAMES").ok().and_then(|frames| frames.parse().ok());
-        let in_flight = in_flight.unwrap_or(FRAMES_IN_FLIGHT);
-        let mut pass = FramePass::new(context, in_flight)?;
+        let in_flight = in_flight.unwrap_or(FRAMES_IN_FLIGHT).max(1);
+        let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
         let frame_threads = (2 * cores).min(MAX_FRAME_THREADS);
-        // This also limits how many frames wait for the reconstruction.
-        let (parsed, parts) = sync_channel(frame_threads);
+        // This also limits how many frames wait for a thread.
+        let (parts, waiting) = sync_channel::<Result<OutputPart>>(frame_threads);
         let (pictures, output) = channel();
-        let (tasks, waiting) = channel::<(FrameTask, SyncSender<Prepared>)>();
-        let waiting = Arc::new(Mutex::new(waiting));
-        let context = context.clone();
-        let prepare = move || loop {
-            // Threads take the tasks in order, see FrameTask::run().
-            let next = waiting.lock().unwrap_or_else(|e| e.into_inner()).recv();
-            let Ok((task, result)) = next else { return };
-            // Nobody waits for the result after an error or the end of the decoder.
-            let frame = task.run().map_err(Error::from);
-            match frame.and_then(|frame| PreparedFrame::start(&context, frame.into())) {
-                Ok((frame, rest)) => {
-                    let _ = result.send(Ok(frame));
-                    rest.run();
-                }
-                Err(error) => drop(result.send(Err(error))),
-            }
-        };
+        let (jobs, tasks) = channel();
+        let times = Arc::<Mutex<_>>::default();
+        let workshop = Arc::new(Workshop {
+            context: context.clone(),
+            jobs: Mutex::new(tasks),
+            slots: Mutex::new(slots),
+            slot_returned: Condvar::new(),
+            times: times.clone(),
+        });
+
         let parse = move || {
             let mut parser = StreamParser::default();
-            let mut read = |obu: Option<&Obu>| {
-                let start = |task| {
-                    let (sender, result) = sync_channel(1);
-                    // Fails only if the other threads are gone. Then `result` tells so.
-                    let _ = tasks.send((task, sender));
-                    Ok::<Receiver<Prepared>, av2_bitstream::Error>(result)
-                };
-                ParsedPart::read(&mut parser, obu).and_then(|part| part.try_map(start))
+            let mut store = FrameStore::<PendingPicture>::default();
+            let mut read = |obu: Option<&Obu>| -> Result<OutputPart> {
+                let part = ParsedPart::read(&mut parser, obu)?;
+                let mut decoded = Vec::new();
+                let shown = store.apply(part, |task: FrameTask, refs| {
+                    let picture = PendingPicture::default();
+                    decoded.push(picture.clone());
+                    let (task, refs) = (Some(task), refs.to_vec());
+                    // Fails only if the other threads are gone. Then the picture tells so.
+                    let _ = jobs.send(Job { task, refs, picture: picture.clone() });
+                    Ok::<_, Error>(picture)
+                })?;
+                Ok((decoded, shown))
             };
             for (header, payload) in obus {
                 let part = read(Some(&Obu { header, payload: &payload }));
-                if part.as_ref().is_ok_and(ParsedPart::is_empty) {
+                if matches!(&part, Ok((decoded, shown)) if decoded.is_empty() && shown.is_empty()) {
                     continue;
                 }
-                if parsed.send(part).is_err() {
+                if parts.send(part).is_err() {
                     return;
                 }
             }
             // The other thread ends early only if nobody waits for its output.
-            let _ = parsed.send(read(None));
+            let _ = parts.send(read(None));
         };
-        let times = Arc::new(Mutex::new(Default::default()));
-        let shared_times = times.clone();
-        let reconstruct = move || {
-            let mut store = FrameStore::<DecodedFrame>::default();
-            let mut waited = Duration::ZERO;
-            let mut start = Instant::now();
-            for part in parts {
-                let wait =
-                    |result: Receiver<Prepared>| result.recv().map_err(|_| Error::Stopped)?;
-                let part = part.map_err(Error::from).and_then(|part| part.try_map(wait));
-                waited += start.elapsed();
-                let shown = part.and_then(|part| {
-                    store.apply(part, |frame, refs| pass.submit(frame, refs, Stage::Restoration))
-                });
-                let mut waits = pass.waits();
-                waits.host += waited;
-                *shared_times.lock().unwrap_or_else(|e| e.into_inner()) = (pass.times(), waits);
-                let shown = shown.and_then(|frames| {
-                    let mut finish = |(frame, grain): Shown<DecodedFrame>| match grain {
-                        Some(grain) => grain_pass.start(&frame.picture, &grain),
-                        None => Ok(frame.picture),
-                    };
-                    frames.into_iter().map(&mut finish).collect()
+        let collect = move || {
+            let mut finish = |(picture, grain): Shown<PendingPicture>| {
+                let picture = picture.result()?;
+                match grain {
+                    Some(grain) => grain_pass.start(&picture, &grain),
+                    None => Ok(picture),
+                }
+            };
+            for part in waiting {
+                let shown = part.and_then(|(decoded, shown)| {
+                    // Also reports errors of pictures that are never shown.
+                    decoded.iter().try_for_each(|picture| picture.result().map(drop))?;
+                    shown.into_iter().map(&mut finish).collect()
                 });
                 if pictures.send(shown).is_err() {
                     return;
                 }
-                start = Instant::now();
-            }
-            if let Err(error) = pass.finish() {
-                let _ = pictures.send(Err(error));
             }
         };
         let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(run).map_err(Error::Thread)
         };
-        let mut threads = vec![
-            spawn("av2 parser", Box::new(parse))?,
-            spawn("av2 reconstruction", Box::new(reconstruct))?,
-        ];
+        let mut threads =
+            vec![spawn("av2 parser", Box::new(parse))?, spawn("av2 output", Box::new(collect))?];
+        let savers = Arc::new(Savers::new(SAVE_THREADS)?);
         for _ in 0..frame_threads {
-            threads.push(spawn("av2 frames", Box::new(prepare.clone()))?);
+            let (workshop, savers) = (workshop.clone(), savers.clone());
+            let decode = move || workshop.run(savers.sender());
+            threads.push(spawn("av2 frames", Box::new(decode))?);
         }
         Ok(Self { input: Some(input), output, threads, times })
     }
@@ -169,12 +271,12 @@ impl Decoder {
 
     /// The times of the last frame that is complete.
     pub fn times(&self) -> FrameTimes {
-        self.times.lock().unwrap_or_else(|e| e.into_inner()).0
+        lock(&self.times).0
     }
 
-    /// How long the thread that submits frames has waited so far.
+    /// How long the frames so far have waited.
     pub fn waits(&self) -> Waits {
-        self.times.lock().unwrap_or_else(|e| e.into_inner()).1
+        lock(&self.times).1
     }
 }
 

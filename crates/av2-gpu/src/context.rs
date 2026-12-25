@@ -256,8 +256,9 @@ impl Context {
         Ok((start.elapsed(), submission.timestamp_deltas()?))
     }
 
-    /// The best queue for commands that need the result of `after`: the same queue as the
-    /// last of these that is not complete, or else the one with the least work.
+    /// The best queue for commands that need the result of `after`: the queue of one that is
+    /// not complete, if nothing else would come before them there, or else the one with the
+    /// least work.
     pub(crate) fn choose_queue(&self, after: impl IntoIterator<Item = Point>) -> usize {
         // An error shows up again when submitting.
         let waiting = |queue: &Queue| {
@@ -266,7 +267,7 @@ impl Context {
         };
         let is_pending = |point: &Point| {
             let queue = &self.queues[point.queue];
-            queue.last().saturating_sub(waiting(queue)) < point.number
+            queue.last() == point.number && waiting(queue) > 0
         };
         let pending = after.into_iter().filter(is_pending).last();
         let least = || (0..self.queues.len()).min_by_key(|&i| waiting(&self.queues[i]));

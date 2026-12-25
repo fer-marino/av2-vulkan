@@ -40,10 +40,9 @@ const COPIES_IN_FLIGHT: usize = 4;
 /// to host memory.
 fn throughput(context: &Arc<Context>, data: &[u8], copy: bool) -> Result<f64, Error> {
     let mut decoder = Decoder::new(context)?;
-    let start = Instant::now();
     let downloader = Downloader::new(context);
     let mut copies = VecDeque::new();
-    let mut measure = |time: Duration| {
+    let mut measure = |decoder: &mut Decoder, time: Duration| {
         let start = Instant::now();
         let mut count = 0;
         while start.elapsed() < time {
@@ -61,12 +60,18 @@ fn throughput(context: &Arc<Context>, data: &[u8], copy: bool) -> Result<f64, Er
         }
         Ok::<_, Error>((count, start.elapsed()))
     };
-    measure(Duration::from_secs(1))?;
-    let (count, time) = measure(Duration::from_secs(2))?;
-    let share = |wait: Duration| 100.0 * wait.as_secs_f64() / start.elapsed().as_secs_f64();
+    measure(&mut decoder, Duration::from_secs(1))?;
+    let before = decoder.waits();
+    let (count, time) = measure(&mut decoder, Duration::from_secs(2))?;
     let waits = decoder.waits();
-    let (device, host) = (share(waits.device), share(waits.host));
-    println!("the submitting thread waits {device:.0}% for the device, {host:.0}% for the host");
+    let frames = f64::from(waits.frames - before.frames);
+    let each = |wait: Duration, before: Duration| (wait - before).as_secs_f64() * 1e3 / frames;
+    println!(
+        "each frame waits {:.1} ms for motion vectors, {:.1} for references, {:.1} for the device",
+        each(waits.motion, before.motion),
+        each(waits.references, before.references),
+        each(waits.device, before.device)
+    );
     decoder.finish()?;
     Ok(count as f64 / time.as_secs_f64())
 }

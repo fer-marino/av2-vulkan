@@ -31,7 +31,7 @@ pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
 pub use sequence::{
     ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
 };
-pub use stream::{CodedFrame, Event, FrameTask, StreamParser};
+pub use stream::{CodedFrame, Event, FrameIds, FrameTask, StreamParser};
 pub use tile::TileInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

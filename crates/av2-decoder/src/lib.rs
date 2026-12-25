@@ -213,22 +213,23 @@ impl<R: Clone> FrameStore<R> {
     /// Calls `decode` for each frame with its references in the order of
     /// `ref_frame_idx`. Returns the frames that can be shown now, with their film grain.
     /// The parts of a stream must arrive in order.
-    pub fn apply<F: AsRef<CodedFrame>, E>(
+    pub fn apply<F, E>(
         &mut self,
         part: ParsedPart<F>,
         mut decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
-    ) -> std::result::Result<Vec<Shown<R>>, E> {
+    ) -> std::result::Result<Vec<Shown<R>>, E>
+    where
+        for<'a> &'a F: Into<FrameIds>,
+    {
         let mut shown = Vec::new();
         for event in part.events {
             match event {
                 Event::Decode(frame) => {
-                    let coded = frame.as_ref();
-                    let id = coded.id;
-                    let count = coded.header.inter.as_ref().map_or(0, InterHeader::num_refs);
-                    let get = |i| self.frames.get(&coded.reference(i)?.id).cloned();
-                    let refs: Vec<_> = (0..count).map(get).collect();
+                    let ids: FrameIds = (&frame).into();
+                    let get = |id: Option<u64>| self.frames.get(&id?).cloned();
+                    let refs: Vec<_> = ids.refs.into_iter().map(get).collect();
                     let decoded = decode(frame, &refs)?;
-                    self.frames.insert(id, decoded);
+                    self.frames.insert(ids.own, decoded);
                 }
                 Event::Show(id, grain) => {
                     shown.extend(self.frames.get(&id).cloned().map(|frame| (frame, grain)));

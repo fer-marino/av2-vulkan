@@ -17,10 +17,10 @@ mod transform;
 
 pub use block_cache::BlockCache;
 pub use context::{Buffer, Context, Error, MemoryUse};
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Waits};
 pub use download::{Downloader, HostPicture, HostPlane};
 pub use filters::{FilterPass, FilterTimes};
-pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture, PreparedFrame, Waits};
+pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
