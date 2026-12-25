@@ -1,7 +1,7 @@
 //! Decodes streams made with the AVM v1.0.0 encoder. The expected hashes are
 //! those of the output of the AVM decoder, see tools/README.md.
 use av2_bitstream::{ObuIter, Result};
-use av2_decoder::Decoder;
+use av2_decoder::{motion, plan::InterPlan, reconstruct, Decoder, FrameStore};
 use std::path::{Path, PathBuf};
 
 fn data(name: &str) -> PathBuf {
@@ -49,6 +49,18 @@ fn inter_frames_match_the_reference_decoder() {
     compare("inter");
 }
 
+/// Makes the input of the GPU decoder for all frames.
+fn plan(stream: &[u8]) -> Result<()> {
+    let mut store = FrameStore::default();
+    for obu in ObuIter::new(stream) {
+        store.decode(Some(&obu?), |frame, refs| {
+            InterPlan::new(frame, &motion(frame, refs)?);
+            reconstruct(frame, refs, &mut |_, _| ())
+        })?;
+    }
+    Ok(())
+}
+
 /// Damaged streams may give an error or a wrong picture, but must not panic.
 #[test]
 fn damaged_streams_do_not_panic() {
@@ -67,7 +79,7 @@ fn damaged_streams_do_not_panic() {
                 let at = 40 + random(damaged.len() - 40);
                 damaged[at] ^= 1 << random(8);
             }
-            let _ = decode(&damaged);
+            let _ = plan(&damaged);
         }
     }
 }

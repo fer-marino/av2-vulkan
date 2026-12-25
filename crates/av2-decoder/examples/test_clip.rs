@@ -46,7 +46,7 @@ fn main() -> std::io::Result<()> {
     let max = ((1u32 << bit_depth) - 1) as f32;
     let format = if bit_depth > 8 { "420p10 XYSCSS=420P10" } else { "420jpeg" };
     let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
-    write!(out, "YUV4MPEG2 W{width} H{height} F30:1 Ip A1:1 C{format}\n")?;
+    writeln!(out, "YUV4MPEG2 W{width} H{height} F30:1 Ip A1:1 C{format}")?;
     let mut noise = 1;
     for frame in 0..number(frames) {
         writeln!(out, "FRAME")?;
