@@ -594,7 +594,8 @@ void bawpModel(Bawp bawp, int set, inout int alpha, out int beta) {
         }
     }
     if (n == 0) {
-        if (alpha == 0) alpha = 256;
+        // Chroma does not use the factor of luma here.
+        if (alpha == 0 || set > 0) alpha = 256;
         beta = -128;
         return;
     }
