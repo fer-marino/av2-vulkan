@@ -2,8 +2,17 @@
 //! and otherwise uses the SPIR-V that is checked in next to the sources.
 use std::{env, fs, path::Path, process::Command};
 
-const SHADERS: [&str; 8] =
-    ["inverse_transform", "inter", "predict", "deblock", "cdef", "ccso", "restoration", "grain"];
+const SHADERS: [&str; 9] = [
+    "inverse_transform",
+    "inter",
+    "predict",
+    "deblock",
+    "cdef",
+    "ccso",
+    "restoration",
+    "grain",
+    "download",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders");

@@ -2,12 +2,14 @@
 //! decoder: `bench_decode <stream.obu> [runs]`.
 //!
 //! Prints the times of each frame in milliseconds, as medians of all runs but the first,
-//! which allocates; the time for parsing is the best one. Then prints the speed of the whole decoder, with its threads and
-//! several frames in flight, over many repetitions of the stream.
+//! which allocates; the time for parsing is the best one. Then prints the speed of the
+//! whole decoder, with its threads and several frames in flight, over many repetitions of
+//! the stream: with the pictures left on the device, and copied to host memory.
 use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
 use av2_decoder::{reconstruct, FrameStore, Stage};
-use av2_gpu::{Context, Decoder, Error, FramePass, FrameTimes};
+use av2_gpu::{Context, Decoder, Downloader, Error, FramePass, FrameTimes};
 use std::{
+    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,16 +29,30 @@ fn describe(frame: &CodedFrame) -> String {
     format!("{kind}, {blocks} blocks ({inter} inter), {transforms} transform blocks")
 }
 
+/// Pictures that are copied at the same time.
+const COPIES_IN_FLIGHT: usize = 4;
+
 /// Pictures per second of the whole decoder. Decodes the stream for two seconds, after
-/// one second for the threads and the memory to settle.
-fn throughput(context: &Arc<Context>, data: &[u8]) -> Result<f64, Error> {
+/// one second for the threads and the memory to settle. With `copy`, the pictures also go
+/// to host memory.
+fn throughput(context: &Arc<Context>, data: &[u8], copy: bool) -> Result<f64, Error> {
     let mut decoder = Decoder::new(context)?;
+    let downloader = Downloader::new(context);
+    let mut copies = VecDeque::new();
     let mut measure = |time: Duration| {
         let start = Instant::now();
         let mut count = 0;
         while start.elapsed() < time {
             for obu in ObuIter::new(data) {
-                count += decoder.decode(&obu?)?.len();
+                for picture in decoder.decode(&obu?)? {
+                    count += 1;
+                    if copy {
+                        copies.push_back(downloader.start(&picture)?);
+                    }
+                }
+                while copies.len() > COPIES_IN_FLIGHT {
+                    copies.pop_front().map(|copy| copy.planes().map(drop)).transpose()?;
+                }
             }
         }
         Ok::<_, Error>((count, start.elapsed()))
@@ -141,7 +157,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!();
     }
-    println!("whole decoder: {:.1} pictures per second", throughput(&context, &data)?);
+    println!("whole decoder: {:.1} pictures per second", throughput(&context, &data, false)?);
+    let copied = throughput(&context, &data, true)?;
+    println!("with copies in host memory: {copied:.1} pictures per second");
     if !wrong.is_empty() {
         return Err(format!("differences to the CPU decoder: {}", wrong.join("; ")).into());
     }

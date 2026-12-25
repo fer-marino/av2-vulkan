@@ -1,0 +1,18 @@
+#version 450
+// Packs samples of 8 bits, which decoded pictures store with 16 bits each.
+layout(local_size_x = 256) in;
+
+// Samples are packed two per word.
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+// Four samples per word.
+layout(std430, binding = 1) writeonly buffer Target { uint result[]; };
+
+layout(push_constant) uniform Push { int firstGroup; };
+
+void main() {
+    uint at = uint(firstGroup) * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
+    if (at >= result.length() || 2 * at + 1 >= source.length()) return;
+    uvec2 pairs = uvec2(source[2 * at], source[2 * at + 1]);
+    uvec2 packed_ = (pairs & 0xffu) | (pairs >> 8 & 0xff00u);
+    result[at] = packed_.x | packed_.y << 16;
+}

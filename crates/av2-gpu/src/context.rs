@@ -716,17 +716,31 @@ impl<T: Copy> Buffer<T> {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(at), data.len()) };
     }
 
+    /// The first `len` values, which the device or the host must have written and a barrier
+    /// made available to the host. The device must not write to them in the meantime.
+    pub(crate) fn slice(&self, len: usize) -> Result<&[T]> {
+        assert!(!self.data.is_null() && len <= self.capacity);
+        self.invalidate()?;
+        Ok(unsafe { std::slice::from_raw_parts(self.data, len) })
+    }
+
     /// Copies values from element `at` on to `out`. They must have been written by
     /// the device or the host, and made available to the host by a barrier.
     pub fn read(&self, at: usize, out: &mut [T]) -> Result<()> {
         assert!(!self.data.is_null());
         assert!(at <= self.capacity && out.len() <= self.capacity - at);
+        self.invalidate()?;
+        // The memory is mapped, and the owner waits for the device before it uses the buffer again.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+
+    /// Makes writes of the device visible to the host.
+    fn invalidate(&self) -> Result<()> {
         if !self.coherent {
             let range = [vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)];
             unsafe { self.context.device.invalidate_mapped_memory_ranges(&range)? };
         }
-        // The memory is mapped, and the owner waits for the device before it uses the buffer again.
-        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
         Ok(())
     }
 }
