@@ -47,5 +47,6 @@ update_edges_ccso c5a09900e0d94f53
 update_moving deb21c6798943358
 update_still ec71b5deecfcf0a0
 update_tiles 97f1e88c638fcee6
+weighted_tile_corners cc636216e177799d
 zoom_10bit de9555346df93952
 zoom_slow fd7a54b87c7dee46
