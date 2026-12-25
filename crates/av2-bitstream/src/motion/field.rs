@@ -127,9 +127,9 @@ pub(super) fn estimate<'s>(
 
     let mut mvs = vec![FieldMv::NOTHING; rows * cols];
     let bands = mvs.par_chunks_mut(cols << unit_log2).enumerate();
-    bands.for_each_init(Vec::new, |smoothed, (index, mvs)| {
+    bands.for_each_init(SampledField::default, |sampled, (index, mvs)| {
         let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
-        let mut band = Band { header, layout, top: index << unit_log2, mvs, smoothed };
+        let mut band = Band { header, layout, top: index << unit_log2, mvs, sampled };
         for projection in &projections {
             band.project_frame(projection);
         }
@@ -596,7 +596,8 @@ struct Band<'a> {
     layout: Layout,
     top: usize,
     mvs: &'a mut [FieldMv],
-    smoothed: &'a mut Vec<FieldMv>,
+    /// Memory for the setup of the TIP motion field.
+    sampled: &'a mut SampledField,
 }
 
 impl Band<'_> {
@@ -673,79 +674,153 @@ impl Band<'_> {
 
     /// The setup TIP motion field process of section 7.10. `distance` is refOffset.
     fn prepare_tip(&mut self, distance: i32) {
-        for row in (0..self.layout.rows).step_by(self.layout.step) {
-            for col in (0..self.layout.cols).step_by(self.layout.step) {
-                let field = &mut self.mvs[row * self.layout.cols + col];
-                if let Some((mv, offset)) = field.get() {
-                    *field = FieldMv::new(clamp_stored(project(mv, distance, offset)), distance);
-                }
+        let Layout { step, step_log2, unit_log2, rows, cols } = self.layout;
+        let factors: [i32; MAX_FRAME_DISTANCE as usize + 1] =
+            std::array::from_fn(|offset| scale_factor(distance, offset as i32));
+        let sampled = &mut *self.sampled;
+        sampled.reset(rows.div_ceil(step), cols.div_ceil(step), unit_log2 - step_log2);
+        let rows = self.mvs.chunks_exact(cols).step_by(step);
+        for (row, mvs) in rows.enumerate() {
+            let [to_row, to_col, valid] = sampled.rows_mut(row);
+            for (col, mv) in mvs.iter().step_by(step).enumerate() {
+                let [v0, v1] = halves(mv.mv);
+                let found = mv.mv != NOTHING;
+                let factor = factors[usize::from(mv.offset as u8 & 31)];
+                let mv = clamp_stored(scale([v0, v1], if found { factor } else { 0 }));
+                (to_row[col], to_col[col], valid[col]) = (mv[0], mv[1], i32::from(found));
             }
         }
         if self.header.tip.allow_hole_fill {
-            self.fill_holes();
-            self.smoothed.clear();
-            self.smoothed.extend_from_slice(self.mvs);
-            for row in (0..self.layout.rows).step_by(self.layout.step) {
-                for col in (0..self.layout.cols).step_by(self.layout.step) {
-                    self.smoothed[row * self.layout.cols + col] =
-                        self.average_around(row, col, distance);
-                }
+            sampled.fill_holes();
+            sampled.smooth();
+        }
+        let rows = self.mvs.chunks_exact_mut(cols).step_by(step);
+        for (row, mvs) in rows.enumerate() {
+            let [from_row, from_col, valid] = sampled.rows_mut(row);
+            for (col, mv) in mvs.iter_mut().step_by(step).enumerate() {
+                let found = FieldMv::new([from_row[col], from_col[col]], distance);
+                *mv = if valid[col] != 0 { found } else { FieldMv::NOTHING };
             }
-            self.mvs.copy_from_slice(self.smoothed);
         }
         self.fill_gaps();
     }
+}
 
-    /// The indices of the four neighbors of a position in its unit.
-    #[inline]
-    fn neighbors(&self, row: usize, col: usize) -> impl Iterator<Item = usize> {
-        let (step, at) = (self.layout.step, row * self.layout.cols + col);
-        let in_unit = (1 << self.layout.unit_log2) - 1;
-        let right = col + step;
-        [
-            (row > 0).then(|| at - step * self.layout.cols),
-            (col & in_unit > 0).then(|| at - step),
-            (row + step < self.layout.rows).then_some(at + step * self.layout.cols),
-            (right & in_unit > 0 && right < self.layout.cols).then_some(at + step),
-        ]
-        .into_iter()
-        .flatten()
+/// The motion vectors of a band at the positions that are a multiple of the step. The
+/// loops over them have no branches, so that the compiler can handle several at once.
+#[derive(Default)]
+struct SampledField {
+    rows: usize,
+    cols: usize,
+    /// log2 of the size of a unit
+    unit_log2: u32,
+    /// The rows and columns of the motion vectors, which are zero where nothing is valid,
+    /// and one where something is.
+    values: [Vec<i32>; 3],
+    smoothed: [Vec<i32>; 3],
+    /// Whether the left and the right neighbor are in the same unit.
+    in_unit: Vec<[i32; 2]>,
+}
+
+impl SampledField {
+    fn reset(&mut self, rows: usize, cols: usize, unit_log2: u32) {
+        (self.rows, self.cols, self.unit_log2) = (rows, cols, unit_log2);
+        for values in self.values.iter_mut().chain(&mut self.smoothed) {
+            values.resize(rows * cols, 0);
+        }
+        let last = (1 << unit_log2) - 1;
+        self.in_unit.clear();
+        self.in_unit.extend((0..cols).map(|col| {
+            let right = col & last < last && col + 1 < cols;
+            [i32::from(col & last > 0), i32::from(right)]
+        }));
     }
 
-    /// Section 7.10.3
+    fn rows_mut(&mut self, row: usize) -> [&mut [i32]; 3] {
+        let cols = self.cols;
+        self.values.each_mut().map(|values| &mut values[row * cols..][..cols])
+    }
+
+    /// Section 7.10.3: copies motion vectors to the neighbors in the same unit without
+    /// one.
     fn fill_holes(&mut self) {
-        let unit = 1 << self.layout.unit_log2;
-        for left in (0..self.layout.cols).step_by(unit) {
-            for row in (0..self.layout.rows).step_by(self.layout.step) {
-                for col in (left..(left + unit).min(self.layout.cols)).step_by(self.layout.step) {
-                    let value = self.mvs[row * self.layout.cols + col];
-                    if value.mv == NOTHING {
+        let Self { rows, cols, .. } = *self;
+        let unit = 1 << self.unit_log2;
+        let [value_rows, value_cols, valid] = &mut self.values;
+        for left in (0..cols).step_by(unit) {
+            let end = (left + unit).min(cols);
+            let is_full = |row: usize| {
+                valid[row * cols + left..row * cols + end].iter().fold(1, |all, v| all & v) != 0
+            };
+            if (0..rows).all(is_full) {
+                continue;
+            }
+            for row in 0..rows {
+                for col in left..end {
+                    let at = row * cols + col;
+                    if valid[at] == 0 {
                         continue;
                     }
-                    for near in self.neighbors(row, col) {
-                        if self.mvs[near].mv == NOTHING {
-                            self.mvs[near] = value;
+                    let mut fill = |near: usize| {
+                        if valid[near] == 0 {
+                            valid[near] = 1;
+                            value_rows[near] = value_rows[at];
+                            value_cols[near] = value_cols[at];
                         }
+                    };
+                    if row > 0 {
+                        fill(at - cols);
+                    }
+                    if col > left {
+                        fill(at - 1);
+                    }
+                    if row + 1 < rows {
+                        fill(at + cols);
+                    }
+                    if col + 1 < end {
+                        fill(at + 1);
                     }
                 }
             }
         }
     }
 
-    /// Section 7.10.4
-    fn average_around(&self, row: usize, col: usize, offset: i32) -> FieldMv {
-        const WEIGHT_DIV_MULT: [i32; 6] = [0, 65536, 32768, 21845, 16384, 13107];
-        let near = self.neighbors(row, col).chain([row * self.layout.cols + col]);
-        let (mut sum, mut count) = ([0; 2], 0);
-        for (mv, _) in near.filter_map(|at| self.mvs[at].get()) {
-            sum = [sum[0] + mv[0], sum[1] + mv[1]];
-            count += 1;
+    /// Section 7.10.4: the mean of each motion vector and its neighbors in the same unit.
+    fn smooth(&mut self) {
+        let Self { rows, cols, .. } = *self;
+        // The sum of a position and its neighbors.
+        for (values, sums) in self.values.iter().zip(&mut self.smoothed) {
+            for row in 0..rows {
+                let own = &values[row * cols..][..cols];
+                let above = if row > 0 { &values[(row - 1) * cols..][..cols] } else { &[] };
+                let below = values.get((row + 1) * cols..(row + 2) * cols).unwrap_or(&[]);
+                let sums = &mut sums[row * cols..][..cols];
+                sums.copy_from_slice(own);
+                for near in [above, below] {
+                    sums.iter_mut().zip(near).for_each(|(sum, v)| *sum += v);
+                }
+                let pairs = sums[1..].iter_mut().zip(own).zip(&self.in_unit[1..]);
+                pairs.for_each(|((sum, left), in_unit)| *sum += left * in_unit[0]);
+                let pairs = sums.iter_mut().zip(&own[1..]).zip(&self.in_unit);
+                pairs.for_each(|((sum, right), in_unit)| *sum += right * in_unit[1]);
+            }
         }
-        if count == 0 {
-            return FieldMv::NOTHING;
+        let [sum_rows, sum_cols, counts] = &mut self.smoothed;
+        for ((row, col), count) in sum_rows.iter_mut().zip(sum_cols).zip(counts) {
+            // WEIGHT_DIV_MULT. Nothing is valid where the count is zero.
+            let factor = match *count {
+                ..=1 => 65536,
+                2 => 32768,
+                3 => 21845,
+                4 => 16384,
+                _ => 13107,
+            };
+            // At most 2047 * 65536, so this fits.
+            let mean = |sum: i32| (sum * factor + (1 << 15) + (sum >> 31)) >> 16;
+            (*row, *col) = (mean(*row), mean(*col));
+            *count = i32::from(*count > 0);
         }
-        let factor = i64::from(WEIGHT_DIV_MULT[count]);
-        FieldMv::new(sum.map(|sum| round2_signed(i64::from(sum) * factor, 16) as i32), offset)
+        std::mem::swap(&mut self.values, &mut self.smoothed);
     }
 }
 
