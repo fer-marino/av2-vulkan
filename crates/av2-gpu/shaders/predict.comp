@@ -13,6 +13,7 @@
 // runs in order, and a block only waits for its own and earlier runs. So this needs a device
 // that keeps running every workgroup that it has started, which most do but Vulkan does not
 // promise.
+#extension GL_EXT_control_flow_attributes : require
 #pragma use_vulkan_memory_model
 #include "atomics.glsl"
 #include "references.glsl"
@@ -231,38 +232,41 @@ int cflLeft(int j) {
     return downsample(luma + ivec2(-1 - ssX, j << ssY), ivec2(0, luma.y));
 }
 
-int deriveAlpha() {
-    int above = 0, left = 0;
+// The number of samples above and to the left for deriveAlpha().
+ivec2 alphaSamples() {
+    ivec2 most = ivec2(haveAbove, haveLeft) * 8;
     if (haveAbove && haveLeft) {
-        if (w > h * 2) above = 8;
-        else if (h > w * 2) left = 8;
-        else above = left = 4;
-    } else if (haveAbove) {
-        above = 8;
-    } else if (haveLeft) {
-        left = 8;
+        most = w > h * 2 ? ivec2(8, 0) : h > w * 2 ? ivec2(0, 8) : ivec2(4);
     }
-    int n = 0, sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-    if (above > 0) {
-        int step = w / min(above, w);
-        for (int i = step >> 1; i < w; i += step) {
-            int x = lumaAbove[i];
-            int y = x0 < plane.width ? near(min(x0 + i, plane.width - 1), y0 - 1)
-                                     : 1 << (bitDepth - 1);
-            n++; sumX += x; sumY += y; sumXY += x * y; sumXX += x * x;
+    return min(most, ivec2(w, h));
+}
+
+// Adds what deriveAlpha() needs to sums[1] and the next ones.
+void addAlphaSamples(uint id) {
+    ivec2 n = alphaSamples();
+    for (int side = 0; side < 2; side++) {
+        if (id >= n[side]) continue;
+        int step = (side == 0 ? w : h) / n[side], i = int(id) * step + (step >> 1);
+        int x = side == 0 ? lumaAbove[i] : lumaLeft[i], y;
+        if (side == 0) {
+            y = x0 < plane.width ? near(min(x0 + i, plane.width - 1), y0 - 1)
+                                 : 1 << (bitDepth - 1);
+        } else {
+            y = near(x0 - 1, min(y0 + i, plane.height - 1));
         }
+        ADD(sums[1], x);
+        ADD(sums[2], y);
+        ADD(sums[3], x * y);
+        ADD(sums[4], x * x);
     }
-    if (left > 0) {
-        int step = h / min(left, h);
-        for (int j = step >> 1; j < h; j += step) {
-            int x = lumaLeft[j];
-            int y = near(x0 - 1, min(y0 + j, plane.height - 1));
-            n++; sumX += x; sumY += y; sumXY += x * y; sumXX += x * x;
-        }
-    }
+}
+
+int deriveAlpha() {
+    ivec2 count = alphaSamples();
+    int n = count.x + count.y, sumX = sums[1], sumY = sums[2];
     if (n == 0) return 0;
-    int der = sumXX - sumX * sumX / n;
-    int nor = sumXY - sumX * sumY / n;
+    int der = sums[4] - sumX * sumX / n;
+    int nor = sums[3] - sumX * sumY / n;
     return der == 0 || nor == 0 ? 0 : resolveDivision(nor, der, 8);
 }
 
@@ -373,23 +377,26 @@ void solve() {
 
 // ----- DC -----
 
+// Chroma from luma skips samples of long edges.
+int dcStep(int size) { return kind >= CFL_EXPLICIT && size > 32 ? 2 : 1; }
+
+// Adds the samples of the edges to `count`.
+void addEdges(uint id) {
+    int i = int(id), sum = 0;
+    if (haveAbove && i < w && i % dcStep(w) == 0) sum += edge(0, i);
+    if (haveLeft && i < h && i % dcStep(h) == 0) sum += edge(1, i);
+    ADD(count, sum);
+}
+
+// The average of the edges from their sum in `count`.
 int dcAverage() {
-    int step = 1, stepLeft = 1, sum = 0;
-    // Chroma from luma skips samples of long edges.
-    if (kind >= CFL_EXPLICIT) {
-        step = w > 32 ? 2 : 1;
-        stepLeft = h > 32 ? 2 : 1;
-    }
-    if (haveAbove)
-        for (int i = 0; i < w; i += step) sum += edge(0, i);
-    if (haveLeft)
-        for (int i = 0; i < h; i += stepLeft) sum += edge(1, i);
+    int step = dcStep(w), stepLeft = dcStep(h);
     if (haveAbove && haveLeft) {
-        return min(approxDivide(sum, w / step + h / stepLeft), maxSample());
+        return min(approxDivide(count, w / step + h / stepLeft), maxSample());
     }
     if (!haveAbove && !haveLeft) return 1 << (bitDepth - 1);
     int log2 = haveAbove ? log2W - (step - 1) : log2H - (stepLeft - 1);
-    return round2(sum, log2);
+    return round2(count, log2);
 }
 
 const int IBP_WEIGHTS[5][16] = int[][](
@@ -644,7 +651,6 @@ int copySample(int x, int y) {
 }
 
 int predictSample(int x, int y) {
-    if (kind == INTER) return near(x0 + x, y0 + y);
     if (kind == BAWP) return adapt(near(x0 + x, y0 + y));
     if (kind == COPY) return copySample(x, y);
     if (kind == DC) return dcSample(x, y);
@@ -711,8 +717,19 @@ void completeBlock(uint id, uint index) {
     }
 }
 
-void reconstruct(uint id, uint index) {
-    block = blocks[index];
+// The position of a pair of samples in the block.
+ivec2 pairPosition(int item) {
+    return ivec2((item & (w / 2 - 1)) * 2, item >> (log2W - 1));
+}
+
+void storePair(ivec2 at, ivec2 values) {
+    values = clamp(values, 0, maxSample());
+    int i = plane.offset + (y0 + at.y) * plane.stride + x0 + at.x;
+    samples[i >> 1] = uint(values.x | values.y << 16);
+}
+
+// Handles `block`.
+void reconstruct(uint id) {
     log2W = int(block.info & 7u);
     log2H = int(block.info >> 3 & 7u);
     w = 1 << log2W;
@@ -725,6 +742,15 @@ void reconstruct(uint id, uint index) {
     haveAbove = has(HAVE_ABOVE);
     haveLeft = has(HAVE_LEFT);
     int line = int(block.direction >> 16 & 15u), lineAbove = int(block.direction >> 20 & 15u);
+    if (kind == INTER) {
+        // Nothing but the sum with the residual. This is most of the blocks of many frames.
+        for (int item = int(id); item < w * h / 2; item += 64) {
+            ivec2 at = pairPosition(item);
+            storePair(at, ivec2(near(x0 + at.x, y0 + at.y) + residualAt(at.x, at.y),
+                near(x0 + at.x + 1, y0 + at.y) + residualAt(at.x + 1, at.y)));
+        }
+        return;
+    }
     if (kind == CFL_MULTI) setReference();
 
     // 1. Edges
@@ -755,6 +781,8 @@ void reconstruct(uint id, uint index) {
         filterEdge(id, 2, 0, 0u);
         filterEdge(id, 3, 1, 0u);
     } else if (kind == DC) {
+        addEdges(id);
+        barrier();
         if (id == 0) average = dcAverage();
     } else if (kind == DIP) {
         // Invocations first share the features, then the 8x8 prediction.
@@ -777,7 +805,12 @@ void reconstruct(uint id, uint index) {
             if (h <= 32 || (i & 1) == 0) ADD(sums[0], value);
             lumaLeft[i] = value >> 3;
         }
+        addEdges(id);
         barrier();
+        if (kind == CFL_DERIVED) {
+            addAlphaSamples(id);
+            barrier();
+        }
         if (id == 0) {
             int n = (haveAbove ? min(w, 32) : 0) + (haveLeft ? min(h, 32) : 0);
             average = n == 0 ? 8 << (bitDepth - 1)
@@ -808,30 +841,28 @@ void reconstruct(uint id, uint index) {
 
     // 3. Samples, in pairs
     for (int item = int(id); item < w * h / 2; item += 64) {
-        int x = item % (w / 2) * 2, y = item / (w / 2);
-        int first = predictSample(x, y), second = predictSample(x + 1, y);
-        if (has(INTERINTRA)) {
-            first = blendIntra(first, x, y);
-            second = blendIntra(second, x + 1, y);
+        ivec2 at = pairPosition(item), values;
+        // The code for one sample is long enough.
+        [[dont_unroll]] for (int i = 0; i < 2; i++) {
+            int value = predictSample(at.x + i, at.y);
+            if (has(INTERINTRA)) value = blendIntra(value, at.x + i, at.y);
+            values[i] = value + residualAt(at.x + i, at.y);
         }
-        first += residualAt(x, y);
-        second += residualAt(x + 1, y);
-        int at = plane.offset + (y0 + y) * plane.stride + x0 + x;
-        samples[at >> 1] =
-            uint(clamp(first, 0, maxSample()) | clamp(second, 0, maxSample()) << 16);
+        storePair(at, values);
     }
 }
 
 void main() {
     uint id = gl_LocalInvocationID.x;
-    if (runCount == 0) {
-        reconstruct(id, firstBlock + gl_WorkGroupID.x);
-        return;
-    }
-    uvec2 run = takeRun(id);
+    bool canWait = runCount > 0;
+    uint first = firstBlock + gl_WorkGroupID.x;
+    uvec2 run = canWait ? takeRun(id) : uvec2(first, first + 1);
+    // With only one call of reconstruct(), the code is half as long.
     for (uint index = run.x; index < run.y; index++) {
-        waitForBlocks(id, index);
-        reconstruct(id, index);
-        completeBlock(id, index);
+        // Before waiting, because this takes a while too.
+        block = blocks[index];
+        if (canWait) waitForBlocks(id, index);
+        reconstruct(id);
+        if (canWait) completeBlock(id, index);
     }
 }
