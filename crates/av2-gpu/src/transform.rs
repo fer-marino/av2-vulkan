@@ -57,7 +57,8 @@ impl TransformBatch {
         self.push_at(y * self.stride + x, self.stride, size, kind, coefs);
     }
 
-    /// Adds a block whose first sample has the index `dst`.
+    /// Adds a block whose first sample has the index `dst`. `coefs` can leave out rows of
+    /// zeros at the end.
     pub(crate) fn push_at(
         &mut self,
         dst: usize,
@@ -67,7 +68,7 @@ impl TransformBatch {
         coefs: &[i32],
     ) {
         let (w, h) = size.coded_dims();
-        assert_eq!(coefs.len(), w * h);
+        assert!(coefs.len() <= w * h && coefs.len().is_multiple_of(w));
         assert!(dst.is_multiple_of(2) && stride.is_multiple_of(2), "samples come in pairs");
         let (types, lossless) = match kind {
             TxKind::Lossy { row, col } => {
@@ -83,8 +84,10 @@ impl TransformBatch {
         // Leave out the high frequencies, which are zero in most blocks.
         let (mut columns, mut rows) = (0, 0);
         for (y, row) in coefs.chunks(w).enumerate() {
-            if let Some(last) = row.iter().rposition(|&c| c != 0) {
-                columns = columns.max(last + 1);
+            if let Some(last) = row[columns..].iter().rposition(|&c| c != 0) {
+                columns += last + 1;
+                rows = y + 1;
+            } else if row[..columns].iter().any(|&c| c != 0) {
                 rows = y + 1;
             }
         }

@@ -10,7 +10,7 @@ use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{self, TxKind};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 // Values of PlaneTxType.
 const ADST_ADST: u8 = 3;
@@ -40,9 +40,10 @@ pub enum Step {
 
 /// The residual of a transform block.
 #[derive(Clone, Debug)]
-pub enum Residual {
-    /// Dequantized coefficients in `TxSize::coded_dims`, for this transform.
-    Transform(TxKind, Vec<i32>),
+pub enum Residual<'a> {
+    /// Dequantized coefficients in `TxSize::coded_dims`, for this transform. Rows of zeros at
+    /// the end can be missing.
+    Transform(TxKind, Cow<'a, [i32]>),
     /// The residual itself, in `TxSize::coded_dims`.
     Lossless(Vec<i32>),
 }
@@ -252,7 +253,7 @@ impl<'a> Reconstruction<'a> {
 
     /// The part of reconstruct() before the inverse primary transform. `None` if
     /// the block has no residual.
-    pub fn residual(&self, tx: &TxBlock) -> Option<Residual> {
+    pub fn residual(&self, tx: &TxBlock) -> Option<Residual<'a>> {
         if tx.coefs == [None, None] {
             return None;
         }
@@ -260,13 +261,14 @@ impl<'a> Reconstruction<'a> {
         let bit_depth = self.bit_depth();
         let (tw, th) = tx.size.coded_dims();
         let stored = |range: Option<CoefRange>| range.map(|range| self.parsed.coefs_in(range));
-        let mut coefs = vec![0; tw * th];
+        let mut coefs = Cow::Borrowed(stored(tx.coefs[0]).unwrap_or_default());
         if tx.cctx_type != 0 {
             let [u, v] = tx.coefs.map(stored);
             let plane = usize::from(tx.plane);
-            secondary::inverse_cctx(tx.cctx_type, plane, u, v, bit_depth, &mut coefs);
-        } else if let Some(source) = stored(tx.coefs[0]) {
-            coefs[..source.len()].copy_from_slice(source);
+            coefs = vec![0; tw * th].into();
+            secondary::inverse_cctx(tx.cctx_type, plane, u, v, bit_depth, coefs.to_mut());
+        } else if tx.sec_tx_type != 0 || b.lossless {
+            coefs.to_mut().resize(tw * th, 0);
         }
         if tx.sec_tx_type != 0 {
             let delta = [0, 1, -1, 0][usize::from(b.mrl_index)];
@@ -279,7 +281,7 @@ impl<'a> Reconstruction<'a> {
             } else {
                 Secondary { kind: tx.sec_tx_type, set: tx.stx_set, adst, mode }
             };
-            secondary::inverse(tx.size, &secondary, bit_depth, &mut coefs);
+            secondary::inverse(tx.size, &secondary, bit_depth, coefs.to_mut());
         }
         if !b.lossless {
             let ddt = self.seq.enable_inter_ddt && b.is_inter && b.inter.intrabc.is_none();
@@ -305,6 +307,9 @@ impl<'a> Reconstruction<'a> {
         let residual = match self.residual(tx) {
             None => return,
             Some(Residual::Transform(kind, coefs)) => {
+                let (tw, th) = tx.size.coded_dims();
+                let mut coefs = coefs.into_owned();
+                coefs.resize(tw * th, 0);
                 transform::inverse_2d(tx.size, kind, bit_depth, &coefs)
             }
             Some(Residual::Lossless(residual)) => residual,
