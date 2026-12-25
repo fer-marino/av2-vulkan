@@ -2,7 +2,7 @@
 //! decoder: `bench_decode <stream.obu> [runs]`.
 //!
 //! Prints the times of each frame in milliseconds, as medians of all runs but the first,
-//! which allocates. Then prints the speed of the whole decoder, with its threads and
+//! which allocates; the time for parsing is the best one. Then prints the speed of the whole decoder, with its threads and
 //! several frames in flight, over many repetitions of the stream.
 use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
 use av2_decoder::{reconstruct, FrameStore, Stage};
@@ -53,14 +53,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runs = args.next().map_or(Ok(11), |s| s.parse::<usize>())?.max(1);
     let data = std::fs::read(path)?;
 
-    let mut parser = StreamParser::default();
-    let mut parse_times = Vec::new();
-    for obu in ObuIter::new(&data) {
-        let obu = obu?;
-        let start = Instant::now();
-        let events = parser.parse(&obu)?;
-        if events.iter().any(|event| matches!(event, Event::Decode(_))) {
-            parse_times.push(start.elapsed());
+    // The best of a few runs: the first one also starts the threads.
+    let mut parse_times: Vec<Duration> = Vec::new();
+    for _ in 0..runs.clamp(2, 5) {
+        let mut parser = StreamParser::default();
+        let mut index = 0;
+        for obu in ObuIter::new(&data) {
+            let obu = obu?;
+            let start = Instant::now();
+            let events = parser.parse(&obu)?;
+            let time = start.elapsed();
+            if events.iter().any(|event| matches!(event, Event::Decode(_))) {
+                parse_times.resize(parse_times.len().max(index + 1), time);
+                parse_times[index] = time.min(parse_times[index]);
+                index += 1;
+            }
         }
     }
 
