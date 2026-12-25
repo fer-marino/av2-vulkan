@@ -6,7 +6,7 @@
 mod context;
 mod transform;
 
-pub use context::{Buffer, Context, Error};
+pub use context::{Buffer, Context, Error, RunTime};
 pub use transform::{TransformBatch, TransformPass};
 
 pub type Result<T> = std::result::Result<T, Error>;

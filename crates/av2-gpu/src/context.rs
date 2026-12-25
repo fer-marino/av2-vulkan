@@ -4,8 +4,9 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -40,6 +41,16 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// How long a submission took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunTime {
+    /// Between timestamps at the start and end of the commands, if the queue
+    /// supports them. Excludes submission overhead.
+    pub gpu: Option<Duration>,
+    /// Host time from the submission until the queue is idle.
+    pub submit: Duration,
+}
+
 /// A Vulkan device with one compute queue.
 ///
 /// Set `AV2_VALIDATION=1` to enable the Khronos validation layer; its errors
@@ -55,6 +66,10 @@ pub struct Context {
     pub(crate) device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
+    /// Two timestamps; null if the queue does not support them.
+    queries: vk::QueryPool,
+    timestamp_bits: u32,
+    last_run: Mutex<RunTime>,
 }
 
 unsafe extern "system" fn on_message(
@@ -95,6 +110,7 @@ impl Context {
             }
         };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
@@ -119,6 +135,9 @@ impl Context {
             device,
             queue,
             pool: vk::CommandPool::null(),
+            queries: vk::QueryPool::null(),
+            timestamp_bits: families[family as usize].timestamp_valid_bits,
+            last_run: Mutex::default(),
         };
         // From here on, dropping the context cleans up.
         if validation {
@@ -135,6 +154,12 @@ impl Context {
             .queue_family_index(family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         context.pool = unsafe { context.device.create_command_pool(&pool_info, None)? };
+        if context.timestamp_bits != 0 {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            context.queries = unsafe { context.device.create_query_pool(&info, None)? };
+        }
         Ok(Arc::new(context))
     }
 
@@ -144,6 +169,11 @@ impl Context {
 
     pub fn validation_errors(&self) -> u32 {
         self.validation_errors.load(Ordering::Relaxed)
+    }
+
+    /// The time of the last submission that succeeded.
+    pub fn last_run(&self) -> RunTime {
+        *self.last_run.lock().unwrap()
     }
 
     /// Records commands, submits them and waits until they finish.
@@ -156,27 +186,53 @@ impl Context {
             .command_pool(self.pool)
             .command_buffer_count(1);
         let commands = unsafe { device.allocate_command_buffers(&info)? };
-        let submit = || -> std::result::Result<(), vk::Result> {
+        let timed = self.queries != vk::QueryPool::null();
+        let submit = || -> std::result::Result<RunTime, vk::Result> {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             unsafe {
                 device.begin_command_buffer(commands[0], &begin)?;
+                if timed {
+                    let stage = vk::PipelineStageFlags::TOP_OF_PIPE;
+                    device.cmd_reset_query_pool(commands[0], self.queries, 0, 2);
+                    device.cmd_write_timestamp(commands[0], stage, self.queries, 0);
+                }
                 record(commands[0]);
+                if timed {
+                    let stage = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+                    device.cmd_write_timestamp(commands[0], stage, self.queries, 1);
+                }
                 device.end_command_buffer(commands[0])?;
                 let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
+                let start = Instant::now();
                 device.queue_submit(self.queue, &submits, vk::Fence::null())?;
-                device.queue_wait_idle(self.queue)
+                device.queue_wait_idle(self.queue)?;
+                let submit = start.elapsed();
+                let mut gpu = None;
+                if timed {
+                    let mut ticks = [0u64; 2];
+                    let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+                    device.get_query_pool_results(self.queries, 0, &mut ticks, flags)?;
+                    // Timestamps wrap at their number of valid bits.
+                    let mask = u64::MAX >> (64 - self.timestamp_bits);
+                    let elapsed = ticks[1].wrapping_sub(ticks[0]) & mask;
+                    let nanos = elapsed as f64 * f64::from(self.limits.timestamp_period);
+                    gpu = Some(Duration::from_nanos(nanos as u64));
+                }
+                Ok(RunTime { gpu, submit })
             }
         };
         let result = submit();
         unsafe { device.free_command_buffers(self.pool, &commands) };
-        Ok(result?)
+        *self.last_run.lock().unwrap() = result?;
+        Ok(())
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
+            self.device.destroy_query_pool(self.queries, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             if let Some((debug, messenger)) = &self.debug {
