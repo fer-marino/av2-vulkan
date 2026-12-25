@@ -14,6 +14,8 @@ layout(constant_id = 1) const uint LOG2_H = 2;
 layout(constant_id = 2) const uint ROW_SHIFT = 7;
 layout(constant_id = 3) const uint COL_SHIFT = 10;
 layout(constant_id = 4) const uint LOSSLESS = 0;
+// Stores the residuals as 16-bit values instead of adding them to samples.
+layout(constant_id = 5) const uint STORE = 0;
 
 // Coefficients are coded for at most 32 frequencies per dimension.
 // (min and max are not specialization constant expressions.)
@@ -33,7 +35,7 @@ const uint FDDT = 5;
 struct Block {
     uint coefs;    // first coefficient; W * H of them, row by row
     uint dst;      // first sample, even
-    uint types;    // row type | column type << 4
+    uint types;    // row type | column type << 4 | stride << 8
     uint nonzero;  // columns | rows << 16 that can hold non-zero coefficients
 };
 
@@ -45,7 +47,6 @@ layout(std430, binding = 3) buffer Samples { uint samples[]; };
 layout(push_constant) uniform Push {
     uint first_block;
     uint block_count;
-    uint stride;  // in samples, even
     uint bit_depth;
 };
 
@@ -107,7 +108,7 @@ int column_transform(Block b, uint base, uint x, uint y) {
     if (LOSSLESS != 0) {
         return wht(ivec4(tmp[column], tmp[column + 4], tmp[column + 8], tmp[column + 12]), 0, y);
     }
-    uint type = b.types >> 4;
+    uint type = b.types >> 4 & 15u;
     uint log2_n = LOG2_CH;
     int sum = 0;
     if (type == IDENTITY) {
@@ -124,6 +125,10 @@ int column_transform(Block b, uint base, uint x, uint y) {
 }
 
 void add_pair(uint at, ivec2 residual) {
+    if (STORE != 0) {
+        samples[at >> 1] = uint(residual.x & 0xffff) | uint(residual.y) << 16;
+        return;
+    }
     uint word = samples[at >> 1];
     ivec2 p = ivec2(word & 0xffffu, word >> 16);
     uvec2 q = uvec2(clamp(p + residual, ivec2(0), ivec2((1 << bit_depth) - 1)));
@@ -162,7 +167,7 @@ void main() {
         uint y = item % N / W;
         ivec2 r = ivec2(column_transform(b, base, x, y), column_transform(b, base, x + 1, y));
         for (uint copy = 0; copy <= high; copy++) {
-            uint at = b.dst + ((y << high) + copy) * stride + (x << wide);
+            uint at = b.dst + ((y << high) + copy) * (b.types >> 8) + (x << wide);
             if (wide == 0) {
                 add_pair(at, r);
             } else {

@@ -1,4 +1,7 @@
-use crate::{context::barrier, Buffer, Context, Error, MemoryUse, Result};
+use crate::{
+    context::{barrier, ANY_ACCESS, HOST_READ},
+    Buffer, Context, Error, MemoryUse, Result,
+};
 use ash::vk;
 use av2_dsp::transform::{Tx1d, TxKind, TxSize};
 use std::{
@@ -16,6 +19,7 @@ const _: () = assert!(cfg!(target_endian = "little"));
 struct Block {
     coefs: u32,
     dst: u32,
+    /// Row type, column type (4 bits each) and stride.
     types: u32,
     nonzero: u32,
 }
@@ -43,13 +47,25 @@ impl TransformBatch {
     /// Adds a block at sample position (x, y). `coefs` holds the dequantized
     /// coefficients in `TxSize::coded_dims`, row by row.
     pub fn push(&mut self, (x, y): (usize, usize), size: TxSize, kind: TxKind, coefs: &[i32]) {
+        assert!(x % 4 == 0 && y % 4 == 0, "transform blocks are 4-aligned");
+        let (w, h) = size.dims();
+        assert!(x + w <= self.stride);
+        self.extent = (self.extent.0.max(x + w), self.extent.1.max(y + h));
+        self.push_at(y * self.stride + x, self.stride, size, kind, coefs);
+    }
+
+    /// Adds a block whose first sample has the index `dst`.
+    pub(crate) fn push_at(
+        &mut self,
+        dst: usize,
+        stride: usize,
+        size: TxSize,
+        kind: TxKind,
+        coefs: &[i32],
+    ) {
         let (w, h) = size.coded_dims();
         assert_eq!(coefs.len(), w * h);
-        assert!(x % 4 == 0 && y % 4 == 0, "transform blocks are 4-aligned");
-        let (full_w, full_h) = size.dims();
-        assert!(x + full_w <= self.stride);
-        self.extent = (self.extent.0.max(x + full_w), self.extent.1.max(y + full_h));
-
+        assert!(dst.is_multiple_of(2) && stride.is_multiple_of(2), "samples come in pairs");
         let (types, lossless) = match kind {
             TxKind::Lossy { row, col } => {
                 let valid = |t: Tx1d, n| t == Tx1d::Identity || t.kernel(n).is_some();
@@ -69,8 +85,8 @@ impl TransformBatch {
         }
         let block = Block {
             coefs: self.coefs.len() as u32,
-            dst: (y * self.stride + x) as u32,
-            types,
+            dst: dst as u32,
+            types: types | (stride as u32) << 8,
             nonzero: columns as u32 | (rows as u32) << 16,
         };
         self.coefs.extend_from_slice(coefs);
@@ -124,6 +140,8 @@ pub struct TransformPass {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     pipelines: BTreeMap<Key, vk::Pipeline>,
+    /// Whether residuals are stored instead of added to samples.
+    store: bool,
     // Kept between runs, because allocating is slow.
     blocks: Option<Buffer<Block>>,
     coefs: Option<Buffer<i32>>,
@@ -134,6 +152,15 @@ pub struct TransformPass {
 
 impl TransformPass {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
+        Self::with_output(context, false)
+    }
+
+    /// A pass that stores the residuals instead of adding them to samples.
+    pub(crate) fn for_residuals(context: &Arc<Context>) -> Result<Self> {
+        Self::with_output(context, true)
+    }
+
+    fn with_output(context: &Arc<Context>, store: bool) -> Result<Self> {
         let limits = &context.limits;
         if limits.max_compute_work_group_invocations < 64
             || limits.max_compute_work_group_size[0] < 64
@@ -150,6 +177,7 @@ impl TransformPass {
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
             pipelines: BTreeMap::new(),
+            store,
             blocks: None,
             coefs: None,
             samples: None,
@@ -170,7 +198,7 @@ impl TransformPass {
 
         let set_layouts = [pass.set_layout];
         let push =
-            [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(16)];
+            [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(12)];
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push);
@@ -201,9 +229,10 @@ impl TransformPass {
         let size = TxSize::from_index(key.0).expect("keys come from a TxSize");
         let (log2_w, log2_h) = size.log2_dims();
         let (row_shift, col_shift) = size.shifts();
-        let values = [log2_w, log2_h, row_shift, col_shift, u32::from(key.1)];
+        let (lossless, store) = (u32::from(key.1), u32::from(self.store));
+        let values = [log2_w, log2_h, row_shift, col_shift, lossless, store];
         let data: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let entries: [_; 5] = std::array::from_fn(|i| {
+        let entries: [_; 6] = std::array::from_fn(|i| {
             vk::SpecializationMapEntry::default().constant_id(i as u32).offset(i as u32 * 4).size(4)
         });
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
@@ -225,33 +254,18 @@ impl TransformPass {
         self.times
     }
 
-    /// Adds the residuals of `batch` to `plane`, whose rows are `batch.stride`
-    /// samples apart, and waits for the result.
-    pub fn run(&mut self, batch: &TransformBatch, bit_depth: u32, plane: &mut [u16]) -> Result<()> {
-        assert!(matches!(bit_depth, 8 | 10));
-        // Rows below the last block stay as they are.
-        let plane = &mut plane[..batch.extent.1 * batch.stride];
-        if batch.blocks.is_empty() {
-            return Ok(());
-        }
+    /// Uploads a batch and creates the pipelines it needs.
+    pub(crate) fn prepare(&mut self, batch: &TransformBatch) -> Result<()> {
         for &key in batch.blocks.keys() {
             self.create_pipeline(key)?;
         }
-
         let context = &self.context;
-        let mut times = RunTimes::default();
         let start = Instant::now();
-        let block_count = batch.blocks.values().map(Vec::len).sum();
-        Buffer::reserve(&mut self.blocks, context, block_count, MemoryUse::Upload)?;
-        Buffer::reserve(&mut self.coefs, context, batch.coefs.len(), MemoryUse::Upload)?;
-        Buffer::reserve(&mut self.samples, context, plane.len(), MemoryUse::Upload)?;
-        Buffer::reserve(&mut self.result, context, plane.len(), MemoryUse::Readback)?;
-        let (Some(blocks), Some(coefs), Some(samples), Some(result)) =
-            (&mut self.blocks, &mut self.coefs, &mut self.samples, &mut self.result)
-        else {
-            unreachable!("reserve fills the slots");
-        };
-        times.allocate = start.elapsed();
+        let count = batch.blocks.values().map(Vec::len).sum();
+        let blocks = Buffer::reserve(&mut self.blocks, context, count, MemoryUse::Upload)?;
+        let coefs =
+            Buffer::reserve(&mut self.coefs, context, batch.coefs.len(), MemoryUse::Upload)?;
+        self.times.allocate = start.elapsed();
 
         let start = Instant::now();
         let mut at = 0;
@@ -260,10 +274,24 @@ impl TransformPass {
             at += group.len();
         }
         coefs.write(0, &batch.coefs);
-        samples.write(0, plane);
-        times.upload = start.elapsed();
+        self.times.upload = start.elapsed();
+        Ok(())
+    }
 
-        let raw = [blocks.raw, coefs.raw, self.kernels.raw, samples.raw];
+    /// Records the transforms of a prepared batch into `target`.
+    pub(crate) fn record(
+        &self,
+        commands: vk::CommandBuffer,
+        batch: &TransformBatch,
+        bit_depth: u32,
+        target: vk::Buffer,
+    ) {
+        assert!(matches!(bit_depth, 8 | 10));
+        let (Some(blocks), Some(coefs)) = (&self.blocks, &self.coefs) else {
+            panic!("prepare() comes first");
+        };
+        let context = &self.context;
+        let raw = [blocks.raw, coefs.raw, self.kernels.raw, target];
         let infos =
             raw.map(|b| [vk::DescriptorBufferInfo::default().buffer(b).range(vk::WHOLE_SIZE)]);
         let writes: [_; BINDINGS] = std::array::from_fn(|i| {
@@ -274,11 +302,9 @@ impl TransformPass {
                 .buffer_info(&infos[i])
         });
         let device = &context.device;
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
-
         let max_groups = context.limits.max_compute_work_group_count[0];
-        times.submit = context.run(|commands| unsafe {
-            context.write_timestamp(commands, 0);
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
             let compute = vk::PipelineBindPoint::COMPUTE;
             device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &[self.set], &[]);
             let mut first = 0u32;
@@ -289,7 +315,7 @@ impl TransformPass {
                 // Blocks do not overlap, so dispatches need no barriers between them.
                 for chunk in blocks.chunks(max_groups.saturating_mul(per_group) as usize) {
                     let count = chunk.len() as u32;
-                    let push = [first, count, batch.stride as u32, bit_depth];
+                    let push = [first, count, bit_depth];
                     let bytes: Vec<u8> = push.iter().flat_map(|v| v.to_ne_bytes()).collect();
                     let stage = vk::ShaderStageFlags::COMPUTE;
                     device.cmd_push_constants(commands, self.layout, stage, 0, &bytes);
@@ -297,18 +323,36 @@ impl TransformPass {
                     first += count;
                 }
             }
-            context.write_timestamp(commands, 1);
+        }
+    }
 
-            use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-            barrier(
-                device,
-                commands,
-                (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
-                (S::COPY, A::TRANSFER_READ),
-            );
-            let region = [vk::BufferCopy::default().size(size_of_val(plane) as u64)];
-            device.cmd_copy_buffer(commands, samples.raw, result.raw, &region);
-            barrier(device, commands, (S::COPY, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
+    /// Adds the residuals of `batch` to `plane`, whose rows are `batch.stride`
+    /// samples apart, and waits for the result.
+    pub fn run(&mut self, batch: &TransformBatch, bit_depth: u32, plane: &mut [u16]) -> Result<()> {
+        // Rows below the last block stay as they are.
+        let plane = &mut plane[..batch.extent.1 * batch.stride];
+        if batch.blocks.is_empty() {
+            return Ok(());
+        }
+        self.prepare(batch)?;
+        let context = self.context.clone();
+        let mut times = self.times;
+        let start = Instant::now();
+        let samples = Buffer::reserve(&mut self.samples, &context, plane.len(), MemoryUse::Upload)?;
+        let target = samples.raw;
+        let result =
+            Buffer::reserve(&mut self.result, &context, plane.len(), MemoryUse::Readback)?.raw;
+        times.allocate += start.elapsed();
+        let start = Instant::now();
+        samples.write(0, plane);
+        times.upload += start.elapsed();
+
+        times.submit = context.run(|commands| {
+            context.write_timestamp(commands, 0);
+            self.record(commands, batch, bit_depth, target);
+            context.write_timestamp(commands, 1);
+            context.copy_buffer(commands, target, result, size_of_val(plane) as u64);
+            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
             context.write_timestamp(commands, 2);
         })?;
         if let Some([gpu, gpu_copy]) = context.timestamp_deltas()? {
@@ -316,7 +360,9 @@ impl TransformPass {
         }
 
         let start = Instant::now();
-        result.read(0, plane)?;
+        if let Some(result) = &self.result {
+            result.read(0, plane)?;
+        }
         times.readback = start.elapsed();
         self.times = times;
         Ok(())

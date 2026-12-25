@@ -65,7 +65,7 @@ const IBP_WEIGHTS: [[i32; 16]; 5] = [
 ];
 
 #[rustfmt::skip]
-const DR_INTERP_FILTER: [[i32; 4]; 32] = [
+pub const DR_INTERP_FILTER: [[i32; 4]; 32] = [
     [0, 128, 0, 0],     [-2, 127, 4, -1],   [-3, 125, 8, -2],
     [-5, 123, 13, -3],  [-6, 121, 17, -4],  [-7, 118, 22, -5],
     [-9, 116, 27, -6],  [-9, 112, 32, -7],  [-10, 109, 37, -8],
@@ -238,10 +238,10 @@ impl Predicted {
 
 /// predict_intra(): writes the prediction to the plane.
 pub fn predict(plane: &mut Plane, site: &Site, prediction: &Prediction) {
-    let edges = |line, line_above| site.edges(plane, line, line_above);
+    let edges = || site.edges(plane, 0, 0);
     let predicted = match *prediction {
         Prediction::Basic { mode, ibp } => {
-            let edges = edges(0, 0);
+            let edges = edges();
             match mode {
                 mode::DC => {
                     let mut predicted = dc(site, &edges);
@@ -254,14 +254,9 @@ pub fn predict(plane: &mut Plane, site: &Site, prediction: &Prediction) {
                 _ => smooth(site, &edges, mode),
             }
         }
-        Prediction::CflDc => dc_subsampled(site, &edges(0, 0)),
-        Prediction::Dip { mode, transpose } => dip(site, &edges(0, 0), mode, transpose),
-        Prediction::Directional(ref d) => {
-            let line = usize::from(d.mrl_index);
-            let main = edges(line, if d.superblock_boundary { 0 } else { line });
-            let second = (line > 0 && d.mrl_sec && (site.w, site.h) != (4, 4)).then(|| edges(0, 0));
-            directional(site, (plane.width, plane.height), main, second, d)
-        }
+        Prediction::CflDc => dc_subsampled(site, &edges()),
+        Prediction::Dip { mode, transpose } => dip(site, &edges(), mode, transpose),
+        Prediction::Directional(ref d) => directional(site, plane, d),
     };
     let stride = plane.stride;
     let rows = plane.block_mut(site.x, site.y).chunks_mut(stride);
@@ -427,60 +422,94 @@ fn dip(site: &Site, Edges { above, left }: &Edges, mode: u8, transpose: bool) ->
     })
 }
 
-/// The directional intra prediction process, section 7.13.2.7. `second` holds
-/// the samples next to the block if two reference lines are averaged.
-fn directional(
-    site: &Site,
-    (plane_w, plane_h): (usize, usize),
-    mut edges: Edges,
-    second: Option<Edges>,
-    d: &Directional,
-) -> Predicted {
-    let &Site { x, y, w, h, .. } = site;
-    let line = usize::from(d.mrl_index);
-    let delta = [0, 1, -1, 0][line];
-    let angle = mode::angle(d.mode, d.angle_delta).unwrap_or(90) + delta;
-    let (_, angle) = mode::wide_angle(d.mode, (w, h), angle);
-    let ibp = d.ibp && (w, h) != (4, 4);
-    if d.edge_filter && line == 0 && angle != 90 && angle != 180 {
-        let (mut above_angle, mut left_angle) = (angle - 90, angle - 180);
-        let (mut right, mut bottom) = (angle < 90, angle > 180);
-        let (mut smooth_above, mut smooth_left) = (d.smooth_above, d.smooth_left);
-        if ibp {
-            (right, bottom) = (right || bottom, right || bottom);
-            if above_angle > 90 {
-                above_angle -= 180;
+/// The decisions of the directional intra prediction process that do not depend
+/// on samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectionalSetup {
+    /// pAngle after the adjustment for wide angles.
+    pub angle: i32,
+    pub line: usize,
+    pub line_above: usize,
+    pub filter_corner: bool,
+    /// Number of samples from the corner on, and strength, for above and left.
+    pub filter: [(usize, usize); 2],
+    /// Whether the prediction from the nearest line is averaged.
+    pub second: bool,
+    /// Whether the prediction from the other edge is blended.
+    pub ibp: bool,
+}
+
+impl DirectionalSetup {
+    pub fn new(site: &Site, (plane_w, plane_h): (usize, usize), d: &Directional) -> Self {
+        let &Site { x, y, w, h, .. } = site;
+        let line = usize::from(d.mrl_index);
+        let delta = [0, 1, -1, 0][line];
+        let angle = mode::angle(d.mode, d.angle_delta).unwrap_or(90) + delta;
+        let (_, angle) = mode::wide_angle(d.mode, (w, h), angle);
+        let ibp = d.ibp && (w, h) != (4, 4);
+        let mut filter_corner = false;
+        let mut filter = [(0, 0); 2];
+        if d.edge_filter && line == 0 && angle != 90 && angle != 180 {
+            let (mut above_angle, mut left_angle) = (angle - 90, angle - 180);
+            let (mut right, mut bottom) = (angle < 90, angle > 180);
+            let (mut smooth_above, mut smooth_left) = (d.smooth_above, d.smooth_left);
+            if ibp {
+                (right, bottom) = (right || bottom, right || bottom);
+                if above_angle > 90 {
+                    above_angle -= 180;
+                }
+                if left_angle < -90 {
+                    left_angle += 180;
+                }
+            } else {
+                smooth_above |= smooth_left;
+                smooth_left = smooth_above;
             }
-            if left_angle < -90 {
-                left_angle += 180;
+            filter_corner = (ibp || (91..180).contains(&angle)) && w + h >= 24;
+            if site.have_above {
+                let count = w.min(plane_w - x) + if right { h } else { 0 } + 1;
+                filter[0] = (count, edge_filter_strength(w + h, smooth_above, above_angle.abs()));
             }
-        } else {
-            smooth_above |= smooth_left;
-            smooth_left = smooth_above;
+            if site.have_left {
+                let count = h.min(plane_h - y) + if bottom { w } else { 0 } + 1;
+                filter[1] = (count, edge_filter_strength(w + h, smooth_left, left_angle.abs()));
+            }
         }
-        if (ibp || (91..180).contains(&angle)) && w + h >= 24 {
-            let corner = edges.left[0] * 5 + edges.above[-1] * 6 + edges.above[0] * 5;
-            edges.left[-1] = round2(corner, 4);
-            edges.above[-1] = edges.left[-1];
+        let outside = !(90..=180).contains(&angle);
+        Self {
+            angle,
+            line,
+            line_above: if d.superblock_boundary { 0 } else { line },
+            filter_corner,
+            filter,
+            second: line > 0 && d.mrl_sec && (w, h) != (4, 4),
+            ibp: ibp && d.angle_delta % 2 == 0 && d.luma && outside && line == 0,
         }
-        if site.have_above {
-            let count = w.min(plane_w - x) + if right { h } else { 0 } + 1;
-            let strength = edge_filter_strength(w + h, smooth_above, above_angle.abs());
-            filter_edge(&mut edges.above, count, strength);
-        }
-        if site.have_left {
-            let count = h.min(plane_h - y) + if bottom { w } else { 0 } + 1;
-            let strength = edge_filter_strength(w + h, smooth_left, left_angle.abs());
-            filter_edge(&mut edges.left, count, strength);
-        }
+    }
+}
+
+/// The directional intra prediction process, section 7.13.2.7.
+fn directional(site: &Site, plane: &Plane, d: &Directional) -> Predicted {
+    let &Site { w, h, .. } = site;
+    let setup = DirectionalSetup::new(site, (plane.width, plane.height), d);
+    let DirectionalSetup { angle, line, .. } = setup;
+    let mut edges = site.edges(plane, line, setup.line_above);
+    if setup.filter_corner {
+        let corner = edges.left[0] * 5 + edges.above[-1] * 6 + edges.above[0] * 5;
+        edges.left[-1] = round2(corner, 4);
+        edges.above[-1] = edges.left[-1];
+    }
+    for (edge, (count, strength)) in
+        [&mut edges.above, &mut edges.left].into_iter().zip(setup.filter)
+    {
+        filter_edge(edge, count, strength);
     }
     let pred = single_directional(site, &mut edges, angle, line, d.luma);
-    if let Some(mut edges) = second {
-        let near = single_directional(site, &mut edges, angle, 0, d.luma);
+    if setup.second {
+        let near = single_directional(site, &mut site.edges(plane, 0, 0), angle, 0, d.luma);
         return Predicted::new(site, |r, c| (pred.at(r, c) + near.at(r, c) + 1) >> 1);
     }
-    let outside = !(90..=180).contains(&angle);
-    if !(ibp && d.angle_delta % 2 == 0 && d.luma && outside && line == 0) {
+    if !setup.ibp {
         return pred;
     }
     let steep = angle < 90;

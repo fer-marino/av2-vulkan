@@ -69,8 +69,19 @@ detected at run time and must have a fallback.
   the columns and rows that hold non-zero coefficients, and the shader skips the rest.
 - Samples are 16 bit, packed two per word. Blocks are at least 4 samples wide and
   aligned, so two blocks never write the same word.
-- `Context::run` waits for the queue and buffers are allocated per call. That is
-  fine for tests, not for playback. Frames in flight need a buffer ring.
+- Residuals are stored first and added by the prediction shader.
+- The secondary and cross component transforms run on the CPU for now, because
+  they touch few coefficients. So do the transforms of lossless blocks.
+
+## Prediction stage
+
+- One shader for all modes; a workgroup handles one transform block. A shader per
+  mode is an option if the branches cost too much.
+- The CPU makes all decisions that do not depend on samples, with the same code as
+  the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`).
+
+`Context::run` waits for the queue after each frame. Playback needs several frames
+in flight.
 
 ## Filter stage
 

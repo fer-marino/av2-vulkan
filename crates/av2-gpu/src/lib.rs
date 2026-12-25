@@ -5,10 +5,40 @@
 
 mod context;
 mod filters;
+mod frame;
+mod predict;
+mod program;
 mod transform;
 
 pub use context::{Buffer, Context, Error, MemoryUse};
-pub use filters::{FilterPass, FilterStage, FilterTimes};
+pub use filters::{FilterPass, FilterTimes};
+pub use frame::{FramePass, FrameTimes};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
+use av2_dsp::plane::Plane;
+
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where a plane is in a buffer that holds all planes of a frame, in samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlaneLayout {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl PlaneLayout {
+    /// One plane after the other.
+    fn of(planes: &[Plane]) -> Vec<Self> {
+        let mut offset = 0;
+        let layout = |plane: &Plane| {
+            let len = plane.data.len();
+            offset += len;
+            let &Plane { width, height, stride, .. } = plane;
+            Self { width, height, stride, offset: offset - len, len }
+        };
+        planes.iter().map(layout).collect()
+    }
+}

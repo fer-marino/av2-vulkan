@@ -1,15 +1,15 @@
-//! Times the in-loop filters on the first frame of a stream and checks the
-//! result against the CPU decoder: `bench_filters <stream.obu> [runs]`.
+//! Times the decoding of the first frame of a stream on the GPU, and checks the
+//! result against the CPU decoder: `bench_frame <stream.obu> [runs]`.
 //!
 //! Prints medians in milliseconds; the first run, which allocates, is separate.
 use av2_bitstream::ObuIter;
-use av2_decoder::Decoder;
-use av2_gpu::{Context, FilterPass, FilterStage, FilterTimes};
+use av2_decoder::{Decoder, Stage};
+use av2_gpu::{Context, FramePass, FrameTimes};
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let path = args.next().ok_or("usage: bench_filters <stream.obu> [runs]")?;
+    let path = args.next().ok_or("usage: bench_frame <stream.obu> [runs]")?;
     let runs = args.next().map_or(Ok(21), |s| s.parse::<usize>())?.max(1);
     let data = std::fs::read(path)?;
     let mut decoder = Decoder::default();
@@ -26,31 +26,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut stages = Vec::new();
     let mut start = Instant::now();
-    let frame = coded.reconstruct(&mut |stage, planes| {
-        let elapsed = start.elapsed();
-        stages.push((stage, elapsed, planes.to_vec()));
+    let frame = coded.reconstruct(&mut |stage, _| {
+        stages.push((stage, start.elapsed()));
         start = Instant::now();
     });
 
     let context = Context::new()?;
-    let mut pass = FilterPass::new(&context)?;
+    let mut pass = FramePass::new(&context)?;
     let mut results = Vec::new();
     for _ in 0..=runs {
-        let mut planes = stages[0].2.clone();
         let start = Instant::now();
-        let last = FilterStage::Restoration;
-        pass.run(&coded.sequence, &coded.header, &coded.parsed, &mut planes, last)?;
+        let planes = pass.run(&coded, Stage::Restoration)?;
         results.push((start.elapsed(), pass.times()));
-        let same = |a: &av2_dsp::plane::Plane, b: &av2_dsp::plane::Plane| {
-            (0..a.height).all(|y| a.row(y) == b.row(y))
-        };
-        if !planes.iter().zip(&frame.planes).all(|(a, b)| same(a, b)) {
-            return Err("the result differs from the CPU decoder".into());
+        for (i, (actual, expected)) in planes.iter().zip(&frame.planes).enumerate() {
+            if let Some(y) = (0..actual.height).find(|&y| actual.row(y) != expected.row(y)) {
+                return Err(format!("plane {i} differs from the CPU decoder in row {y}").into());
+            }
         }
     }
     let first = results.remove(0).0;
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
-    let median = |f: &dyn Fn(&(Duration, FilterTimes)) -> Duration| {
+    let median = |f: &dyn Fn(&(Duration, FrameTimes)) -> Duration| {
         let mut values: Vec<_> = results.iter().map(f).collect();
         values.sort();
         ms(values[values.len() / 2])
@@ -64,21 +60,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame.bit_depth
     );
     println!("all {} results match the CPU decoder", runs + 1);
+    let blocks = coded.parsed.tx_blocks.len();
+    println!("{blocks} transform blocks in {} levels", results[0].1.levels);
     println!("CPU, one thread: parse {:.1}", ms(parse));
-    for (stage, elapsed, _) in &stages {
+    for (stage, elapsed) in &stages {
         println!("  {stage:?} {:.1}", ms(*elapsed));
     }
     println!("GPU, whole call {:.3}, first call {:.1}", median(&|r| r.0), ms(first));
-    println!("  prepare {:.3}", median(&|r| r.1.prepare));
-    println!("  upload {:.3}", median(&|r| r.1.upload));
+    println!("  prepare and upload {:.3}", median(&|r| r.1.prepare));
     println!("  submit and wait {:.3}", median(&|r| r.1.submit));
     println!("  readback {:.3}", median(&|r| r.1.readback));
     if results[0].1.gpu.is_some() {
-        for (i, name) in ["deblocking", "cdef", "ccso", "restoration", "copy"].iter().enumerate() {
+        for (i, step) in FrameTimes::STEPS.iter().enumerate() {
             let time = median(&|r| r.1.gpu.map_or(Duration::ZERO, |gpu| gpu[i]));
-            println!("  device: {name} {time:.3}");
+            println!("  device: {step} {time:.3}");
         }
     }
-    assert_eq!(context.validation_errors(), 0);
+    if context.validation_errors() > 0 {
+        return Err("validation errors".into());
+    }
     Ok(())
 }

@@ -1,34 +1,12 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
-use av2_bitstream::{ObuIter, RestorationType};
-use av2_decoder::{CodedFrame, Decoder, Stage};
+use av2_bitstream::RestorationType;
+use av2_decoder::{CodedFrame, Stage};
 use av2_dsp::{plane::Plane, testing::Rng};
-use av2_gpu::{Context, FilterPass, FilterStage};
-use std::path::PathBuf;
+use av2_gpu::{Context, FilterPass};
+use common::{differences, frames};
 
-/// Streams of `AV2_STREAMS`, a directory, or else those of the CPU decoder.
-fn streams() -> Vec<PathBuf> {
-    let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
-    let dir = std::env::var("AV2_STREAMS").unwrap_or(default.into());
-    let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
-    let mut files: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "obu")).collect();
-    files.sort();
-    files
-}
-
-/// The coded frames of all streams, with the stream names.
-fn frames() -> Vec<(String, CodedFrame)> {
-    let mut frames = Vec::new();
-    for path in streams() {
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let data = std::fs::read(&path).unwrap();
-        let mut decoder = Decoder::default();
-        for obu in ObuIter::new(&data) {
-            frames.extend(decoder.parse(&obu.unwrap()).unwrap().map(|f| (name.clone(), f)));
-        }
-    }
-    frames
-}
+mod common;
 
 /// Filters `input` on both sides and describes the first difference of each
 /// stage and plane.
@@ -37,23 +15,9 @@ fn compare(pass: &mut FilterPass, coded: &CodedFrame, input: &[Plane]) -> Vec<St
     coded.filter(input.to_vec(), &mut |stage, planes| stages.push((stage, planes.to_vec())));
     let mut wrong = Vec::new();
     for (stage, expected) in &stages {
-        let last = match stage {
-            Stage::Reconstruction => continue,
-            Stage::Deblocking => FilterStage::Deblocking,
-            Stage::Cdef => FilterStage::Cdef,
-            Stage::Ccso => FilterStage::Ccso,
-            Stage::Restoration => FilterStage::Restoration,
-        };
         let mut planes = input.to_vec();
-        pass.run(&coded.sequence, &coded.header, &coded.parsed, &mut planes, last).unwrap();
-        for (i, (actual, expected)) in planes.iter().zip(expected).enumerate() {
-            let differs = |&y: &usize| actual.row(y) != expected.row(y);
-            if let Some(y) = (0..actual.height).find(differs) {
-                let (a, e) = (actual.row(y), expected.row(y));
-                let x = (0..a.len()).find(|&x| a[x] != e[x]).unwrap();
-                wrong.push(format!("{stage:?} plane {i} at {x},{y}: {} not {}", a[x], e[x]));
-            }
-        }
+        pass.run(&coded.sequence, &coded.header, &coded.parsed, &mut planes, *stage).unwrap();
+        wrong.extend(differences(&planes, expected).iter().map(|d| format!("{stage:?} {d}")));
     }
     wrong
 }

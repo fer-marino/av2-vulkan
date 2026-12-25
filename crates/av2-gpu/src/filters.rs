@@ -1,12 +1,16 @@
 //! The in-loop filters of a frame.
-use crate::{context::barrier, Buffer, Context, Error, MemoryUse, Result};
-use ash::vk::{self, AccessFlags2 as A, PipelineStageFlags2 as S};
+use crate::{
+    context::{barrier, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
+    program::{shader, Program},
+    Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
+};
+use ash::vk;
 use av2_bitstream::*;
+use av2_decoder::Stage;
 use av2_dsp::{
     ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*, transform::TxSize,
 };
 use std::{
-    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -89,7 +93,12 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl Input {
-    fn new(seq: &SequenceHeader, h: &FrameHeader, parsed: &ParsedFrame, planes: &[Plane]) -> Self {
+    fn new(
+        seq: &SequenceHeader,
+        h: &FrameHeader,
+        parsed: &ParsedFrame,
+        planes: &[PlaneLayout],
+    ) -> Self {
         let bit_depth = u32::from(seq.bit_depth);
         let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let mut side = Vec::new();
@@ -163,15 +172,13 @@ impl Input {
 
         let mut units = Vec::new();
         let mut infos = [PlaneInfo::default(); 3];
-        let mut offset = 0;
         for (i, plane) in planes.iter().enumerate() {
             let (ss_x, ss_y) = if i > 0 { seq.chroma_format.subsampling() } else { (0, 0) };
             let info = &mut infos[i];
             info.size = [plane.width as i32, plane.height as i32];
             info.stride = plane.stride as i32;
-            info.offset = offset as i32;
+            info.offset = plane.offset as i32;
             info.subsampling = [ss_x as i32, ss_y as i32];
-            offset += plane.data.len();
             info.unit_offset = units.len() as i32;
             info.unit_stride = (plane.width / 4) as i32;
             plane_units(seq, h, parsed, i, (ss_x, ss_y), &mut units);
@@ -289,9 +296,9 @@ fn plane_units(
     }
 }
 
-/// The steps of the filter process, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FilterStage {
+/// The filter shaders.
+#[derive(Clone, Copy)]
+enum FilterStage {
     Deblocking,
     Cdef,
     Ccso,
@@ -314,17 +321,12 @@ pub struct FilterTimes {
 }
 
 const BINDINGS: usize = 7;
-const SHADERS: usize = 4;
 
 /// Applies the in-loop filters to reconstructed frames.
 pub struct FilterPass {
     context: Arc<Context>,
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    /// In the order of [`FilterStage`].
-    pipelines: [vk::Pipeline; SHADERS],
+    /// The shaders are in the order of [`FilterStage`].
+    program: Program,
     tables: Buffer<i32>,
     // Kept between runs, because allocating is slow.
     frame: Buffer<FrameInfo>,
@@ -333,13 +335,8 @@ pub struct FilterPass {
     /// CurrFrame, CdefFrame and LrFrame.
     samples: [Option<Buffer<u16>>; 3],
     result: Option<Buffer<u16>>,
+    layouts: Vec<PlaneLayout>,
     times: FilterTimes,
-}
-
-macro_rules! shader {
-    ($name:literal) => {
-        &include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))[..]
-    };
 }
 
 impl FilterPass {
@@ -350,72 +347,143 @@ impl FilterPass {
         {
             return Err(Error::Limit("compute workgroup or storage buffers"));
         }
-        let mut pass = Self {
+        let shaders =
+            [shader!("deblock"), shader!("cdef"), shader!("ccso"), shader!("restoration")];
+        Ok(Self {
+            program: Program::new(context, BINDINGS, 8, &shaders)?,
             tables: Buffer::from_slice(context, &table_data())?,
             frame: Buffer::new(context, 1, MemoryUse::Upload)?,
             context: context.clone(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            layout: vk::PipelineLayout::null(),
-            pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
-            pipelines: [vk::Pipeline::null(); SHADERS],
             units: None,
             side: None,
             samples: [None, None, None],
             result: None,
+            layouts: Vec::new(),
             times: FilterTimes::default(),
-        };
-        // `pass` destroys whatever was created if a later step fails.
-        let device = &context.device;
-        let bindings: [_; BINDINGS] = std::array::from_fn(|i| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        pass.set_layout = unsafe { device.create_descriptor_set_layout(&info, None)? };
-        let set_layouts = [pass.set_layout];
-        let push =
-            [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(8)];
-        let info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&push);
-        pass.layout = unsafe { device.create_pipeline_layout(&info, None)? };
-        let sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(BINDINGS as u32)];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
-        pass.pool = unsafe { device.create_descriptor_pool(&info, None)? };
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pass.pool)
-            .set_layouts(&set_layouts);
-        pass.set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
-
-        let shaders =
-            [shader!("deblock"), shader!("cdef"), shader!("ccso"), shader!("restoration")];
-        for (pipeline, spirv) in pass.pipelines.iter_mut().zip(shaders) {
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
-                .expect("the build script produces valid SPIR-V");
-            let info = vk::ShaderModuleCreateInfo::default().code(&code);
-            let module = unsafe { device.create_shader_module(&info, None)? };
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pass.layout)];
-            let cache = vk::PipelineCache::null();
-            let created = unsafe { device.create_compute_pipelines(cache, &info, None) };
-            unsafe { device.destroy_shader_module(module, None) };
-            *pipeline = created.map_err(|(_, e)| e)?[0];
-        }
-        Ok(pass)
+        })
     }
 
     /// The times of the last run that succeeded.
     pub fn times(&self) -> FilterTimes {
         self.times
+    }
+
+    /// Uploads everything but the samples. `input_use` is the use of the buffer
+    /// for the reconstructed samples.
+    pub(crate) fn prepare(
+        &mut self,
+        seq: &SequenceHeader,
+        h: &FrameHeader,
+        parsed: &ParsedFrame,
+        layouts: &[PlaneLayout],
+        input_use: MemoryUse,
+    ) -> Result<()> {
+        let max_groups = self.context.limits.max_compute_work_group_count;
+        if h.mi_cols.div_ceil(8) > max_groups[0] || h.mi_rows.div_ceil(8) > max_groups[1] {
+            return Err(Error::Limit("maxComputeWorkGroupCount"));
+        }
+        let start = Instant::now();
+        let input = Input::new(seq, h, parsed, layouts);
+        self.times.prepare = start.elapsed();
+
+        let start = Instant::now();
+        let (context, upload) = (&self.context, MemoryUse::Upload);
+        self.layouts = layouts.to_vec();
+        let count = self.sample_count();
+        self.frame.write(0, &[input.frame]);
+        let units = Buffer::reserve(&mut self.units, context, input.units.len(), upload)?;
+        units.write(0, &input.units);
+        let side = Buffer::reserve(&mut self.side, context, input.side.len(), upload)?;
+        side.write(0, &input.side);
+        let uses = [input_use, MemoryUse::Device, MemoryUse::Device];
+        let mut raw =
+            [self.frame.raw, units.raw, side.raw, side.raw, side.raw, side.raw, self.tables.raw];
+        for (i, memory_use) in uses.into_iter().enumerate() {
+            raw[2 + i] = Buffer::reserve(&mut self.samples[i], context, count, memory_use)?.raw;
+        }
+        self.program.set_buffers(&raw);
+        self.times.upload = start.elapsed();
+        Ok(())
+    }
+
+    fn sample_count(&self) -> usize {
+        self.layouts.last().map_or(0, |plane| plane.offset + plane.len)
+    }
+
+    fn samples(&self, i: usize) -> vk::Buffer {
+        self.samples[i].as_ref().expect("prepare() comes first").raw
+    }
+
+    /// The buffer for the reconstructed samples of the prepared frame.
+    pub(crate) fn input(&self) -> vk::Buffer {
+        self.samples(0)
+    }
+
+    /// Records the filters up to the stage `last` for the prepared frame, and four
+    /// timestamps from index `timestamp` on. Returns the buffer with the result.
+    pub(crate) fn record(
+        &self,
+        commands: vk::CommandBuffer,
+        h: &FrameHeader,
+        last: Stage,
+        timestamp: u32,
+    ) -> vk::Buffer {
+        let context = &self.context;
+        let layouts = &self.layouts;
+        let [a, b, c] = [0, 1, 2].map(|i| self.samples(i));
+        let size = self.sample_count() as u64 * 2;
+        let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
+        let wait = || barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
+        let dispatch = |stage: FilterStage, push: [usize; 2], (w, h): (usize, usize)| {
+            self.program.bind(commands, stage as usize);
+            self.program.push(commands, 0, &push.map(|v| v as i32));
+            self.program.dispatch(commands, (w.div_ceil(8), h.div_ceil(8)));
+        };
+        let units = |plane: usize| (layouts[plane].width / 4, layouts[plane].height / 4);
+
+        if last >= Stage::Deblocking && (h.deblock[0] || h.deblock[1]) {
+            for pass in 0..2 {
+                for plane in 0..layouts.len() {
+                    if h.deblock[if plane == 0 { pass } else { plane + 1 }] {
+                        dispatch(FilterStage::Deblocking, [plane, pass], units(plane));
+                    }
+                }
+                wait();
+            }
+        }
+        context.write_timestamp(commands, timestamp);
+
+        let mut current = a;
+        if last >= Stage::Cdef {
+            context.copy_buffer(commands, a, b, size);
+            current = b;
+            if h.cdef.is_some() {
+                let blocks = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
+                dispatch(FilterStage::Cdef, [layouts.len(), 0], blocks);
+                wait();
+            }
+        }
+        context.write_timestamp(commands, timestamp + 1);
+
+        if last >= Stage::Ccso {
+            for plane in (0..layouts.len()).filter(|&plane| h.ccso[plane].is_some()) {
+                dispatch(FilterStage::Ccso, [plane, 0], units(plane));
+            }
+        }
+        context.write_timestamp(commands, timestamp + 2);
+
+        let active = |&plane: &usize| {
+            h.lr[plane].restoration_type != RestorationType::None || plane == 0 && h.gdf.is_some()
+        };
+        if last >= Stage::Restoration && (0..layouts.len()).any(|plane| active(&plane)) {
+            context.copy_buffer(commands, b, c, size);
+            current = c;
+            for plane in (0..layouts.len()).filter(active) {
+                dispatch(FilterStage::Restoration, [plane, 0], (mi_cols, mi_rows));
+            }
+        }
+        context.write_timestamp(commands, timestamp + 3);
+        current
     }
 
     /// Filters the reconstructed `planes` in place up to and including the stage
@@ -426,169 +494,39 @@ impl FilterPass {
         h: &FrameHeader,
         parsed: &ParsedFrame,
         planes: &mut [Plane],
-        last: FilterStage,
+        last: Stage,
     ) -> Result<()> {
-        let mut times = FilterTimes::default();
+        let layouts = PlaneLayout::of(planes);
+        self.prepare(seq, h, parsed, &layouts, MemoryUse::Upload)?;
+        let mut times = self.times;
         let start = Instant::now();
-        let input = Input::new(seq, h, parsed, planes);
-        times.prepare = start.elapsed();
-
-        let start = Instant::now();
-        let context = &self.context;
-        let count = planes.iter().map(|p| p.data.len()).sum();
-        Buffer::reserve(&mut self.units, context, input.units.len(), MemoryUse::Upload)?;
-        Buffer::reserve(&mut self.side, context, input.side.len(), MemoryUse::Upload)?;
-        let uses = [MemoryUse::Upload, MemoryUse::Device, MemoryUse::Device];
-        for (slot, memory_use) in self.samples.iter_mut().zip(uses) {
-            Buffer::reserve(slot, context, count, memory_use)?;
+        let context = self.context.clone();
+        let count = self.sample_count();
+        let result = Buffer::reserve(&mut self.result, &context, count, MemoryUse::Readback)?.raw;
+        if let Some(input) = &mut self.samples[0] {
+            for (plane, layout) in planes.iter().zip(&layouts) {
+                input.write(layout.offset, &plane.data);
+            }
         }
-        Buffer::reserve(&mut self.result, context, count, MemoryUse::Readback)?;
-        let (Some(units), Some(side), [Some(a), Some(b), Some(c)], Some(result)) =
-            (&mut self.units, &mut self.side, &mut self.samples, &mut self.result)
-        else {
-            unreachable!("reserve fills the slots");
-        };
-        self.frame.write(0, &[input.frame]);
-        units.write(0, &input.units);
-        side.write(0, &input.side);
-        let mut at = 0;
-        for plane in planes.iter() {
-            a.write(at, &plane.data);
-            at += plane.data.len();
-        }
-        times.upload = start.elapsed();
+        times.upload += start.elapsed();
 
-        let raw = [self.frame.raw, units.raw, a.raw, b.raw, c.raw, side.raw, self.tables.raw];
-        let infos =
-            raw.map(|b| [vk::DescriptorBufferInfo::default().buffer(b).range(vk::WHOLE_SIZE)]);
-        let writes: [_; BINDINGS] = std::array::from_fn(|i| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[i])
-        });
-        let device = &context.device;
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
-
-        let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
-        let max_groups = context.limits.max_compute_work_group_count;
-        if mi_cols.div_ceil(8) > max_groups[0] as usize
-            || mi_rows.div_ceil(8) > max_groups[1] as usize
-        {
-            return Err(Error::Limit("maxComputeWorkGroupCount"));
-        }
-        let size = [vk::BufferCopy::default().size(count as u64 * 2)];
-        let all_planes: Range<usize> = 0..planes.len();
         times.submit = context.run(|commands| {
-            let shader = (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE);
-            let any = (
-                S::COMPUTE_SHADER | S::COPY,
-                A::SHADER_STORAGE_READ
-                    | A::SHADER_STORAGE_WRITE
-                    | A::TRANSFER_READ
-                    | A::TRANSFER_WRITE,
-            );
-            let dispatch = |stage: FilterStage, push: [i32; 2], (w, h): (usize, usize)| unsafe {
-                let compute = vk::PipelineBindPoint::COMPUTE;
-                device.cmd_bind_pipeline(commands, compute, self.pipelines[stage as usize]);
-                let bytes = push.map(i32::to_ne_bytes);
-                let flags = vk::ShaderStageFlags::COMPUTE;
-                device.cmd_push_constants(commands, self.layout, flags, 0, bytes.as_flattened());
-                device.cmd_dispatch(commands, w.div_ceil(8) as u32, h.div_ceil(8) as u32, 1);
-            };
-            let copy = |from: vk::Buffer, to: vk::Buffer| unsafe {
-                barrier(device, commands, any, any);
-                device.cmd_copy_buffer(commands, from, to, &size);
-                barrier(device, commands, any, any);
-            };
-            unsafe {
-                device.cmd_bind_descriptor_sets(
-                    commands,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.layout,
-                    0,
-                    &[self.set],
-                    &[],
-                );
-            }
             context.write_timestamp(commands, 0);
-
-            if h.deblock[0] || h.deblock[1] {
-                for pass in 0..2 {
-                    for plane in all_planes.clone() {
-                        if h.deblock[if plane == 0 { pass } else { plane + 1 }] {
-                            let units = (planes[plane].width / 4, planes[plane].height / 4);
-                            let push = [plane as i32, pass as i32];
-                            dispatch(FilterStage::Deblocking, push, units);
-                        }
-                    }
-                    barrier(device, commands, shader, shader);
-                }
-            }
-            context.write_timestamp(commands, 1);
-
-            let mut current = a.raw;
-            if last >= FilterStage::Cdef {
-                copy(a.raw, b.raw);
-                current = b.raw;
-                if h.cdef.is_some() {
-                    let units = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
-                    dispatch(FilterStage::Cdef, [planes.len() as i32, 0], units);
-                    barrier(device, commands, shader, shader);
-                }
-            }
-            context.write_timestamp(commands, 2);
-
-            if last >= FilterStage::Ccso {
-                for plane in all_planes.clone().filter(|&plane| h.ccso[plane].is_some()) {
-                    let units = (planes[plane].width / 4, planes[plane].height / 4);
-                    dispatch(FilterStage::Ccso, [plane as i32, 0], units);
-                }
-            }
-            context.write_timestamp(commands, 3);
-
-            let active = |&plane: &usize| {
-                h.lr[plane].restoration_type != RestorationType::None
-                    || plane == 0 && h.gdf.is_some()
-            };
-            if last >= FilterStage::Restoration && all_planes.clone().any(|p| active(&p)) {
-                copy(b.raw, c.raw);
-                current = c.raw;
-                for plane in all_planes.clone().filter(active) {
-                    dispatch(FilterStage::Restoration, [plane as i32, 0], (mi_cols, mi_rows));
-                }
-            }
-            context.write_timestamp(commands, 4);
-
-            copy(current, result.raw);
-            barrier(device, commands, any, (S::HOST, A::HOST_READ));
+            let current = self.record(commands, h, last, 1);
+            context.copy_buffer(commands, current, result, count as u64 * 2);
+            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
             context.write_timestamp(commands, 5);
         })?;
         times.gpu = context.timestamp_deltas()?;
 
         let start = Instant::now();
-        let mut at = 0;
-        for plane in planes {
-            result.read(at, &mut plane.data)?;
-            at += plane.data.len();
+        if let Some(result) = &self.result {
+            for (plane, layout) in planes.iter_mut().zip(&layouts) {
+                result.read(layout.offset, &mut plane.data)?;
+            }
         }
         times.readback = start.elapsed();
         self.times = times;
         Ok(())
-    }
-}
-
-impl Drop for FilterPass {
-    fn drop(&mut self) {
-        let device = &self.context.device;
-        unsafe {
-            for &pipeline in &self.pipelines {
-                device.destroy_pipeline(pipeline, None);
-            }
-            device.destroy_descriptor_pool(self.pool, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-        }
     }
 }

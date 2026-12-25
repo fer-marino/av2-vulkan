@@ -5,14 +5,14 @@
 #![forbid(unsafe_code)]
 
 mod filters;
-mod recon;
+pub mod recon;
 
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
 
-/// Points of the decoding process whose samples can be inspected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Points of the decoding process whose samples can be inspected, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Reconstruction,
     Deblocking,

@@ -1,4 +1,7 @@
 //! Prediction and residuals, sections 7.13 and 7.14.
+//!
+//! [`Reconstruction`] turns parsed blocks into the inputs of the sample processes.
+//! The GPU decoder uses it too.
 use av2_bitstream::*;
 use av2_dsp::cfl::{self, Alpha};
 use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
@@ -10,58 +13,94 @@ use av2_dsp::transform::{self, TxKind};
 const ADST_ADST: u8 = 3;
 const IDTX: u8 = 9;
 
-struct Reconstructor<'a> {
+/// How a transform block is predicted.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// `map` is the position of the first index in [`ParsedFrame::color_maps`],
+    /// whose rows are `stride` apart.
+    Palette {
+        colors: [u16; 8],
+        map: usize,
+        stride: usize,
+    },
+    Intra(Prediction),
+    Cfl {
+        context: cfl::Context,
+        alpha: Alpha,
+    },
+    /// Chroma from luma with several terms and a direction.
+    CflMulti {
+        context: cfl::Context,
+        dir: u8,
+    },
+}
+
+/// The residual of a transform block.
+#[derive(Clone, Debug)]
+pub enum Residual {
+    /// Dequantized coefficients in `TxSize::coded_dims`, for this transform.
+    Transform(TxKind, Vec<i32>),
+    /// The residual itself, in `TxSize::coded_dims`.
+    Lossless(Vec<i32>),
+}
+
+pub struct Reconstruction<'a> {
     seq: &'a SequenceHeader,
     h: &'a FrameHeader,
     parsed: &'a ParsedFrame,
-    planes: Vec<Plane>,
     ss: (u32, u32),
     /// log2 of the superblock size in samples.
     sb_log2: u32,
 }
 
 /// Reconstructs all blocks, without the in-loop filters.
-pub fn reconstruct(seq: &SequenceHeader, h: &FrameHeader, parsed: &ParsedFrame) -> Vec<Plane> {
-    let ss = seq.chroma_format.subsampling();
-    let (w, h4) = (h.mi_cols as usize * 4, h.mi_rows as usize * 4);
-    let mut planes = vec![Plane::new(w, h4)];
-    if seq.chroma_format != ChromaFormat::Monochrome {
-        planes.extend(vec![Plane::new(w >> ss.0, h4 >> ss.1); 2]);
-    }
-    let sb_log2 = h.superblock_size.mi_log2() + 2;
-    let mut r = Reconstructor { seq, h, parsed, planes, ss, sb_log2 };
+pub(crate) fn reconstruct(
+    seq: &SequenceHeader,
+    h: &FrameHeader,
+    parsed: &ParsedFrame,
+) -> Vec<Plane> {
+    let r = Reconstruction::new(seq, h, parsed);
+    let mut planes: Vec<_> = r.plane_sizes().into_iter().map(|(w, h)| Plane::new(w, h)).collect();
     for tx in &parsed.tx_blocks {
-        let block = &parsed.blocks[tx.block as usize];
-        r.predict(tx, block);
-        r.add_residual(tx, block);
+        r.predict(&mut planes, tx);
+        r.add_residual(&mut planes[usize::from(tx.plane)], tx);
     }
-    r.planes
+    planes
 }
 
-impl Reconstructor<'_> {
+impl<'a> Reconstruction<'a> {
+    pub fn new(seq: &'a SequenceHeader, h: &'a FrameHeader, parsed: &'a ParsedFrame) -> Self {
+        let ss = seq.chroma_format.subsampling();
+        Self { seq, h, parsed, ss, sb_log2: h.superblock_size.mi_log2() + 2 }
+    }
+
+    /// Width and height of the coded area of each plane.
+    pub fn plane_sizes(&self) -> Vec<(usize, usize)> {
+        let (w, h) = (self.h.mi_cols as usize * 4, self.h.mi_rows as usize * 4);
+        let mut sizes = vec![(w, h)];
+        if self.seq.chroma_format != ChromaFormat::Monochrome {
+            sizes.extend([(w >> self.ss.0, h >> self.ss.1); 2]);
+        }
+        sizes
+    }
+
     fn bit_depth(&self) -> u32 {
         self.seq.bit_depth.into()
     }
 
-    /// make_intra_prediction()
-    fn predict(&mut self, tx: &TxBlock, b: &Block) {
-        let plane = usize::from(tx.plane);
-        let (x, y) = (usize::from(tx.x), usize::from(tx.y));
+    pub fn site(&self, tx: &TxBlock) -> Site {
         let (w, h) = tx.size.dims();
-        if plane == 0 && b.palette.size > 0 {
-            return self.predict_palette(b, (x, y), (w, h));
-        }
         // Large chroma blocks do not use the samples beyond the corners.
         let corner = |units: u8, size: usize| {
-            if plane > 0 && size > 32 {
+            if tx.plane > 0 && size > 32 {
                 0
             } else {
                 4 * usize::from(units)
             }
         };
-        let site = Site {
-            x,
-            y,
+        Site {
+            x: tx.x.into(),
+            y: tx.y.into(),
             w,
             h,
             have_above: tx.have_above,
@@ -69,21 +108,51 @@ impl Reconstructor<'_> {
             above_right: corner(tx.above_right, w),
             below_left: corner(tx.below_left, h),
             bit_depth: self.bit_depth(),
-        };
-        if plane > 0 && b.uv_mode == mode::UV_CFL {
-            return self.predict_cfl(plane, b, &site);
         }
+    }
+
+    /// The decisions of make_intra_prediction().
+    pub fn step(&self, tx: &TxBlock) -> Step {
+        let b = &self.parsed.blocks[tx.block as usize];
+        let (x, y) = (usize::from(tx.x), usize::from(tx.y));
+        if tx.plane == 0 && b.palette.size > 0 {
+            let stride = b.size.width();
+            let (dx, dy) = (x - usize::from(b.mi_col) * 4, y - usize::from(b.mi_row) * 4);
+            let map = b.palette.map as usize + dy * stride + dx;
+            return Step::Palette { colors: b.palette.colors, map, stride };
+        }
+        if tx.plane > 0 && b.uv_mode == mode::UV_CFL {
+            let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
+            let tiles = &self.h.tiles;
+            let [rows, cols] =
+                tiles.bounds(tiles.containing(row, col), self.h.mi_rows, self.h.mi_cols);
+            let context = cfl::Context {
+                ss: self.ss,
+                filter: self.seq.cfl_ds_filter_index,
+                superblock_top: (row * 4) >> self.sb_log2 << self.sb_log2,
+                tile_right: cols.end * 4,
+                tile_bottom: rows.end * 4,
+            };
+            return match b.cfl {
+                Cfl::Multi(dir) => Step::CflMulti { context, dir },
+                Cfl::Derived => Step::Cfl { context, alpha: Alpha::Derived },
+                Cfl::Explicit(u, v) => {
+                    Step::Cfl { context, alpha: Alpha::Explicit(if tx.plane == 1 { u } else { v }) }
+                }
+            };
+        }
+        let luma = tx.plane == 0;
         let (mode, angle_delta) =
-            if plane == 0 { (b.y_mode, b.angle_delta_y) } else { (b.uv_mode, b.angle_delta_uv) };
-        let prediction = if let (0, Some(dip)) = (plane, b.dip) {
+            if luma { (b.y_mode, b.angle_delta_y) } else { (b.uv_mode, b.angle_delta_uv) };
+        Step::Intra(if let (true, Some(dip)) = (luma, b.dip) {
             Prediction::Dip { mode: dip.mode, transpose: dip.transpose }
         } else if mode::is_directional(mode) {
-            let (smooth_above, smooth_left) = self.smooth_neighbors(b, plane > 0);
+            let (smooth_above, smooth_left) = self.smooth_neighbors(b, !luma);
             Prediction::Directional(Directional {
                 mode,
                 angle_delta,
-                luma: plane == 0,
-                mrl_index: if plane == 0 { b.mrl_index } else { 0 },
+                luma,
+                mrl_index: if luma { b.mrl_index } else { 0 },
                 mrl_sec: b.mrl_sec_index,
                 superblock_boundary: y & ((1 << self.sb_log2) - 1) == 0,
                 ibp: self.seq.enable_ibp,
@@ -93,43 +162,38 @@ impl Reconstructor<'_> {
             })
         } else {
             Prediction::Basic { mode, ibp: self.seq.enable_ibp }
-        };
-        intra::predict(&mut self.planes[plane], &site, &prediction);
+        })
     }
 
-    fn predict_palette(&mut self, b: &Block, (x, y): (usize, usize), (w, h): (usize, usize)) {
-        let (dx, dy) = (x - usize::from(b.mi_col) * 4, y - usize::from(b.mi_row) * 4);
-        let map = &self.parsed.color_maps[b.palette.map as usize..];
-        let plane = &mut self.planes[0];
-        let stride = plane.stride;
-        for (i, row) in plane.block_mut(x, y).chunks_mut(stride).take(h).enumerate() {
-            let indices = &map[(dy + i) * b.size.width() + dx..];
-            for (sample, &index) in row[..w].iter_mut().zip(indices) {
-                *sample = b.palette.colors[usize::from(index)];
+    fn predict(&self, planes: &mut [Plane], tx: &TxBlock) {
+        let site = self.site(tx);
+        let (luma, chroma) = planes.split_at_mut(1);
+        let luma = &mut luma[0];
+        match self.step(tx) {
+            Step::Palette { colors, map, stride } => {
+                let dst_stride = luma.stride;
+                let rows = luma.block_mut(site.x, site.y).chunks_mut(dst_stride).take(site.h);
+                for (row, indices) in rows.zip(self.parsed.color_maps[map..].chunks(stride)) {
+                    for (sample, &index) in row[..site.w].iter_mut().zip(indices) {
+                        *sample = colors[usize::from(index)];
+                    }
+                }
+            }
+            Step::Intra(prediction) => {
+                let plane =
+                    if tx.plane == 0 { luma } else { &mut chroma[usize::from(tx.plane) - 1] };
+                intra::predict(plane, &site, &prediction);
+            }
+            Step::Cfl { context, alpha } => {
+                let chroma = &mut chroma[usize::from(tx.plane) - 1];
+                intra::predict(chroma, &site, &Prediction::CflDc);
+                cfl::predict(luma, chroma, &site, &context, alpha);
+            }
+            Step::CflMulti { context, dir } => {
+                let chroma = &mut chroma[usize::from(tx.plane) - 1];
+                cfl::predict_multi(luma, chroma, &site, &context, dir);
             }
         }
-    }
-
-    fn predict_cfl(&mut self, plane: usize, b: &Block, site: &Site) {
-        let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
-        let tiles = &self.h.tiles;
-        let [rows, cols] = tiles.bounds(tiles.containing(row, col), self.h.mi_rows, self.h.mi_cols);
-        let context = cfl::Context {
-            ss: self.ss,
-            filter: self.seq.cfl_ds_filter_index,
-            superblock_top: (row * 4) >> self.sb_log2 << self.sb_log2,
-            tile_right: cols.end * 4,
-            tile_bottom: rows.end * 4,
-        };
-        let (luma, chroma) = self.planes.split_at_mut(1);
-        let (luma, chroma) = (&luma[0], &mut chroma[plane - 1]);
-        let alpha = match b.cfl {
-            Cfl::Multi(dir) => return cfl::predict_multi(luma, chroma, site, &context, dir),
-            Cfl::Derived => Alpha::Derived,
-            Cfl::Explicit(u, v) => Alpha::Explicit(if plane == 1 { u } else { v }),
-        };
-        intra::predict(chroma, site, &Prediction::CflDc);
-        cfl::predict(luma, chroma, site, &context, alpha);
     }
 
     /// get_filter_type_above() and get_filter_type_left()
@@ -152,11 +216,13 @@ impl Reconstructor<'_> {
         )
     }
 
-    /// reconstruct()
-    fn add_residual(&mut self, tx: &TxBlock, b: &Block) {
+    /// The part of reconstruct() before the inverse primary transform. `None` if
+    /// the block has no residual.
+    pub fn residual(&self, tx: &TxBlock) -> Option<Residual> {
         if tx.coefs == [None, None] {
-            return;
+            return None;
         }
+        let b = &self.parsed.blocks[tx.block as usize];
         let bit_depth = self.bit_depth();
         let (tw, th) = tx.size.coded_dims();
         let stored =
@@ -178,23 +244,33 @@ impl Reconstructor<'_> {
             let secondary = Secondary { kind: tx.sec_tx_type, set: tx.stx_set, adst, mode };
             secondary::inverse(tx.size, &secondary, bit_depth, &mut coefs);
         }
-        let mut residual = if b.lossless && tx.tx_type == IDTX {
+        if !b.lossless {
+            let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, false)
+                .expect("the parser only returns valid transform types");
+            return Some(Residual::Transform(kind, coefs));
+        }
+        let mut residual = if tx.tx_type == IDTX {
             transform::lossless_identity(tx.size, &coefs)
         } else {
-            let kind = if b.lossless {
-                TxKind::Wht
-            } else {
-                TxKind::from_tx_type(tx.tx_type.into(), tx.size, false)
-                    .expect("the parser only returns valid transform types")
-            };
-            transform::inverse_2d(tx.size, kind, bit_depth, &coefs)
+            transform::inverse_2d(tx.size, TxKind::Wht, bit_depth, &coefs)
         };
         let (dpcm, mode) =
             if tx.plane == 0 { (b.use_dpcm_y, b.y_mode) } else { (b.use_dpcm_uv, b.uv_mode) };
         if dpcm {
             transform::accumulate(&mut residual, tw, mode == mode::V);
         }
-        let plane = &mut self.planes[usize::from(tx.plane)];
+        Some(Residual::Lossless(residual))
+    }
+
+    fn add_residual(&self, plane: &mut Plane, tx: &TxBlock) {
+        let bit_depth = self.bit_depth();
+        let residual = match self.residual(tx) {
+            None => return,
+            Some(Residual::Transform(kind, coefs)) => {
+                transform::inverse_2d(tx.size, kind, bit_depth, &coefs)
+            }
+            Some(Residual::Lossless(residual)) => residual,
+        };
         let stride = plane.stride;
         let dst = plane.block_mut(tx.x.into(), tx.y.into());
         transform::add_residual(tx.size, &residual, bit_depth, dst, stride);

@@ -202,6 +202,21 @@ impl Context {
         })))
     }
 
+    /// Copies the first `size` bytes between buffers, after all earlier commands
+    /// and before all later ones on the device.
+    pub(crate) fn copy_buffer(
+        &self,
+        commands: vk::CommandBuffer,
+        from: vk::Buffer,
+        to: vk::Buffer,
+        size: u64,
+    ) {
+        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        let region = [vk::BufferCopy::default().size(size)];
+        unsafe { self.device.cmd_copy_buffer(commands, from, to, &region) };
+        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+    }
+
     /// Records commands, submits them and waits until they finish. Returns the
     /// host time from the submission until the queue is idle.
     ///
@@ -289,13 +304,31 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
     best.map(|(_, physical, family)| (physical, family)).ok_or(too_old.unwrap_or(Error::NoDevice))
 }
 
+type Access = (vk::PipelineStageFlags2, vk::AccessFlags2);
+
+/// Reads and writes of storage buffers by compute shaders.
+pub(crate) const SHADER_ACCESS: Access = (
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+            | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw(),
+    ),
+);
+/// Like `SHADER_ACCESS`, and also copies.
+pub(crate) const ANY_ACCESS: Access = (
+    vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::COPY.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(
+        SHADER_ACCESS.1.as_raw()
+            | vk::AccessFlags2::TRANSFER_READ.as_raw()
+            | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+    ),
+);
+pub(crate) const HOST_READ: Access = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
+
 /// Makes writes of earlier commands visible to later ones.
-pub(crate) fn barrier(
-    device: &ash::Device,
-    commands: vk::CommandBuffer,
-    from: (vk::PipelineStageFlags2, vk::AccessFlags2),
-    to: (vk::PipelineStageFlags2, vk::AccessFlags2),
-) {
+pub(crate) fn barrier(device: &ash::Device, commands: vk::CommandBuffer, from: Access, to: Access) {
     let memory = [vk::MemoryBarrier2::default()
         .src_stage_mask(from.0)
         .src_access_mask(from.1)
@@ -340,6 +373,7 @@ pub struct Buffer<T: Copy> {
     context: Arc<Context>,
     pub(crate) raw: vk::Buffer,
     memory: vk::DeviceMemory,
+    memory_use: MemoryUse,
     coherent: bool,
     data: *mut T,
     capacity: usize,
@@ -366,6 +400,7 @@ impl<T: Copy> Buffer<T> {
             context: context.clone(),
             raw,
             memory: vk::DeviceMemory::null(),
+            memory_use,
             coherent: true,
             data: std::ptr::null_mut(),
             capacity,
@@ -411,15 +446,16 @@ impl<T: Copy> Buffer<T> {
         Ok(buffer)
     }
 
-    /// Makes `slot` hold a buffer with room for `len` values. An existing buffer
-    /// is kept if it is large enough; otherwise its contents are lost.
-    pub fn reserve(
-        slot: &mut Option<Self>,
+    /// Makes `slot` hold a buffer with room for `len` values and returns it. An
+    /// existing buffer is kept if it is large enough and has the same use;
+    /// otherwise its contents are lost.
+    pub fn reserve<'a>(
+        slot: &'a mut Option<Self>,
         context: &Arc<Context>,
         len: usize,
         memory_use: MemoryUse,
-    ) -> Result<()> {
-        if slot.as_ref().is_none_or(|b| b.capacity < len) {
+    ) -> Result<&'a mut Self> {
+        if slot.as_ref().is_none_or(|b| b.capacity < len || b.memory_use != memory_use) {
             // Free the old memory first.
             *slot = None;
             // Leave room to grow, so that varying sizes settle on one allocation.
@@ -427,7 +463,7 @@ impl<T: Copy> Buffer<T> {
             let capacity = len.next_power_of_two().min(limit).max(len);
             *slot = Some(Self::new(context, capacity, memory_use)?);
         }
-        Ok(())
+        Ok(slot.as_mut().expect("filled above"))
     }
 
     /// Copies `data` to the buffer, starting at element `at`.

@@ -4,16 +4,15 @@ An AV2 video codec in Rust, with reconstruction in Vulkan compute shaders.
 It targets the [AV2 v1.0.0 specification](https://av2.aomedia.org/). The decoder
 comes first. The encoder will reuse its reconstruction stages.
 
-**Status: early work. It decodes key frames on the CPU, not yet on the GPU, and
-no inter frames.**
+**Status: early work. It decodes key frames, on the CPU or with all sample work on
+the GPU. Inter frames are missing, so it cannot play video yet.**
 
 | Part | State |
 | --- | --- |
 | Headers, symbol decoding, block parsing | done for intra frames, except intra block copy and user-defined quantizer matrices |
 | Dequantization, transforms, intra prediction | done on the CPU, bit-exact with the reference decoder |
 | Deblocking, CDEF, CCSO, loop restoration, guided detail filter | done on the CPU for intra frames, bit-exact with the reference decoder |
-| Inverse primary transforms and in-loop filters on the GPU | done for intra frames, bit-exact with the CPU |
-| Intra prediction and the rest of reconstruction on the GPU | not started |
+| Transforms, intra prediction and in-loop filters on the GPU | done for intra frames, bit-exact with the CPU on a software Vulkan driver |
 | Inter frames, film grain | not started |
 | Encoder | not started |
 
@@ -51,11 +50,11 @@ SPIR-V. After a shader change, update those files too:
     cd crates/av2-gpu/shaders
     for s in *.comp; do glslangValidator -V --target-env vulkan1.3 $s -o ${s%.comp}.spv; done
 
-To time the filters on a frame, encode a large picture and run the benchmark:
+To time the decoding of a frame, encode a large picture and run the benchmark:
 
     cargo run --release -p av2-decoder --example test_clip -- 3840 2160 10 clip.y4m
     avmenc --obu --limit=1 --cpu-used=9 --enable-intrabc=0 --end-usage=q --qp=120 clip.y4m -o clip.obu
-    cargo run --release -p av2-gpu --example bench_filters -- clip.obu
+    cargo run --release -p av2-gpu --example bench_frame -- clip.obu
 
 ## License
 
