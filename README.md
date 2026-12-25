@@ -44,6 +44,8 @@ To decode a stream to raw planar video:
     cargo run --release --bin av2dec -- input.obu output.yuv
 
 - `AV2_GPU=<text>` selects the device whose name contains the text.
+- `AV2_WAIT=0` or `1` selects how blocks wait for their neighbours, see the prediction
+  stage in docs/architecture.md.
 - `AV2_VALIDATION=1` enables the Khronos validation layer.
 
 `glslangValidator` is used if installed; otherwise the build uses the checked-in

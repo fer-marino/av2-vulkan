@@ -75,6 +75,8 @@ pub struct Context {
     memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) limits: vk::PhysicalDeviceLimits,
     name: String,
+    /// Whether a workgroup can wait for others that started earlier.
+    pub(crate) runs_all_workgroups: bool,
     pub(crate) device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
@@ -128,8 +130,9 @@ impl Context {
             .queue_priorities(&priorities)];
         // Every Vulkan 1.3 device has these features, but they must be enabled.
         let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-        let mut addresses =
-            vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .vulkan_memory_model(true);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features)
@@ -146,6 +149,7 @@ impl Context {
             memory: unsafe { instance.get_physical_device_memory_properties(physical) },
             limits: properties.limits,
             name: device_name(&properties),
+            runs_all_workgroups: runs_all_workgroups(&properties),
             _entry: entry,
             instance,
             debug: None,
@@ -230,6 +234,14 @@ impl Context {
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
     }
 
+    /// Fills a buffer with zeros, after all earlier commands and before all later ones
+    /// on the device.
+    pub(crate) fn clear_buffer(&self, commands: vk::CommandBuffer, buffer: vk::Buffer) {
+        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        unsafe { self.device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, 0) };
+        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+    }
+
     /// Records commands, submits them and waits until they finish. Returns the
     /// host time from the submission until the queue is idle.
     ///
@@ -283,6 +295,22 @@ fn device_name(p: &vk::PhysicalDeviceProperties) -> String {
     p.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into()
 }
 
+/// Vulkan does not promise that a workgroup makes progress while another one waits in a
+/// loop, but these vendors' devices behave like that. `AV2_WAIT` set to 0 or 1 overrides
+/// the choice.
+fn runs_all_workgroups(properties: &vk::PhysicalDeviceProperties) -> bool {
+    const AMD: u32 = 0x1002;
+    const NVIDIA: u32 = 0x10de;
+    const INTEL: u32 = 0x8086;
+    match std::env::var("AV2_WAIT") {
+        Ok(value) => value != "0",
+        Err(_) => {
+            [AMD, NVIDIA, INTEL].contains(&properties.vendor_id)
+                || properties.device_type == vk::PhysicalDeviceType::CPU
+        }
+    }
+}
+
 /// Prefers discrete over integrated over other devices. `AV2_GPU` restricts the
 /// choice to devices whose name contains its value.
 fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> {
@@ -330,7 +358,8 @@ pub(crate) const SHADER_ACCESS: Access = (
 /// Like `SHADER_ACCESS`, and also copies.
 pub(crate) const ANY_ACCESS: Access = (
     vk::PipelineStageFlags2::from_raw(
-        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags2::COPY.as_raw(),
+        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+            | vk::PipelineStageFlags2::ALL_TRANSFER.as_raw(),
     ),
     vk::AccessFlags2::from_raw(
         SHADER_ACCESS.1.as_raw()

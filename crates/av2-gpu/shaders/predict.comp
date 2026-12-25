@@ -3,9 +3,16 @@
 // Intra prediction and reconstruction, AV2 specification sections 7.13 and
 // 7.14. A workgroup handles one transform block: it predicts the block from its
 // neighbours and adds the residual. For inter blocks, whose prediction is already in
-// the frame, it changes the prediction or adds the residual. The blocks of a dispatch
-// do not depend on each other. Requires buffer device addresses, which are part of
-// Vulkan 1.3.
+// the frame, it changes the prediction or adds the residual. Requires buffer device
+// addresses and the Vulkan memory model, which are part of Vulkan 1.3.
+//
+// Without `waits`, the blocks of a dispatch do not depend on each other. With it, one
+// dispatch handles all blocks, and each waits until the blocks it reads are complete.
+// Workgroups take the blocks in order, and a block only waits for earlier ones. So this
+// needs a device that keeps running every workgroup that it has started, which most do
+// but Vulkan does not promise.
+#pragma use_vulkan_memory_model
+#include "atomics.glsl"
 #include "references.glsl"
 #include "wedge.glsl"
 
@@ -43,7 +50,7 @@ struct Plane {
 
 layout(std430, binding = 0) readonly buffer Blocks { Block blocks[]; };
 // Two 16-bit samples or residuals per word, in the layout of the planes.
-layout(std430, binding = 1) buffer Samples { uint samples[]; };
+layout(std430, binding = 1) nonprivate buffer Samples { uint samples[]; };
 layout(std430, binding = 2) readonly buffer Residuals { uint residuals[]; };
 layout(std430, binding = 3) readonly buffer RawResiduals { int raw[]; };
 layout(std430, binding = 4) readonly buffer ColorMaps { uint maps[]; };
@@ -51,13 +58,18 @@ layout(std430, binding = 5) readonly buffer Tables { int tables[]; };
 
 layout(std430, binding = 6) readonly buffer Bawps { Bawp bawps[]; };
 layout(std430, binding = 7) readonly buffer References { Reference references[]; };
+// For each block and the end: where its list of blocks to wait for starts. Then the lists.
+layout(std430, binding = 8) readonly buffer Waits { uint waitLists[]; };
+// All zero before the dispatch. The number of blocks that were taken, then a flag for
+// each block that is complete.
+layout(std430, binding = 9) buffer Progress { uint taken; uint complete[]; };
 
 layout(push_constant) uniform Push {
     uint firstBlock;
     int bitDepth;
     int ssX, ssY;
     int lumaFilter;
-    int unused;
+    int waits;
     Plane planes[3];
 };
 
@@ -103,6 +115,7 @@ shared int small[64];  // DIP
 shared int average;
 shared int alpha;
 shared int params[3];
+shared uint blockIndex;
 
 int edgeIndex(int set, int i) { return set * EDGE_SIZE + EDGE_START + i; }
 int edge(int set, int i) { return edges[edgeIndex(set, i)]; }
@@ -294,16 +307,16 @@ void addReference(int i, int j) {
     ivec3 t = terms(i, j);
     int row = max(y0 + i - refAbove, max((int(block.superblockTop) >> ssY) - 1, 0));
     int target = near(x0 + j - refLeft, row);
-    atomicAdd(sums[0], t.x * t.x);
-    atomicAdd(sums[1], t.x * t.y);
-    atomicAdd(sums[2], t.x * t.z);
-    atomicAdd(sums[3], t.y * t.y);
-    atomicAdd(sums[4], t.y * t.z);
-    atomicAdd(sums[5], t.z * t.z);
-    atomicAdd(sums[6], t.x * target);
-    atomicAdd(sums[7], t.y * target);
-    atomicAdd(sums[8], t.z * target);
-    atomicAdd(count, 1);
+    ADD(sums[0], t.x * t.x);
+    ADD(sums[1], t.x * t.y);
+    ADD(sums[2], t.x * t.z);
+    ADD(sums[3], t.y * t.y);
+    ADD(sums[4], t.y * t.z);
+    ADD(sums[5], t.z * t.z);
+    ADD(sums[6], t.x * target);
+    ADD(sums[7], t.y * target);
+    ADD(sums[8], t.z * target);
+    ADD(count, 1);
 }
 
 void divisionScale(int denominator, out int scale, out int shift) {
@@ -627,9 +640,37 @@ int residualAt(int x, int y) {
     return bitfieldExtract(int(residuals[at >> 1]), (at & 1) * 16, 16);
 }
 
+// Takes the next block and waits for the blocks that it reads.
+uint takeBlock(uint id) {
+    if (id == 0) {
+        blockIndex = atomicAdd(taken, 1u, gl_ScopeQueueFamily, gl_StorageSemanticsNone,
+            gl_SemanticsRelaxed);
+    }
+    barrier();
+    uint index = blockIndex, end = waitLists[index + 1];
+    for (uint i = waitLists[index] + id; i < end; i += 64) {
+        uint other = waitLists[i];
+        while (atomicLoad(complete[other], gl_ScopeQueueFamily, gl_StorageSemanticsNone,
+            gl_SemanticsRelaxed) == 0) {}
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    return index;
+}
+
+void completeBlock(uint id, uint index) {
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    if (id == 0) {
+        atomicStore(complete[index], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    }
+}
+
 void main() {
     uint id = gl_LocalInvocationID.x;
-    block = blocks[firstBlock + gl_WorkGroupID.x];
+    uint index = waits != 0 ? takeBlock(id) : firstBlock + gl_WorkGroupID.x;
+    block = blocks[index];
     log2W = int(block.info & 7u);
     log2H = int(block.info >> 3 & 7u);
     w = 1 << log2W;
@@ -686,12 +727,12 @@ void main() {
         int i = int(id);
         if (haveAbove && i < w) {
             int value = cflAbove(i);
-            if (w <= 32 || (i & 1) == 0) atomicAdd(sums[0], value);
+            if (w <= 32 || (i & 1) == 0) ADD(sums[0], value);
             lumaAbove[i] = value >> 3;
         }
         if (haveLeft && i < h) {
             int value = cflLeft(i);
-            if (h <= 32 || (i & 1) == 0) atomicAdd(sums[0], value);
+            if (h <= 32 || (i & 1) == 0) ADD(sums[0], value);
             lumaLeft[i] = value >> 3;
         }
         barrier();
@@ -734,4 +775,5 @@ void main() {
         samples[at >> 1] =
             uint(clamp(first, 0, maxSample()) | clamp(second, 0, maxSample()) << 16);
     }
+    if (waits != 0) completeBlock(id, index);
 }

@@ -83,6 +83,13 @@ detected at run time and must have a fallback.
 
 - One shader for all modes; a workgroup handles one transform block. A shader per
   mode is an option if the branches cost too much.
+- The CPU finds the blocks that each block reads and sorts all blocks by level. There
+  are two ways to run them:
+  - All blocks in one dispatch. Workgroups take blocks in order, wait in a loop for the
+    ones they read, and set a flag when they are done. A block only waits for earlier
+    ones, so this ends if the device keeps running every workgroup it has started.
+    Vulkan does not promise that, but current AMD, Nvidia and Intel devices do it.
+  - One dispatch per level with a barrier in between, on all other devices.
 - The CPU makes all decisions that do not depend on samples, with the same code as
   the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`).
 

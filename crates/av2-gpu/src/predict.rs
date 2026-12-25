@@ -163,16 +163,46 @@ impl Block {
     }
 }
 
-/// Finds out which blocks can be predicted at the same time. The level of a
-/// block is one more than the highest level among the blocks it reads.
-struct Levels {
-    /// The level that wrote each 4x4 unit of each plane; zero for none.
+/// Finds the blocks that each block reads. Its level is one more than the highest
+/// level among these.
+struct Dependencies {
+    /// One more than the index of the last block that wrote each 4x4 unit of each
+    /// plane; zero for none.
     units: [Vec<u32>; 3],
     stride: [usize; 3],
     ss: (u32, u32),
+    /// Level of each block, from zero on.
+    levels: Vec<u32>,
+    /// The end of the list of each block in `lists`.
+    ends: Vec<u32>,
+    /// Indices of the blocks that a block reads.
+    lists: Vec<u32>,
+    /// What the next blocks read around them.
+    around: Vec<u32>,
 }
 
-impl Levels {
+/// Adds the blocks that wrote a rectangle of `units` to those in `list` from `start` on.
+fn find_writers(
+    list: &mut Vec<u32>,
+    start: usize,
+    units: &[u32],
+    stride: usize,
+    (x, y): (usize, usize),
+    (w, h): (usize, usize),
+) {
+    let end = (x + w).min(stride);
+    for row in (y..y + h).filter(|row| row * stride + end <= units.len()) {
+        let mut previous = 0;
+        for &writer in &units[row * stride + x..row * stride + end] {
+            if writer != previous && writer != 0 && !list[start..].contains(&(writer - 1)) {
+                list.push(writer - 1);
+            }
+            previous = writer;
+        }
+    }
+}
+
+impl Dependencies {
     /// Room for blocks that end outside the frame, in units.
     const PADDING: usize = 32;
 
@@ -186,78 +216,116 @@ impl Levels {
             units: std::array::from_fn(|i| vec![0; size(i).0 * size(i).1]),
             stride: std::array::from_fn(|i| size(i).0),
             ss,
+            levels: Vec::new(),
+            ends: Vec::new(),
+            lists: Vec::new(),
+            around: Vec::new(),
         }
     }
 
-    /// The highest level in a rectangle of units.
-    fn highest(&self, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) -> u32 {
-        let (units, stride) = (&self.units[plane], self.stride[plane]);
-        let end = (x + w).min(stride);
-        let rows = (y..y + h).filter(|row| row * stride + end <= units.len());
-        rows.flat_map(|row| &units[row * stride + x..row * stride + end])
-            .copied()
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The highest level around a block, and for steps that use luma also in the luma
-    /// block at the same position.
-    fn around(&self, plane: usize, site: &Site, uses_luma: bool) -> u32 {
+    /// Lets the next blocks read around a block, and for steps that use luma also in
+    /// the luma block at the same position.
+    fn read_around(&mut self, plane: usize, site: &Site, uses_luma: bool) {
         let (x, y, w, h) = (site.x / 4, site.y / 4, site.w / 4, site.h / 4);
         let (right, below) = (site.above_right / 4, site.below_left / 4);
         let (above, left) = (usize::from(site.have_above), usize::from(site.have_left));
+        self.around.clear();
+        let mut read = |plane: usize, at, size| {
+            let (units, stride) = (&self.units[plane], self.stride[plane]);
+            find_writers(&mut self.around, 0, units, stride, at, size);
+        };
         // The row above with both corners, then the column to the left.
-        let mut level = self
-            .highest(plane, (x - left, y - above), (left + w + right, above))
-            .max(self.highest(plane, (x - left, y), (left, h + below)));
+        read(plane, (x - left, y - above), (left + w + right, above));
+        read(plane, (x - left, y), (left, h + below));
         if uses_luma {
             // The same area of luma with the block itself. The filters reach one
             // sample further than two chroma samples, so up to two units.
             let (sx, sy) = (|v: usize| v << self.ss.0, |v: usize| v << self.ss.1);
             let (x0, y0) = (sx(x) - 2 * left, sy(y) - 2 * above);
-            let top = (2 * left + sx(w + right) + 1, 2 * above);
-            level = level
-                .max(self.highest(0, (x0, y0), top))
-                .max(self.highest(0, (x0, sy(y)), (2 * left, sy(h + below) + 1)))
-                .max(self.highest(0, (sx(x), sy(y)), (sx(w), sy(h))));
+            read(0, (x0, y0), (2 * left + sx(w + right) + 1, 2 * above));
+            read(0, (x0, sy(y)), (2 * left, sy(h + below) + 1));
+            read(0, (sx(x), sy(y)), (sx(w), sy(h)));
         }
-        level
     }
 
-    /// Returns the level of a block that follows the level `after`.
-    fn add(
-        &mut self,
-        plane: usize,
-        (x, y): (usize, usize),
-        (w, h): (usize, usize),
-        after: u32,
-    ) -> u32 {
-        let (x, y, w, h) = (x / 4, y / 4, w / 4, h / 4);
-        let level = after.max(self.highest(plane, (x, y), (w, h))) + 1;
-        for row in y..y + h {
-            let start = row * self.stride[plane] + x;
-            self.units[plane][start..start + w].fill(level);
+    /// Lets the next blocks read nothing outside their own area.
+    fn read_nothing(&mut self) {
+        self.around.clear();
+    }
+
+    /// Adds a block, which also reads its own area.
+    fn add(&mut self, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
+        let (at, size) = ((x / 4, y / 4), (w / 4, h / 4));
+        let (units, stride) = (&mut self.units[plane], self.stride[plane]);
+        let start = self.lists.len();
+        self.lists.extend(&self.around);
+        find_writers(&mut self.lists, start, units, stride, at, size);
+        let level = |&i: &u32| self.levels[i as usize] + 1;
+        let level = self.lists[start..].iter().map(level).max().unwrap_or(0);
+        self.levels.push(level);
+        self.ends.push(self.lists.len() as u32);
+        let writer = self.levels.len() as u32;
+        for row in at.1..at.1 + size.1 {
+            let start = row * stride + at.0;
+            units[start..start + size.0].fill(writer);
         }
-        level
+    }
+
+    /// Number of blocks of each level.
+    fn level_sizes(&self) -> Vec<usize> {
+        let mut sizes = vec![0; self.levels.iter().max().map_or(0, |&max| max as usize + 1)];
+        for &level in &self.levels {
+            sizes[level as usize] += 1;
+        }
+        sizes
     }
 }
 
 const PUSH_WORDS: usize = 18;
 
-/// The blocks of a frame with their level, less one.
-#[derive(Default)]
+/// The blocks of a frame in the order of decoding.
 struct Blocks {
-    blocks: Vec<(usize, Block)>,
+    blocks: Vec<Block>,
     bawps: Vec<Bawp>,
+    dependencies: Dependencies,
 }
 
 impl Blocks {
-    fn push(&mut self, level: u32, block: Block) {
-        self.blocks.push((level as usize - 1, block));
+    fn push(&mut self, plane: usize, at: (usize, usize), size: (usize, usize), block: Block) {
+        self.dependencies.add(plane, at, size);
+        self.blocks.push(block);
+    }
+
+    /// Sorts the blocks by level. Returns them with the contents of `Waits` in the shader.
+    fn sorted(&self, level_sizes: &[usize]) -> (Vec<Block>, Vec<u32>) {
+        let Dependencies { levels, ends, lists, .. } = &self.dependencies;
+        let mut next: Vec<usize> = level_sizes
+            .iter()
+            .scan(0, |sum, size| Some(std::mem::replace(sum, *sum + size)))
+            .collect();
+        let count = self.blocks.len();
+        let mut positions = vec![0; count];
+        let mut order = vec![0; count];
+        for (i, &level) in levels.iter().enumerate() {
+            let position = &mut next[level as usize];
+            positions[i] = *position as u32;
+            order[*position] = i;
+            *position += 1;
+        }
+        let mut waits = Vec::with_capacity(count + 1 + lists.len());
+        waits.resize(count + 1, 0);
+        for (position, &i) in order.iter().enumerate() {
+            waits[position] = waits.len() as u32;
+            let start = if i > 0 { ends[i - 1] } else { 0 };
+            let list = &lists[start as usize..ends[i] as usize];
+            waits.extend(list.iter().map(|&other| positions[other as usize]));
+        }
+        waits[count] = waits.len() as u32;
+        (order.into_iter().map(|i| self.blocks[i]).collect(), waits)
     }
 
     /// Adds the steps that finish the prediction of an inter block.
-    fn push_blend(&mut self, levels: &mut Levels, step: &BlendStep, layout: &PlaneLayout) {
+    fn push_blend(&mut self, step: &BlendStep, layout: &PlaneLayout) {
         let plane = usize::from(step.plane);
         match step.blend {
             Blend::Intra { site, prediction, mode, wedge, size } => {
@@ -268,8 +336,8 @@ impl Blocks {
                     block.map = 1 << 16 | u32::from(sign) << 17 | u32::from(index);
                 }
                 block.map_stride = size.0 as u32 | (size.1 as u32) << 16;
-                let after = levels.around(plane, &site, false);
-                self.push(levels.add(plane, (site.x, site.y), (site.w, site.h), after), block);
+                self.dependencies.read_around(plane, &site, false);
+                self.push(plane, (site.x, site.y), (site.w, site.h), block);
             }
             Blend::Bawp { luma, site, scale, reference } => {
                 let BawpSite { at: (x, y), size: (w, h), have_above, have_left, .. } = site;
@@ -295,14 +363,14 @@ impl Blocks {
                     below_left: 0,
                     bit_depth: 0,
                 };
-                let after = levels.around(plane, &neighbors, plane > 0);
+                self.dependencies.read_around(plane, &neighbors, plane > 0);
                 // Each workgroup handles up to 64x64 samples.
                 for y in (y..(y + h).min(layout.height)).step_by(64) {
                     for x in (x..(x + w).min(layout.width)).step_by(64) {
                         let size = (w.min(64), h.min(64));
                         let mut block = Block::inter(BAWP, step.plane, (x, y), size);
                         block.map = index;
-                        self.push(levels.add(plane, (x, y), size, after), block);
+                        self.push(plane, (x, y), size, block);
                     }
                 }
             }
@@ -317,6 +385,8 @@ pub(crate) struct PredictPass {
     tables: Buffer<i32>,
     // Kept between frames, because allocating is slow.
     blocks: Option<Buffer<Block>>,
+    waits: Option<Buffer<u32>>,
+    progress: Option<Buffer<u32>>,
     bawps: Option<Buffer<Bawp>>,
     raw_residuals: Option<Buffer<i32>>,
     color_maps: Option<Buffer<u8>>,
@@ -336,9 +406,11 @@ impl PredictPass {
         }
         Ok(Self {
             context: context.clone(),
-            program: Program::new(context, 8, PUSH_WORDS * 4, &[shader!("predict")])?,
+            program: Program::new(context, 10, PUSH_WORDS * 4, &[shader!("predict")])?,
             tables: Buffer::from_slice(context, &table_data())?,
             blocks: None,
+            waits: None,
+            progress: None,
             bawps: None,
             raw_residuals: None,
             color_maps: None,
@@ -361,30 +433,33 @@ impl PredictPass {
         let ss = seq.chroma_format.subsampling();
         let mut transforms = TransformBatch::default();
         let mut raw = Vec::new();
-        let mut levels = Levels::new(layouts, ss);
-        let mut blocks = Blocks::default();
-        blocks.blocks.reserve(parsed.tx_blocks.len() + blends.len());
+        let mut blocks = Blocks {
+            blocks: Vec::with_capacity(parsed.tx_blocks.len() + blends.len()),
+            bawps: Vec::new(),
+            dependencies: Dependencies::new(layouts, ss),
+        };
         let mut blends = blends.iter().peekable();
         for tx in &parsed.tx_blocks {
             let layout = &layouts[usize::from(tx.plane)];
             while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
-                blocks.push_blend(&mut levels, step, &layouts[usize::from(step.plane)]);
+                blocks.push_blend(step, &layouts[usize::from(step.plane)]);
             }
             let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
             let (at, size) = ((site.x, site.y), (site.w, site.h));
-            let (mut block, after) = if parsed.blocks[tx.block as usize].is_inter {
+            let mut block = if parsed.blocks[tx.block as usize].is_inter {
                 if tx.coefs == [None, None] {
                     continue;
                 }
-                (Block::inter(INTER, tx.plane, at, size), 0)
+                blocks.dependencies.read_nothing();
+                Block::inter(INTER, tx.plane, at, size)
             } else {
                 let step = reconstruction.step(tx);
                 let uses_luma = matches!(step, Step::Cfl { .. } | Step::CflMulti { .. });
-                let after = match step {
-                    Step::Palette { .. } => 0,
-                    _ => levels.around(plane, &site, uses_luma),
-                };
-                (Block::new(tx.plane, &site, &step, layout), after)
+                match step {
+                    Step::Palette { .. } => blocks.dependencies.read_nothing(),
+                    _ => blocks.dependencies.read_around(plane, &site, uses_luma),
+                }
+                Block::new(tx.plane, &site, &step, layout)
             };
             match reconstruction.residual(tx) {
                 None => {}
@@ -399,24 +474,20 @@ impl PredictPass {
                     raw.extend(residual);
                 }
             }
-            blocks.push(levels.add(plane, at, size, after), block);
+            blocks.push(plane, at, size, block);
         }
         for step in blends {
-            blocks.push_blend(&mut levels, step, &layouts[usize::from(step.plane)]);
+            blocks.push_blend(step, &layouts[usize::from(step.plane)]);
         }
-        let Blocks { mut blocks, bawps } = blocks;
-        let level_count = blocks.iter().map(|&(level, _)| level + 1).max().unwrap_or(0);
-        self.levels.clear();
-        self.levels.resize(level_count, 0);
-        for &(level, _) in &blocks {
-            self.levels[level] += 1;
-        }
-        blocks.sort_by_key(|&(level, _)| level);
-        let blocks: Vec<Block> = blocks.into_iter().map(|(_, block)| block).collect();
+        self.levels = blocks.dependencies.level_sizes();
+        let bawps = std::mem::take(&mut blocks.bawps);
+        let (blocks, waits) = blocks.sorted(&self.levels);
 
         let context = &self.context;
         let upload = MemoryUse::Upload;
         Buffer::reserve(&mut self.blocks, context, blocks.len(), upload)?.write(0, &blocks);
+        Buffer::reserve(&mut self.waits, context, waits.len(), upload)?.write(0, &waits);
+        Buffer::reserve(&mut self.progress, context, blocks.len() + 1, MemoryUse::Device)?;
         Buffer::reserve(&mut self.bawps, context, bawps.len(), upload)?.write(0, &bawps);
         Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?.write(0, &raw);
         // The shader reads whole words.
@@ -424,11 +495,12 @@ impl PredictPass {
         let size = maps.len().next_multiple_of(4);
         Buffer::reserve(&mut self.color_maps, context, size, upload)?.write(0, maps);
 
-        self.push[1..5].copy_from_slice(&[
+        self.push[1..6].copy_from_slice(&[
             seq.bit_depth.into(),
             ss.0 as i32,
             ss.1 as i32,
             seq.cfl_ds_filter_index.into(),
+            self.context.runs_all_workgroups.into(),
         ]);
         for (values, plane) in self.push[6..].chunks_mut(4).zip(layouts) {
             values.copy_from_slice(&plane.words());
@@ -436,7 +508,7 @@ impl PredictPass {
         Ok(transforms)
     }
 
-    /// Number of dispatches that depend on each other.
+    /// Length of the longest chain of blocks that depend on each other.
     pub fn level_count(&self) -> usize {
         self.levels.len()
     }
@@ -456,6 +528,9 @@ impl PredictPass {
         else {
             panic!("prepare() comes first");
         };
+        let (Some(waits), Some(progress)) = (&self.waits, &self.progress) else {
+            panic!("prepare() comes first");
+        };
         let buffers = [
             blocks.raw,
             samples,
@@ -465,10 +540,18 @@ impl PredictPass {
             self.tables.raw,
             bawps.raw,
             references,
+            waits.raw,
+            progress.raw,
         ];
         self.program.set_buffers(&buffers);
         self.program.bind(commands, 0);
         self.program.push(commands, 0, &self.push);
+        if self.context.runs_all_workgroups {
+            let count = self.levels.iter().sum();
+            self.context.clear_buffer(commands, progress.raw);
+            self.program.dispatch_range(commands, 0..count);
+            return;
+        }
         let mut first = 0;
         for (level, &count) in self.levels.iter().enumerate() {
             if level > 0 {

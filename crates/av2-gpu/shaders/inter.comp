@@ -6,6 +6,7 @@
 // similar names. Requires buffer device addresses, which are part of Vulkan 1.3.
 //
 // Coordinates and motion vectors are in the order x, y here.
+#include "atomics.glsl"
 #include "references.glsl"
 #include "wedge.glsl"
 
@@ -199,7 +200,7 @@ void addSad(int index, ivec2 candidate, ivec2 size, int id) {
         ivec2 a = at + candidate, b = at - candidate;
         sum += abs(clip(rough[0][a.y * WIDE + a.x]) - clip(rough[1][b.y * WIDE + b.x]));
     }
-    atomicAdd(sads[index], sum);
+    ADD(sads[index], sum);
 }
 
 // The search refine mv process, section 7.13.3.6. Sets refinedMvs.
@@ -332,7 +333,7 @@ void opticalFlow(int id, ivec2 position, ivec2 size, int n, ivec4 limits[2]) {
             int at = i / size.x * WIDE + i % size.x;
             sum += abs(clip(rough[0][at]) - clip(rough[1][at]));
         }
-        atomicAdd(sads[0], sum);
+        ADD(sads[0], sum);
         barrier();
         if (sads[0] >> (bitDepth - 8) < flowThreshold) {
             if (id == 0) flowDone = false;
@@ -350,11 +351,11 @@ void opticalFlow(int id, ivec2 position, ivec2 size, int n, ivec4 limits[2]) {
         int v = gradient(d, at, ivec2(0, 1), at.y, size.y);
         int w = round2Signed(clip(rough[0][j]) - clip(rough[1][j]), bitDepth - 8);
         int block = at.y / n * blocks.x + at.x / n;
-        atomicAdd(flowSums[block][0], u * u + 1);
-        atomicAdd(flowSums[block][1], v * v + 1);
-        atomicAdd(flowSums[block][2], u * v);
-        atomicAdd(flowSums[block][3], u * w);
-        atomicAdd(flowSums[block][4], v * w);
+        ADD(flowSums[block][0], u * u + 1);
+        ADD(flowSums[block][1], v * v + 1);
+        ADD(flowSums[block][2], u * v);
+        ADD(flowSums[block][3], u * w);
+        ADD(flowSums[block][4], v * w);
     }
     barrier();
     // One invocation for each 4x4 block.
