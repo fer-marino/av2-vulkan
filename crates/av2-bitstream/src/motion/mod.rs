@@ -287,7 +287,7 @@ impl Deriver<'_> {
                 && block.size.w4().min(block.size.h4()) >= 2,
         };
         let drl = m.drl.map(usize::from);
-        let two_stacks = m.has_second_drl(mode);
+        let two_stacks = m.has_second_drl(mode, self.header);
         if two_stacks {
             target.compound = false;
             target.refs = [first, NONE];

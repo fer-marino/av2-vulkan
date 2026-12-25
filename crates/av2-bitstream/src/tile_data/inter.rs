@@ -311,7 +311,7 @@ impl TileParser<'_> {
         if has_newmv(mode) || has_nearmv(mode) {
             let max = header.max_drl_bits;
             m.drl[0] = self.read_drl(&m, 0, max, ctx);
-            if m.has_second_drl(mode) {
+            if m.has_second_drl(mode, header) {
                 let same = refs[0] == refs[1] && mode == NEAR_NEARMV;
                 let start = if same { m.drl[0] + 1 } else { 0 };
                 m.drl[1] = self.read_drl(&m, start, max, ctx);

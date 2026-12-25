@@ -217,10 +217,11 @@ impl InterBlock {
     }
 
     /// has_second_drl()
-    pub fn has_second_drl(&self, mode: u8) -> bool {
+    pub fn has_second_drl(&self, mode: u8, header: &InterHeader) -> bool {
+        // Without a flag for each block, use_optflow is only set after this matters.
         matches!(mode, inter_mode::NEAR_NEARMV | inter_mode::NEAR_NEWMV)
             && !self.skip_mode
-            && !self.use_optflow
+            && !(self.use_optflow && header.opfl_refine == crate::OpflRefine::Switchable)
     }
 
     /// comp_group_idx of a compound block

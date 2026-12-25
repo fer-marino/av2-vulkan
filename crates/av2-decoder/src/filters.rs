@@ -44,7 +44,62 @@ impl Filters<'_> {
         }
     }
 
+    /// The deblocking filter for TIP process, section 7.16: filters the edges of the
+    /// parts that were predicted from the motion field.
+    fn deblock_tip(&self, planes: &mut [Plane], tip: &TipParams) {
+        let quant = &self.h.quant;
+        let fine = self.seq.enable_tip_refinemv && tip.interp_filter == interp_filter::SHARP;
+        let part = if fine { 8 } else { 16 };
+        let tiles = &self.h.tiles;
+        for (plane, samples) in planes.iter_mut().enumerate() {
+            let level = quant.base_q_idx + quant.ac_delta[plane];
+            let (q_threshold, side_threshold) =
+                deblock::thresholds(level, quant.quantizer(level, 0), self.bit_depth());
+            let (ss_x, ss_y) = self.subsampling(plane);
+            let sides = [
+                (&tiles.col_starts, ss_x, samples.width, samples.height, 1, samples.stride),
+                (&tiles.row_starts, ss_y, samples.height, samples.width, samples.stride, 1),
+            ];
+            for (pass, (starts, ss, end, length, across, along)) in sides.into_iter().enumerate() {
+                let size = part >> ss;
+                for position in (size..end).step_by(size) {
+                    let luma = position << ss;
+                    let tile_edge =
+                        starts.iter().any(|&s| (s as usize) << tiles.sb_shift == luma / 4);
+                    if tile_edge && self.seq.disable_loopfilters_across_tiles {
+                        continue;
+                    }
+                    let strong_edge = if pass == 0 { tile_edge } else { luma % 64 == 0 };
+                    let (max_width_p, max_width_q) =
+                        deblock::max_widths(size, plane > 0, strong_edge);
+                    for i in (0..length).step_by(4) {
+                        let edge = deblock::Edge {
+                            start: position * across + i * along,
+                            across,
+                            along,
+                            max_width_p,
+                            max_width_q,
+                            q_threshold,
+                            side_threshold,
+                            lossless_p: false,
+                            lossless_q: false,
+                        };
+                        deblock::filter(&mut samples.data, &edge, self.bit_depth());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn deblock(&self, planes: &mut [Plane]) {
+        if let Some(tip) = self.h.inter.as_ref().map(|i| &i.tip) {
+            if tip.mode == TipFrameMode::AsOutput {
+                if tip.deblock {
+                    self.deblock_tip(planes, tip);
+                }
+                return;
+            }
+        }
         if !self.h.deblock[0] && !self.h.deblock[1] {
             return;
         }
