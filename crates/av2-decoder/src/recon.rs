@@ -259,15 +259,14 @@ impl<'a> Reconstruction<'a> {
         let b = &self.parsed.blocks[tx.block as usize];
         let bit_depth = self.bit_depth();
         let (tw, th) = tx.size.coded_dims();
-        let stored =
-            |start: Option<u32>| start.map(|s| &self.parsed.coefs[s as usize..][..tw * th]);
+        let stored = |range: Option<CoefRange>| range.map(|range| self.parsed.coefs_in(range));
         let mut coefs = vec![0; tw * th];
         if tx.cctx_type != 0 {
             let [u, v] = tx.coefs.map(stored);
             let plane = usize::from(tx.plane);
             secondary::inverse_cctx(tx.cctx_type, plane, u, v, bit_depth, &mut coefs);
         } else if let Some(source) = stored(tx.coefs[0]) {
-            coefs.copy_from_slice(source);
+            coefs[..source.len()].copy_from_slice(source);
         }
         if tx.sec_tx_type != 0 {
             let delta = [0, 1, -1, 0][usize::from(b.mrl_index)];

@@ -281,21 +281,13 @@ impl TileParser<'_> {
 
     fn mark_decoded(&mut self, plane: usize, at: (usize, usize), size: TxSize) {
         let (y, x) = self.in_superblock(plane, at);
-        for i in 0..size.dims().1 / 4 {
-            for j in 0..size.dims().0 / 4 {
-                self.decoded[plane].set(y + i as isize, x + j as isize, true);
-            }
-        }
+        let (w, h) = size.dims();
+        self.decoded[plane].fill(y..y + (h / 4) as isize, x..x + (w / 4) as isize, true);
     }
 
     fn store_tx_info(&mut self, plane: usize, (r, c): (usize, usize), size: TxSize, skip: bool) {
         let (ss_x, ss_y) = self.subsampling(plane);
-        let info = TxInfo {
-            size: size.index() as u8,
-            mi_row: (r << ss_y) as u16,
-            mi_col: (c << ss_x) as u16,
-            skip,
-        };
+        let info = TxInfo::new(size, (r << ss_y, c << ss_x), skip);
         self.out.tx_map[plane].fill((r, c), (size.dims().1 / 4, size.dims().0 / 4), info);
     }
 }

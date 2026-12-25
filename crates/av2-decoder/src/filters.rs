@@ -150,7 +150,7 @@ impl Filters<'_> {
             if vertical { (row, col - (1 << ss_x)) } else { (row - (1 << ss_y), col) };
         let info = |row: usize, col: usize| self.parsed.tx_map[plane].at(row >> ss_y, col >> ss_x);
         let (q, p) = (info(row, col), info(previous_row, previous_col));
-        let tx_edge = (q.mi_row, q.mi_col) != (p.mi_row, p.mi_col);
+        let tx_edge = q.position() != p.position();
         let sub_pus = self.h.inter.as_ref().is_some_and(|i| i.allow_df_sub_pu);
         if !tx_edge && !sub_pus {
             return None;
@@ -158,8 +158,8 @@ impl Filters<'_> {
         let (block_q, block_p) =
             (self.block(plane, row, col), self.block(plane, previous_row, previous_col));
         let length = |(w, h)| if vertical { w } else { h };
-        let tx_length = |index: u8| length(TxSize::from_index(index.into()).unwrap().dims());
-        let (mut size_q, mut size_p) = (tx_length(q.size), tx_length(p.size));
+        let tx_length = |info: TxInfo| length(TxSize::from_index(info.size()).unwrap().dims());
+        let (mut size_q, mut size_p) = (tx_length(q), tx_length(p));
         let mut sub_pu_edge = false;
         if sub_pus {
             let sub_q = self.sub_pu(plane, block_q, row, col);
@@ -542,7 +542,7 @@ impl Stripe<'_> {
                     let last = end_y.min(self.start + 63).min(tile_rows.end as isize * 4 - 1);
                     classifier.class(&source, position, block_end, |x, y| {
                         let (x, y) = (x.clamp(block, block_end), y.clamp(first, last));
-                        parsed.tx_map[0].at(y as usize / 4, x as usize / 4).skip
+                        parsed.tx_map[0].at(y as usize / 4, x as usize / 4).skip()
                     })
                 };
                 let mut write = |f: &dyn Fn((isize, isize)) -> u16| {

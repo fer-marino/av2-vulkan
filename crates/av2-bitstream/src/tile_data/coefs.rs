@@ -56,7 +56,7 @@ const TX_SET_DCT_IDTX_IDDCT: usize = 8;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Residual {
     /// Start of the coefficients in [`ParsedFrame::coefs`]; `None` if all are zero.
-    pub coefs: Option<u32>,
+    pub coefs: Option<CoefRange>,
     pub tx_type: u8,
     pub sec_tx_type: u8,
     pub stx_set: u8,
@@ -243,7 +243,6 @@ impl TileParser<'_> {
         let use_tcq =
             self.h.allow_tcq && plane == 0 && !b.lossless && class == TxClass::TwoD && !use_fsc;
         let start = self.out.coefs.len();
-        residual.coefs = Some(to_index(start)?);
         self.out.coefs.resize(start + tw * th, 0);
 
         let (cul_level, dc_category) = if use_fsc {
@@ -263,12 +262,17 @@ impl TileParser<'_> {
             let block = Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, start };
             self.regular_coefs(&block, &scan[..eob])?
         };
-        self.level.clear(tw, th);
         self.above[plane].level[above_all.clone()].fill(cul_level);
         self.above[plane].dc[above_all].fill(dc_category);
         self.left[plane].level[left_all.clone()].fill(cul_level);
         self.left[plane].dc[left_all].fill(dc_category);
         self.dequantize(b, plane, size, tx_type, use_tcq, &scan[..eob], start);
+        // Large blocks rarely have coefficients in the lower rows.
+        let last = scan[..eob].iter().copied().max().unwrap_or(0);
+        let rows = usize::from(last) / tw + 1;
+        self.level.clear(tw, rows);
+        self.out.coefs.truncate(start + rows * tw);
+        residual.coefs = Some(CoefRange { start: to_index(start)?, len: (rows * tw) as u16 });
         Ok(residual)
     }
 

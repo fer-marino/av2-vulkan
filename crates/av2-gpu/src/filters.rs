@@ -369,12 +369,12 @@ fn plane_units(
     type Unit<'a> = (TxInfo, &'a BlockEdges, Option<SubPu>);
     let edge = |q: &Unit, p: &Unit, (row, col): (usize, usize), vertical: bool| {
         let ((tx_q, block_q, sub_q), (tx_p, block_p, sub_p)) = (q, p);
-        let tx_edge = (tx_q.mi_row, tx_q.mi_col) != (tx_p.mi_row, tx_p.mi_col);
+        let tx_edge = tx_q.position() != tx_p.position();
         if !tx_edge && sub_q == sub_p {
             return (0, 0, 0);
         }
         let length = |tx: &TxInfo| {
-            let (w, h) = sizes[usize::from(tx.size)];
+            let (w, h) = sizes[tx.size()];
             if vertical {
                 w
             } else {
@@ -411,7 +411,7 @@ fn plane_units(
     };
     let word = |row: usize, col: usize| {
         let q = at(row, col);
-        let mut unit = q.1.word | u32::from(q.0.skip) << 10 | u32::from(tile_cols[col]) << 2;
+        let mut unit = q.1.word | u32::from(q.0.skip()) << 10 | u32::from(tile_cols[col]) << 2;
         if !q.1.active {
             return unit;
         }

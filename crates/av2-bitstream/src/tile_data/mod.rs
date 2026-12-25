@@ -15,6 +15,7 @@ use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::SymbolDecoder;
 use crate::tables::cdf::{CoefCdfs, ModeCdfs, MvCdfs};
 use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader, TileData};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,8 +61,10 @@ impl DecodedFlags {
         self.flags[Self::index(row, col)]
     }
 
-    fn set(&mut self, row: isize, col: isize, value: bool) {
-        self.flags[Self::index(row, col)] = value;
+    fn fill(&mut self, rows: Range<isize>, cols: Range<isize>, value: bool) {
+        for row in rows {
+            self.flags[Self::index(row, cols.start)..Self::index(row, cols.end)].fill(value);
+        }
     }
 }
 
@@ -276,12 +279,10 @@ impl TileParser<'_> {
             let height4 = ((self.row_end - row) >> ss_y) as isize;
             let rows = (self.sb4 >> ss_y) as isize;
             let flags = &mut self.decoded[plane];
-            for y in -1..=rows {
-                for x in -1..=((2 * self.sb4) >> ss_x) as isize {
-                    flags.set(y, x, y < 0 && x < width4 || x < 0 && y < height4);
-                }
-            }
-            flags.set(rows, -1, false);
+            let cols = ((2 * self.sb4) >> ss_x) as isize;
+            flags.fill(-1..rows + 1, -1..cols + 1, false);
+            flags.fill(-1..0, -1..width4.min(cols + 1), true);
+            flags.fill(0..height4.min(rows), -1..0, true);
         }
     }
 

@@ -128,7 +128,8 @@ pub fn inverse_cctx(
     let [cos, sin] = MATRIX[usize::from(cctx_type) - 1];
     let (from_u, from_v) = if plane == 1 { (cos, -sin) } else { (sin, cos) };
     let limit = 1i64 << (bit_depth + 7);
-    let at = |coefs: Option<&[i32]>, i: usize| coefs.map_or(0, |c| i64::from(c[i]));
+    let at =
+        |coefs: Option<&[i32]>, i: usize| coefs.and_then(|c| c.get(i)).map_or(0, |&c| i64::from(c));
     for (i, value) in out.iter_mut().enumerate() {
         let sum = at(u, i) * from_u + at(v, i) * from_v;
         *value = round2_signed(sum, 8).clamp(-limit, limit - 1) as i32;

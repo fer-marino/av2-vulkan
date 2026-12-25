@@ -339,20 +339,46 @@ pub struct TxBlock {
     pub stx_set: u8,
     /// Zero, or the rotation between the planes in `coefs`.
     pub cctx_type: CctxType,
-    /// Starts of the dequantized coefficients in [`ParsedFrame::coefs`]. Without
-    /// a rotation only the first is used; with one they belong to U and V.
-    pub coefs: [Option<u32>; 2],
+    /// The dequantized coefficients. Without a rotation only the first is used; with one
+    /// they belong to U and V.
+    pub coefs: [Option<CoefRange>; 2],
+}
+
+/// Coefficients of a transform block in [`ParsedFrame::coefs`]: its first rows. Those
+/// below are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoefRange {
+    pub start: u32,
+    pub len: u16,
 }
 
 /// Transform block that covers a 4x4 unit, for the deblocking filter.
+/// Packed into one word, because every unit of a frame has one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TxInfo {
-    pub size: u8,
-    /// TxRowBase and TxColBase, in luma 4x4 units.
-    pub mi_row: u16,
-    pub mi_col: u16,
+#[repr(transparent)]
+pub struct TxInfo(u32);
+
+impl TxInfo {
+    /// `at` is TxRowBase and TxColBase, in luma 4x4 units.
+    pub fn new(size: TxSize, at: (usize, usize), skip: bool) -> Self {
+        let position = (at.0 as u32 & 0xff) << 8 | (at.1 as u32 & 0xff) << 16;
+        Self(size.index() as u32 | position | u32::from(skip) << 24)
+    }
+
+    /// Index of the [`TxSize`].
+    pub fn size(self) -> usize {
+        (self.0 & 0xff) as usize
+    }
+
+    /// The low bits of the position, which differ between blocks that touch.
+    pub fn position(self) -> u32 {
+        self.0 >> 8 & 0xffff
+    }
+
     /// LrTxSkip; luma only.
-    pub skip: bool,
+    pub fn skip(self) -> bool {
+        self.0 >> 24 != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -380,6 +406,15 @@ impl<T: Copy> Grid<T> {
         (self.rows, self.cols) = (rows, cols);
         self.data.clear();
         self.data.resize(rows * cols, value);
+    }
+
+    /// Like `reset`, but leaves any values in place that were there before.
+    fn resize(&mut self, rows: usize, cols: usize)
+    where
+        T: Default,
+    {
+        (self.rows, self.cols) = (rows, cols);
+        self.data.resize(rows * cols, T::default());
     }
 
     #[inline]
@@ -501,6 +536,11 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
+    /// The stored rows of the coefficients of a transform block.
+    pub fn coefs_in(&self, range: CoefRange) -> &[i32] {
+        &self.coefs[range.start as usize..][..range.len.into()]
+    }
+
     /// SegmentIds
     pub fn segment_ids(&self) -> Grid<u8> {
         let map = &self.block_map[0];
@@ -530,7 +570,10 @@ impl ParsedFrame {
             b
         }));
         self.tx_blocks.extend(other.tx_blocks[from.tx_blocks..to.tx_blocks].iter().map(|tx| {
-            let coefs = tx.coefs.map(|start| start.map(|s| shift(s, from.coefs, base.coefs)));
+            let coefs = tx.coefs.map(|range| {
+                let moved = |r: CoefRange| shift(r.start, from.coefs, base.coefs);
+                range.map(|r| CoefRange { start: moved(r), ..r })
+            });
             TxBlock { block: shift(tx.block, from.blocks, base.blocks), coefs, ..*tx }
         }));
         self.coefs.extend_from_slice(&other.coefs[from.coefs..to.coefs]);
@@ -588,14 +631,23 @@ impl ParsedFrame {
         self.tx_blocks.clear();
         self.coefs.clear();
         self.color_maps.clear();
-        self.block_map.iter_mut().for_each(|map| map.reset(rows, cols, 0));
+        // Blocks cover the whole frame, but chroma has none in monochrome frames.
+        let planes = if seq.chroma_format == crate::ChromaFormat::Monochrome { 1 } else { 3 };
+        self.block_map[0].resize(rows, cols);
+        self.block_map[1].resize(rows, cols);
+        if planes == 1 {
+            self.block_map[1].data.fill(0);
+        }
         self.cdef_idx.reset(cdef_rows, cdef_cols, -1);
         self.ccso_blocks.iter_mut().for_each(|blocks| blocks.reset(ccso_rows, ccso_cols, false));
         self.gdf_blocks.reset(gdf_rows, gdf_cols, true);
         self.active.reset(cdef_rows, cdef_cols, true);
         for plane in 0..3 {
             let (x, y) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
-            self.tx_map[plane].reset(rows >> y, cols >> x, TxInfo::default());
+            self.tx_map[plane].resize(rows >> y, cols >> x);
+            if plane >= planes {
+                self.tx_map[plane].data.fill(TxInfo::default());
+            }
             let unit = h.lr[plane].unit_size.max(32) as usize;
             // Tiles round their number of units on their own, hence the extra unit.
             let count = |size: usize| size / unit + 2;
