@@ -1,5 +1,7 @@
-use crate::{Context, DecodedFrame, Error, FramePass, FrameTimes, GrainPass, Picture, Result};
-use av2_bitstream::{CodedFrame, FrameTask, Obu, ObuHeader, StreamParser};
+use crate::{
+    Context, DecodedFrame, Error, FramePass, FrameTimes, GrainPass, Picture, PreparedFrame, Result,
+};
+use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
 use av2_decoder::{FrameStore, ParsedPart, Shown, Stage};
 use std::{
     sync::{
@@ -13,13 +15,13 @@ use std::{
 const FRAMES_IN_FLIGHT: usize = 4;
 /// OBUs that wait for the parser.
 const QUEUE_LENGTH: usize = 4;
-/// Most threads that decode symbols. Each needs memory for a frame.
-const MAX_SYMBOL_THREADS: usize = 8;
+/// Most threads that decode symbols and motion vectors. Each needs memory for a frame.
+const MAX_FRAME_THREADS: usize = 8;
 
-type SymbolResult = av2_bitstream::Result<Box<CodedFrame>>;
+type Prepared = Result<PreparedFrame>;
 
 /// Decodes a stream to pictures in output order. One thread parses the headers, some more
-/// the symbols of different frames, another one prepares the work of the GPU, and the GPU
+/// the symbols and motion vectors of different frames, another one prepares the work of the GPU, and the GPU
 /// does the rest.
 pub struct Decoder {
     /// `None` at the end of the stream.
@@ -35,27 +37,28 @@ impl Decoder {
         let mut grain_pass = GrainPass::new(context, FRAMES_IN_FLIGHT)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let symbol_threads = cores.min(MAX_SYMBOL_THREADS);
+        let frame_threads = cores.min(MAX_FRAME_THREADS);
         // This also limits how many frames wait for the reconstruction.
-        let (parsed, parts) = sync_channel(symbol_threads);
+        let (parsed, parts) = sync_channel(frame_threads);
         let (pictures, output) = channel();
-        let (tasks, waiting) = channel::<(FrameTask, SyncSender<SymbolResult>)>();
+        let (tasks, waiting) = channel::<(FrameTask, SyncSender<Prepared>)>();
         let waiting = Arc::new(Mutex::new(waiting));
-        let decode_symbols = move || loop {
+        let prepare = move || loop {
             // Threads take the tasks in order, see FrameTask::run().
             let next = waiting.lock().unwrap_or_else(|e| e.into_inner()).recv();
             let Ok((task, result)) = next else { return };
             // Nobody waits for the result after an error or the end of the decoder.
-            let _ = result.send(task.run());
+            let frame = task.run().map_err(Error::from);
+            let _ = result.send(frame.and_then(|frame| PreparedFrame::new(frame.into())));
         };
         let parse = move || {
             let mut parser = StreamParser::default();
             let mut read = |obu: Option<&Obu>| {
                 let start = |task| {
                     let (sender, result) = sync_channel(1);
-                    // Fails only if the symbol threads are gone. Then `result` tells so.
+                    // Fails only if the other threads are gone. Then `result` tells so.
                     let _ = tasks.send((task, sender));
-                    Ok::<Receiver<SymbolResult>, av2_bitstream::Error>(result)
+                    Ok::<Receiver<Prepared>, av2_bitstream::Error>(result)
                 };
                 ParsedPart::read(&mut parser, obu).and_then(|part| part.try_map(start))
             };
@@ -76,12 +79,11 @@ impl Decoder {
         let reconstruct = move || {
             let mut store = FrameStore::<DecodedFrame>::default();
             for part in parts {
-                let wait = |result: Receiver<SymbolResult>| {
-                    result.recv().map_err(|_| Error::Stopped)?.map_err(Error::from)
-                };
+                let wait =
+                    |result: Receiver<Prepared>| result.recv().map_err(|_| Error::Stopped)?;
                 let part = part.map_err(Error::from).and_then(|part| part.try_map(wait));
                 let shown = part.and_then(|part| {
-                    store.apply(part, |frame, refs| pass.start(frame, refs, Stage::Restoration))
+                    store.apply(part, |frame, refs| pass.submit(frame, refs, Stage::Restoration))
                 });
                 *shared_times.lock().unwrap_or_else(|e| e.into_inner()) = pass.times();
                 let shown = shown.and_then(|frames| {
@@ -106,8 +108,8 @@ impl Decoder {
             spawn("av2 parser", Box::new(parse))?,
             spawn("av2 reconstruction", Box::new(reconstruct))?,
         ];
-        for _ in 0..symbol_threads {
-            threads.push(spawn("av2 symbols", Box::new(decode_symbols.clone()))?);
+        for _ in 0..frame_threads {
+            threads.push(spawn("av2 frames", Box::new(prepare.clone()))?);
         }
         Ok(Self { input: Some(input), output, threads, times })
     }

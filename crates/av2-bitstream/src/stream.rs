@@ -7,14 +7,16 @@
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
 use crate::inter_header::{
-    HeaderContext, RefSymbols, SharedSymbols, TipFrameMode, NUM_REF_FRAMES, RESTRICTED,
+    HeaderContext, RefSymbols, SharedMotion, SharedSymbols, TipFrameMode, NUM_REF_FRAMES,
+    RESTRICTED,
 };
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
-    BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, Obu, ObuType, ParsedFrame, RefFrame,
-    RefSlots, Result, SequenceHeader, TileData, TileGroup,
+    derive_motion, BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameMotion, FrameType, Obu,
+    ObuType, ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SequenceHeader, TileData,
+    TileGroup,
 };
 use rayon::prelude::*;
 use std::sync::{
@@ -32,7 +34,19 @@ pub struct CodedFrame {
     pub parsed: ParsedFrame,
     /// The reference slots before this frame changes them.
     pub refs: RefSlots,
+    motion: Arc<MotionSource>,
     pool: FramePool,
+}
+
+/// The owner of a [`SharedMotion`]. If it never gets a value, others must not wait for it.
+#[derive(Debug, Default)]
+struct MotionSource(Arc<SharedMotion>);
+
+impl Drop for MotionSource {
+    fn drop(&mut self) {
+        // This does nothing if there is a value.
+        let _ = self.0 .0.set(None);
+    }
 }
 
 impl Drop for CodedFrame {
@@ -46,6 +60,23 @@ impl CodedFrame {
     pub fn reference(&self, index: usize) -> Option<&Arc<RefFrame>> {
         let slot = *self.header.inter.as_ref()?.ref_frame_idx.get(index)?;
         self.refs[usize::from(slot)].as_ref()
+    }
+
+    /// Shares the stored motion with the later frames of the stream, or that there will be
+    /// none because of an error. Only the first call has an effect.
+    pub fn share_motion(&self, motion: Option<SavedMotion>) {
+        let _ = self.motion.0 .0.set(motion);
+    }
+
+    /// Waits until [`CodedFrame::share_motion`] was called.
+    pub fn wait_for_motion(&self) {
+        self.motion.0 .0.wait();
+    }
+
+    /// Like [`derive_motion`], but with the motion that the earlier frames share. Waits
+    /// for those that matter.
+    pub fn derive_motion(&self) -> Result<FrameMotion> {
+        derive_motion(self, |i| self.reference(i)?.motion.0.wait().as_ref())
     }
 }
 
@@ -76,6 +107,7 @@ pub struct FrameTask {
     tiles: Vec<(Vec<u8>, bool)>,
     /// Where to store what later frames need.
     symbols: SharedSymbols,
+    motion: Arc<MotionSource>,
 }
 
 impl Drop for FrameTask {
@@ -112,6 +144,7 @@ impl FrameTask {
             header: h.clone(),
             parsed: self.pool.take(seq, h),
             refs: refs.clone(),
+            motion: self.motion.clone(),
             pool: self.pool.clone(),
         });
         let tiles: Vec<_> =
@@ -380,6 +413,7 @@ impl StreamParser {
             pool: self.pool.clone(),
             tiles: Vec::new(),
             symbols: SharedSymbols::default(),
+            motion: Arc::default(),
         };
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
         self.current = Some(PendingFrame { task, tlayer_id, mlayer_id });
@@ -396,6 +430,7 @@ impl StreamParser {
             tlayer_id,
             mlayer_id,
             symbols: task.symbols.clone(),
+            motion: task.motion.0.clone(),
         });
         let (id, refresh) = (task.id, h.refresh_frame_flags);
         // Only the first slot of such a frame is valid.

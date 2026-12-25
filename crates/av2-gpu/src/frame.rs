@@ -2,18 +2,20 @@
 use crate::{
     context::{barrier, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     filters::FilterPass,
-    inter::InterPass,
+    inter::{InterPass, RefinedMotion},
     predict::PredictPass,
     transform::TransformPass,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
-use av2_bitstream::{
-    derive_motion, save_motion, ChromaFormat, CodedFrame, FrameMotion, SavedMotion,
-};
+use av2_bitstream::{save_motion, ChromaFormat, CodedFrame, FrameMotion};
 use av2_decoder::{plan::InterPlan, recon::Reconstruction, Stage};
 use av2_dsp::plane::Plane;
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        mpsc::{channel, Sender},
+        Arc, OnceLock,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -84,23 +86,84 @@ impl Picture {
 #[derive(Clone)]
 pub struct DecodedFrame {
     pub picture: Arc<Picture>,
-    motion: Arc<StoredMotion>,
 }
 
-/// The motion vectors of a frame for later frames.
-struct StoredMotion {
-    value: OnceLock<SavedMotion>,
-    /// The slot that will provide them.
-    slot: usize,
+/// A frame with all steps done that need neither the device nor the samples of other
+/// frames. Different threads can prepare different frames of a stream.
+pub struct PreparedFrame {
+    frame: Arc<CodedFrame>,
+    motion: FrameMotion,
+    plan: InterPlan,
+    times: FrameTimes,
+}
+
+impl AsRef<CodedFrame> for PreparedFrame {
+    fn as_ref(&self) -> &CodedFrame {
+        &self.frame
+    }
+}
+
+impl PreparedFrame {
+    /// Waits for the motion vectors of earlier frames. If the device refines these, the
+    /// frames must be passed to [`FramePass::submit`] in the meantime.
+    pub fn new(frame: Arc<CodedFrame>) -> Result<Self> {
+        let mut times = FrameTimes::default();
+        let start = Instant::now();
+        let motion = frame.derive_motion()?;
+        times.motion = start.elapsed();
+        let start = Instant::now();
+        let plan = InterPlan::new(&frame, &motion);
+        times.prepare = start.elapsed();
+        if !plan.stores_mvs {
+            let start = Instant::now();
+            frame.share_motion(Some(save_motion(&frame, &motion, |_, _| [[0; 2]; 2])));
+            times.save = start.elapsed();
+        }
+        Ok(Self { frame, motion, plan, times })
+    }
+}
+
+/// Stores the motion vectors of a frame for later frames when the device has refined them.
+struct SaveTask {
+    context: Arc<Context>,
+    frame: Arc<CodedFrame>,
+    motion: FrameMotion,
+    /// Number of the submission that writes `refined`.
+    submission: u64,
+    refined: RefinedMotion,
+    time: Arc<OnceLock<Duration>>,
+}
+
+impl Drop for SaveTask {
+    fn drop(&mut self) {
+        // This has no effect after a success.
+        self.frame.share_motion(None);
+    }
+}
+
+impl SaveTask {
+    fn run(self) -> Result<()> {
+        let header = &self.frame.header;
+        let cols = header.mi_cols as usize / 2;
+        self.context.wait(self.submission)?;
+        let refined = self.refined.read(cols * (header.mi_rows as usize / 2))?;
+        let start = Instant::now();
+        let motion = save_motion(&self.frame, &self.motion, |row, col| {
+            refined
+                .get(row / 2 * cols + col / 2)
+                .map_or([[0; 2]; 2], |mvs| mvs.map(|mv| mv.map(i32::from)))
+        });
+        let _ = self.time.set(start.elapsed());
+        self.frame.share_motion(Some(motion));
+        Ok(())
+    }
 }
 
 /// What a slot still has to do for the last frame that it started.
 struct Pending {
     frame: Arc<CodedFrame>,
-    motion: FrameMotion,
-    saved: Arc<StoredMotion>,
-    /// Number of the submission that writes refined motion vectors, if it does.
-    refined: Option<u64>,
+    /// The time to store the refined motion vectors, if the device writes them.
+    saved: Option<Arc<OnceLock<Duration>>>,
     /// Everything that the device uses.
     _pictures: Vec<Arc<Picture>>,
     submitted: Instant,
@@ -140,16 +203,15 @@ impl Slot {
     /// Prepares and submits a frame. The slot must not have a pending one.
     fn start(
         &mut self,
-        frame: &Arc<CodedFrame>,
-        motion: FrameMotion,
+        frame: PreparedFrame,
         refs: Vec<Arc<Picture>>,
         last: Stage,
-        (index, mut times): (usize, FrameTimes),
+        saver: &Sender<SaveTask>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         self.submission.reset()?;
-        let CodedFrame { sequence: seq, header, parsed, .. } = &**frame;
-        let plan = InterPlan::new(frame, &motion);
+        let PreparedFrame { frame, motion, plan, mut times } = frame;
+        let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let count = layouts.iter().map(|plane| plane.len).sum();
@@ -169,7 +231,7 @@ impl Slot {
             },
             || {
                 let (filters, inter) = rayon::join(
-                    || filters.prepare(frame, &plan.sub_pus, &layouts, MemoryUse::Device),
+                    || filters.prepare(&frame, &plan.sub_pus, &layouts, MemoryUse::Device),
                     || inter.prepare(seq, header, &plan, &refs, &layouts),
                 );
                 filters.and(inter)
@@ -179,7 +241,7 @@ impl Slot {
         let batch = batch?;
         let device_only = MemoryUse::Device;
         let residuals = Buffer::reserve(&mut self.residuals, context, count, device_only)?.raw;
-        times.prepare = start.elapsed();
+        times.prepare += start.elapsed();
         times.levels = predict.level_count();
 
         let submitted = Instant::now();
@@ -225,55 +287,40 @@ impl Slot {
             chroma_format: seq.chroma_format,
         });
         self.pictures.push(picture.clone());
-        let saved = Arc::new(StoredMotion { value: OnceLock::new(), slot: index });
+        let saved = refined.map(|submission| {
+            let time = Arc::<OnceLock<_>>::default();
+            let task = SaveTask {
+                context: context.clone(),
+                frame: frame.clone(),
+                motion,
+                submission,
+                refined: inter.refined(),
+                time: time.clone(),
+            };
+            // If the thread has stopped, the task tells the other frames so.
+            let _ = saver.send(task);
+            time
+        });
         let mut pictures = refs;
         pictures.push(picture.clone());
-        self.pending = Some(Pending {
-            frame: frame.clone(),
-            motion,
-            saved: saved.clone(),
-            refined,
-            _pictures: pictures,
-            submitted,
-            times,
-        });
-        Ok(DecodedFrame { picture, motion: saved })
-    }
-
-    /// Stores the motion vectors of the pending frame. This may wait for the device.
-    fn save_motion(&mut self) -> Result<()> {
-        let Some(pending) = &mut self.pending else { return Ok(()) };
-        if pending.saved.value.get().is_some() {
-            return Ok(());
-        }
-        let header = &pending.frame.header;
-        let cols = header.mi_cols as usize / 2;
-        let refined = match pending.refined {
-            Some(submission) => {
-                self.context.wait(submission)?;
-                self.inter.read_refined(cols * (header.mi_rows as usize / 2))?
-            }
-            None => Vec::new(),
-        };
-        let start = Instant::now();
-        let motion = save_motion(&pending.frame, &pending.motion, |row, col| {
-            refined
-                .get(row / 2 * cols + col / 2)
-                .map_or([[0; 2]; 2], |mvs| mvs.map(|mv| mv.map(i32::from)))
-        });
-        pending.times.save = start.elapsed();
-        // Nothing else sets the value.
-        let _ = pending.saved.value.set(motion);
-        Ok(())
+        self.pending = Some(Pending { frame, saved, _pictures: pictures, submitted, times });
+        Ok(DecodedFrame { picture })
     }
 
     /// Waits for the pending frame. Returns its times.
     fn finish(&mut self) -> Result<Option<FrameTimes>> {
-        self.save_motion()?;
         self.submission.wait()?;
         let Some(pending) = self.pending.take() else { return Ok(None) };
         let mut times = pending.times;
-        times.submit = pending.submitted.elapsed().saturating_sub(times.save);
+        if let Some(saved) = &pending.saved {
+            // The next frame uses the same memory for its motion vectors.
+            pending.frame.wait_for_motion();
+            times.save = saved.get().copied().unwrap_or_default();
+        }
+        times.submit = pending.submitted.elapsed();
+        if pending.saved.is_some() {
+            times.submit = times.submit.saturating_sub(times.save);
+        }
         times.gpu = self.submission.timestamp_deltas()?;
         Ok(Some(times))
     }
@@ -284,6 +331,17 @@ pub struct FramePass {
     slots: Vec<Slot>,
     next: usize,
     times: FrameTimes,
+    /// `None` when dropped
+    saver: Option<(Sender<SaveTask>, JoinHandle<()>)>,
+}
+
+impl Drop for FramePass {
+    fn drop(&mut self) {
+        if let Some((sender, thread)) = self.saver.take() {
+            drop(sender);
+            let _ = thread.join();
+        }
+    }
 }
 
 impl FramePass {
@@ -291,7 +349,16 @@ impl FramePass {
     /// [`FramePass::start`] waits.
     pub fn new(context: &Arc<Context>, frames: usize) -> Result<Self> {
         let slots = (0..frames.max(1)).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        Ok(Self { slots, next: 0, times: FrameTimes::default() })
+        let (sender, tasks) = channel::<SaveTask>();
+        let save = move || {
+            for task in tasks {
+                // After an error of the device, submitting the next frame fails too.
+                let _ = task.run();
+            }
+        };
+        let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(save);
+        let saver = Some((sender, thread.map_err(Error::Thread)?));
+        Ok(Self { slots, next: 0, times: FrameTimes::default(), saver })
     }
 
     /// The times of the last frame that is complete.
@@ -310,20 +377,19 @@ impl FramePass {
         refs: &[Option<DecodedFrame>],
         last: Stage,
     ) -> Result<DecodedFrame> {
-        let start = Instant::now();
-        let refs: Option<Vec<_>> = refs.iter().map(Option::as_ref).collect();
-        let refs = refs.ok_or(av2_bitstream::Error::Invalid("missing reference frame"))?;
-        for reference in &refs {
-            if reference.motion.value.get().is_none() {
-                self.slots[reference.motion.slot].save_motion()?;
-            }
-        }
-        let mut times = FrameTimes { wait: start.elapsed(), ..FrameTimes::default() };
-        let start = Instant::now();
-        let saved: Vec<_> = refs.iter().map(|r| r.motion.value.get()).collect();
-        let motion = derive_motion(frame, &saved)?;
-        times.motion = start.elapsed();
+        self.submit(PreparedFrame::new(frame.clone())?, refs, last)
+    }
 
+    /// Like [`FramePass::start`] for a frame that is already prepared.
+    pub fn submit(
+        &mut self,
+        mut frame: PreparedFrame,
+        refs: &[Option<DecodedFrame>],
+        last: Stage,
+    ) -> Result<DecodedFrame> {
+        let refs: Option<Vec<_>> =
+            refs.iter().map(|r| r.as_ref().map(|r| r.picture.clone())).collect();
+        let refs = refs.ok_or(av2_bitstream::Error::Invalid("missing reference frame"))?;
         let start = Instant::now();
         let index = self.next;
         self.next = (index + 1) % self.slots.len();
@@ -331,9 +397,9 @@ impl FramePass {
         if let Some(times) = slot.finish()? {
             self.times = times;
         }
-        times.wait += start.elapsed();
-        let refs = refs.iter().map(|r| r.picture.clone()).collect();
-        slot.start(frame, motion, refs, last, (index, times))
+        frame.times.wait = start.elapsed();
+        let (saver, _) = self.saver.as_ref().expect("only drop() removes it");
+        slot.start(frame, refs, last, saver)
     }
 
     /// Waits until all frames are complete.

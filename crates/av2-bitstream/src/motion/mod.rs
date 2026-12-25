@@ -156,9 +156,12 @@ struct Deriver<'a> {
     unit_hits: u32,
 }
 
-/// Derives the motion of all blocks. `saved` has the stored motion of each of the
-/// references of the frame.
-pub fn derive_motion(frame: &CodedFrame, saved: &[Option<&SavedMotion>]) -> Result<FrameMotion> {
+/// Derives the motion of all blocks. `saved` returns the stored motion of a reference of
+/// the frame. It is only called for those that matter.
+pub fn derive_motion<'s>(
+    frame: &CodedFrame,
+    saved: impl Fn(usize) -> Option<&'s SavedMotion>,
+) -> Result<FrameMotion> {
     if frame.header.inter.is_none() && frame.header.intrabc.is_none() {
         return Ok(FrameMotion::default());
     }

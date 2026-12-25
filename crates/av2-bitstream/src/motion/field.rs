@@ -106,7 +106,10 @@ impl MotionField {
 
 /// Motion field estimation and the setup of the TIP motion field. `saved` has the
 /// stored motion of each reference.
-pub(super) fn estimate(frame: &CodedFrame, saved: &[Option<&SavedMotion>]) -> MotionField {
+pub(super) fn estimate<'s>(
+    frame: &CodedFrame,
+    saved: impl Fn(usize) -> Option<&'s SavedMotion>,
+) -> MotionField {
     let Some(header) = &frame.header.inter else { return MotionField::default() };
     if !header.use_ref_frame_mvs {
         return MotionField::default();
@@ -119,7 +122,7 @@ pub(super) fn estimate(frame: &CodedFrame, saved: &[Option<&SavedMotion>]) -> Mo
     let projections: Vec<_> = estimator
         .choose_projections()
         .into_iter()
-        .filter_map(|projection| estimator.prepare(projection, saved))
+        .filter_map(|projection| estimator.prepare(projection, &saved))
         .collect();
     let mut tip_offsets = [0; 3];
     let mut tip_distance = None;
@@ -337,10 +340,10 @@ impl Estimator<'_> {
     fn prepare<'s>(
         &self,
         projection: Projection,
-        saved: &[Option<&'s SavedMotion>],
+        saved: impl Fn(usize) -> Option<&'s SavedMotion>,
     ) -> Option<PreparedProjection<'s>> {
         let Projection { reference: source, backward, target } = projection;
-        let saved = (*saved.get(source)?)?;
+        let saved = saved(source)?;
         let hints = &self.header.order_hints[..self.header.num_refs()];
         let end = |&hint: &i32| {
             if hint == RESTRICTED {

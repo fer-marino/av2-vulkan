@@ -11,7 +11,7 @@ use av2_dsp::{
     inter::SUBPEL_FILTERS,
     tables::inter::{EXT_WARPED_FILTERS, WARPED_FILTERS},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Mirrors `Part` in shaders/inter.comp.
 #[repr(C)]
@@ -81,6 +81,33 @@ fn table_data() -> Vec<i32> {
 const SHARED_MEMORY: u32 = 13_000;
 const PUSH_WORDS: usize = 18;
 
+/// The refined motion vectors of the last frame, for each 8x8 block: row and column for
+/// each reference. Another thread can read them.
+#[derive(Clone, Default)]
+pub(crate) struct RefinedMotion(Arc<Mutex<Option<Buffer<RefinedMvs>>>>);
+
+type RefinedMvs = [[i16; 2]; 2];
+
+impl RefinedMotion {
+    fn lock(&self) -> MutexGuard<'_, Option<Buffer<RefinedMvs>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(&self, context: &Arc<Context>, count: usize) -> Result<()> {
+        Buffer::reserve(&mut self.lock(), context, count, MemoryUse::Readback)?;
+        Ok(())
+    }
+
+    /// The first `count` ones. The device must be done with the frame.
+    pub fn read(&self, count: usize) -> Result<Vec<RefinedMvs>> {
+        let mut refined = vec![[[0; 2]; 2]; count];
+        if let Some(buffer) = &*self.lock() {
+            buffer.read(0, &mut refined)?;
+        }
+        Ok(refined)
+    }
+}
+
 /// Predicts the inter blocks of a frame.
 pub(crate) struct InterPass {
     context: Arc<Context>,
@@ -90,7 +117,7 @@ pub(crate) struct InterPass {
     parts: Option<Buffer<Part>>,
     warps: Option<Buffer<Warp>>,
     references: Buffer<Reference>,
-    refined: Option<Buffer<[[i16; 2]; 2]>>,
+    refined: RefinedMotion,
     part_count: usize,
     push: [i32; PUSH_WORDS],
 }
@@ -108,7 +135,7 @@ impl InterPass {
             parts: None,
             warps: None,
             references: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
-            refined: None,
+            refined: RefinedMotion::default(),
             part_count: 0,
             push: [0; PUSH_WORDS],
         })
@@ -162,7 +189,7 @@ impl InterPass {
         Buffer::reserve(&mut self.warps, context, warps.len(), upload)?.write(0, &warps);
         let blocks = (h.mi_rows as usize / 2) * (h.mi_cols as usize / 2);
         let count = if plan.stores_mvs { blocks } else { 0 };
-        Buffer::reserve(&mut self.refined, context, count, MemoryUse::Readback)?;
+        self.refined.reserve(context, count)?;
 
         let (ss_x, ss_y) = seq.chroma_format.subsampling();
         let threshold = if inter.tip.mode == TipFrameMode::AsOutput { 15 } else { 6 };
@@ -189,7 +216,8 @@ impl InterPass {
         if self.part_count == 0 {
             return;
         }
-        let (Some(parts), Some(warps), Some(refined)) = (&self.parts, &self.warps, &self.refined)
+        let refined = self.refined.lock();
+        let (Some(parts), Some(warps), Some(refined)) = (&self.parts, &self.warps, &*refined)
         else {
             panic!("prepare() comes first");
         };
@@ -201,13 +229,7 @@ impl InterPass {
         self.program.dispatch_range(commands, 0..self.part_count);
     }
 
-    /// The refined motion vectors of the last frame, for each 8x8 block: row and
-    /// column for each reference.
-    pub fn read_refined(&self, count: usize) -> Result<Vec<[[i16; 2]; 2]>> {
-        let mut refined = vec![[[0; 2]; 2]; count];
-        if let Some(buffer) = &self.refined {
-            buffer.read(0, &mut refined)?;
-        }
-        Ok(refined)
+    pub fn refined(&self) -> RefinedMotion {
+        self.refined.clone()
     }
 }

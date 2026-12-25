@@ -74,8 +74,7 @@ pub fn motion(frame: &CodedFrame, refs: &[Option<Reference>]) -> Result<FrameMot
     if refs.iter().any(Option::is_none) {
         return Err(Error::Invalid("missing reference frame"));
     }
-    let saved: Vec<_> = refs.iter().map(|r| r.as_ref().map(|r| &*r.motion)).collect();
-    derive_motion(frame, &saved)
+    derive_motion(frame, |i| refs.get(i)?.as_ref().map(|r| &*r.motion))
 }
 
 /// Predicts and filters a frame. `inspect` is called with the planes after each stage.
@@ -204,30 +203,32 @@ impl<R: Clone> FrameStore<R> {
     pub fn decode<E: From<Error>>(
         &mut self,
         obu: Option<&Obu>,
-        decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
+        mut decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
     ) -> std::result::Result<Vec<Shown<R>>, E> {
         let part = ParsedPart::new(&mut self.parser, obu)?;
-        self.apply(part, decode)
+        let part = part.try_map(|frame| Ok::<_, E>(Arc::<CodedFrame>::from(frame)))?;
+        self.apply(part, |frame, refs| decode(&frame, refs))
     }
 
     /// Calls `decode` for each frame with its references in the order of
     /// `ref_frame_idx`. Returns the frames that can be shown now, with their film grain.
     /// The parts of a stream must arrive in order.
-    pub fn apply<E>(
+    pub fn apply<F: AsRef<CodedFrame>, E>(
         &mut self,
-        part: ParsedPart,
-        mut decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
+        part: ParsedPart<F>,
+        mut decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
     ) -> std::result::Result<Vec<Shown<R>>, E> {
         let mut shown = Vec::new();
         for event in part.events {
             match event {
                 Event::Decode(frame) => {
-                    let frame = Arc::<CodedFrame>::from(frame);
-                    let count = frame.header.inter.as_ref().map_or(0, InterHeader::num_refs);
-                    let get = |i| self.frames.get(&frame.reference(i)?.id).cloned();
+                    let coded = frame.as_ref();
+                    let id = coded.id;
+                    let count = coded.header.inter.as_ref().map_or(0, InterHeader::num_refs);
+                    let get = |i| self.frames.get(&coded.reference(i)?.id).cloned();
                     let refs: Vec<_> = (0..count).map(get).collect();
-                    let decoded = decode(&frame, &refs)?;
-                    self.frames.insert(frame.id, decoded);
+                    let decoded = decode(frame, &refs)?;
+                    self.frames.insert(id, decoded);
                 }
                 Event::Show(id, grain) => {
                     shown.extend(self.frames.get(&id).cloned().map(|frame| (frame, grain)));

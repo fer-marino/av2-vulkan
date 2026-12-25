@@ -6,7 +6,7 @@ use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::{
     BitReader, CcsoPlane, Cdfs, Error, FilmGrain, Grid, ObuHeader, ObuType, OpflRefine, Result,
-    SequenceHeader, SuperblockSize,
+    SavedMotion, SequenceHeader, SuperblockSize,
 };
 use av2_dsp::math::{resolve_divisor, round2_signed};
 use std::sync::{Arc, OnceLock};
@@ -33,6 +33,7 @@ pub struct RefFrame {
     /// RefCounter: different for each frame.
     pub id: u64,
     pub(crate) symbols: SharedSymbols,
+    pub(crate) motion: Arc<SharedMotion>,
 }
 
 impl RefFrame {
@@ -45,6 +46,11 @@ impl RefFrame {
         Ok(self.symbols()?.ccso_blocks.clone())
     }
 }
+
+/// The stored motion of a frame, which can become known on another thread. `None` if the
+/// frame has errors.
+#[derive(Debug, Default)]
+pub(crate) struct SharedMotion(pub OnceLock<Option<SavedMotion>>);
 
 /// What the symbols of later frames depend on. `None` if the frame has errors.
 pub(crate) type SharedSymbols = Arc<OnceLock<Option<RefSymbols>>>;
