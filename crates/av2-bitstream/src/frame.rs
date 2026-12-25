@@ -1,4 +1,5 @@
 //! Frame headers and tile groups, sections 5.18 to 5.20.1.
+use crate::inter_header::{motion_mode, HeaderContext, InterHeader, TipFrameMode};
 use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     SuperblockSize, TileInfo,
 };
 use av2_dsp::tables::restoration::PC_WIENER_FILTERS;
+use std::sync::Arc;
 
 pub const WIENER_NS_LUMA_COEFFS: usize = 16;
 pub const WIENER_NS_CHROMA_COEFFS: usize = 18;
@@ -28,6 +30,7 @@ pub(crate) const WIENER_NS_TAPS_PRESENT: [[u32; 4]; 2] =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameType {
     Key,
+    Inter,
     IntraOnly,
 }
 
@@ -92,8 +95,10 @@ pub struct LrPlane {
     pub frame_filters: Vec<WienerNs>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CcsoPlane {
+    /// The reference slot whose block flags are used instead of signalled ones.
+    pub reuse_blocks: Option<u8>,
     pub bo_only: bool,
     pub scale_idx: u8,
     pub quant_idx: u8,
@@ -104,13 +109,15 @@ pub struct CcsoPlane {
     pub offsets: Vec<[[i8; 3]; 3]>,
 }
 
-/// frame_header_info() of an intra frame.
+/// frame_header_info()
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
     pub frame_type: FrameType,
     pub immediate_output: bool,
     pub implicit_output: bool,
-    pub order_hint_lsbs: u32,
+    /// OrderHint
+    pub order_hint: i32,
+    pub long_term_id_plus_1: u32,
     pub refresh_frame_flags: u32,
     pub width: u32,
     pub height: u32,
@@ -125,6 +132,9 @@ pub struct FrameHeader {
     pub tile_size_bytes: u32,
     pub quant: QuantParams,
     pub segmentation: Option<SegmentationParams>,
+    /// segmentation_update_map; false without segmentation
+    pub segmentation_update_map: bool,
+    pub segmentation_temporal_update: bool,
     pub qm: Option<QmParams>,
     pub delta_q_present: bool,
     pub delta_q_res: u32,
@@ -147,13 +157,15 @@ pub struct FrameHeader {
     pub reduced_tx_set: u8,
     /// Film grain model and seed; the grain itself is applied after decoding.
     pub film_grain: Option<(u8, u16)>,
+    /// Only for inter frames.
+    pub inter: Option<InterHeader>,
 }
 
 /// The tiles of one tile group OBU.
 #[derive(Debug)]
 pub struct TileGroup<'a> {
     /// Present in the first tile group of a frame.
-    pub header: Option<FrameHeader>,
+    pub header: Option<Arc<FrameHeader>>,
     pub first_tile: usize,
     pub tiles: Vec<&'a [u8]>,
 }
@@ -172,7 +184,9 @@ impl QuantParams {
         AC_QLOOKUP[((q - 1) % 24 + 1) as usize] << ((q - 1) / 24)
     }
 
-    fn parse(r: &mut BitReader, seq: &SequenceHeader) -> Result<Self> {
+    /// quantization_params(); `tip` if the frame is a TIP frame without DC deltas.
+    fn parse(r: &mut BitReader, seq: &SequenceHeader, tip: bool) -> Result<Self> {
+        let (y_dc, uv_dc) = (!tip && seq.y_dc_delta_q_enabled, !tip && seq.uv_dc_delta_q_enabled);
         let delta = |r: &mut BitReader, enabled: bool| {
             if enabled && r.flag()? {
                 r.su(7)
@@ -187,12 +201,12 @@ impl QuantParams {
         }
         let mut dc = [0; 3];
         let mut ac = [0; 3];
-        dc[0] = delta(r, seq.y_dc_delta_q_enabled)?;
+        dc[0] = delta(r, y_dc)?;
         let has_chroma = seq.chroma_format != ChromaFormat::Monochrome;
-        if has_chroma && (seq.uv_ac_delta_q_enabled || seq.uv_dc_delta_q_enabled) {
+        if has_chroma && (seq.uv_ac_delta_q_enabled || uv_dc) {
             let diff_uv = seq.separate_uv_delta_q && r.flag()?;
             for plane in 1..=1 + usize::from(diff_uv) {
-                dc[plane] = delta(r, seq.uv_dc_delta_q_enabled)?;
+                dc[plane] = delta(r, uv_dc)?;
                 ac[plane] = delta(r, seq.uv_ac_delta_q_enabled)?;
                 if seq.equal_ac_dc_q {
                     dc[plane] = ac[plane];
@@ -232,7 +246,9 @@ impl FrameHeader {
         self.segmentation.as_ref()?.features.get(segment)?[feature]
     }
 
-    fn parse(r: &mut BitReader, seq: &SequenceHeader, obu_type: ObuType) -> Result<Self> {
+    /// frame_header_info() of a frame that is not an existing one.
+    pub(crate) fn parse(r: &mut BitReader, cx: &HeaderContext) -> Result<Self> {
+        let (seq, obu_type) = (cx.seq, cx.obu.obu_type);
         if r.uvlc()? != 0 {
             return Err(Error::Unsupported("multi-frame header"));
         }
@@ -243,37 +259,44 @@ impl FrameHeader {
         let planes = if mono { 1 } else { 3 };
         let single = seq.single_picture_header;
         let key = obu_type == ObuType::ClosedLoopKey || obu_type == ObuType::OpenLoopKey;
-        let mut frame_type = FrameType::Key;
-        let (mut immediate_output, mut implicit_output) = (true, false);
+        let tip_frame = matches!(obu_type, ObuType::LeadingTip | ObuType::RegularTip);
+        let mut h = Self::new(seq);
         if !single {
             if key {
-                let _long_term_id_plus_1 = r.f(seq.long_term_frame_id_bits)?;
+                h.long_term_id_plus_1 = r.f(seq.long_term_frame_id_bits)?;
                 if obu_type == ObuType::OpenLoopKey && seq.long_term_frame_id_bits != 0 {
                     for _ in 0..r.f(3)? {
                         r.f(seq.long_term_frame_id_bits)?;
                     }
                 }
+            } else if tip_frame {
+                h.frame_type = FrameType::Inter;
+            } else if matches!(obu_type, ObuType::RegularTileGroup | ObuType::LeadingTileGroup) {
+                h.frame_type = if r.flag()? { FrameType::Inter } else { FrameType::IntraOnly };
             } else {
-                if obu_type != ObuType::RegularTileGroup && obu_type != ObuType::LeadingTileGroup {
-                    return Err(Error::Unsupported("frame type"));
-                }
-                if r.flag()? {
-                    return Err(Error::Unsupported("inter frame"));
-                }
-                frame_type = FrameType::IntraOnly;
+                return Err(Error::Unsupported("frame type"));
             }
-            immediate_output = obu_type != ObuType::OpenLoopKey && r.flag()?;
-            implicit_output = !immediate_output && !seq.monotonic_output_order && r.flag()?;
+            h.immediate_output = obu_type != ObuType::OpenLoopKey && r.flag()?;
+            h.implicit_output = !h.immediate_output && !seq.monotonic_output_order && r.flag()?;
         }
+        let is_inter = h.frame_type == FrameType::Inter;
         // Intra frames never use superblocks larger than 128x128.
-        let superblock_size = match seq.superblock_size {
-            SuperblockSize::Sb256 => SuperblockSize::Sb128,
+        h.superblock_size = match seq.superblock_size {
+            SuperblockSize::Sb256 if !is_inter => SuperblockSize::Sb128,
             other => other,
         };
         let size_override = !single && r.flag()?;
-        let order_hint_lsbs = r.f(seq.order_hint_bits)?;
+        h.order_hint = cx.order_hint(r.f(seq.order_hint_bits)?)?;
+        let (mut signal_primary, mut primary) = (false, (None, false));
+        if is_inter {
+            signal_primary = r.flag()?;
+            primary.1 = !tip_frame && r.flag()?;
+            if signal_primary {
+                primary.0 = Some(r.f(3)? as u8).filter(|&index| index != 7);
+            }
+        }
         let ref_frames = u32::from(seq.num_ref_frames);
-        let refresh_frame_flags =
+        h.refresh_frame_flags =
             if obu_type == ObuType::ClosedLoopKey && seq.max_mlayer_id == 0 || single {
                 ((1u64 << ref_frames) - 1) as u32
             } else if seq.enable_short_refresh_frame_flags {
@@ -285,82 +308,40 @@ impl FrameHeader {
             } else {
                 r.f(ref_frames)?
             };
-
-        let (mut width, mut height) = (seq.max_frame_width, seq.max_frame_height);
-        if size_override {
-            width = r.f(seq.frame_width_bits)? + 1;
-            height = r.f(seq.frame_height_bits)? + 1;
-            if width > seq.max_frame_width || height > seq.max_frame_height {
-                return Err(Error::Invalid("frame size"));
-            }
+        if is_inter {
+            h.parse_inter(r, cx, size_override, primary)?;
+        } else {
+            h.parse_size(r, seq, size_override)?;
+            h.parse_screen_content(r, seq)?;
         }
-        let mi_cols = 2 * width.div_ceil(8);
-        let mi_rows = 2 * height.div_ceil(8);
-
-        // screen_content_params() and intrabc_params()
-        let allow_screen_content_tools = match seq.force_screen_content_tools {
-            2 => r.flag()?,
-            v => v != 0,
-        };
-        if allow_screen_content_tools && seq.force_integer_mv == 2 {
-            r.flag()?;
+        if tip_frame {
+            h.parse_tip_frame(r, cx, signal_primary)?;
+            return Ok(h);
         }
-        let allow_intrabc = r.flag()?;
-        if allow_intrabc {
-            if r.flag()? {
-                r.flag()?;
-            }
-            if seq.allow_frame_max_bvp_drl_bits && r.flag()? {
-                r.ns(2)?;
-            }
-        }
-        let disable_cdf_update = r.flag()?;
-
-        // tile_info()
-        let seq_size = (seq.max_frame_width, seq.max_frame_height);
-        let reused = seq
-            .tile_info
-            .as_ref()
-            .and_then(|t| t.reuse((mi_cols, mi_rows), seq_size, superblock_size));
-        let tiles = match reused {
-            Some(tiles) if !seq.allow_tile_info_change || r.flag()? => tiles,
-            _ => TileInfo::parse(
-                r,
-                (width, height),
-                seq.superblock_size,
-                superblock_size,
-                (seq.tier, seq.level_idx),
-            )?,
-        };
-        let (mut context_update_tile_id, mut tile_size_bytes) = (0, 0);
-        if tiles.count() > 1 {
-            if !seq.enable_avg_cdf || !seq.avg_cdf_type {
-                context_update_tile_id = r.f(tiles.rows_log2 + tiles.cols_log2)?;
-                if context_update_tile_id as usize >= tiles.count() {
-                    return Err(Error::Invalid("context_update_tile_id"));
-                }
-            }
-            tile_size_bytes = r.f(2)? + 1;
-        }
-
-        let quant = QuantParams::parse(r, seq)?;
+        h.disable_cdf_update = r.flag()?;
+        h.parse_tile_info(r, seq)?;
+        h.quant = QuantParams::parse(r, seq, false)?;
+        h.choose_primary_ref_frame(cx, signal_primary)?;
         let max_segments = if seq.enable_ext_seg { 16 } else { 8 };
-        let segmentation = if r.flag()? {
-            Some(match &seq.segmentation {
+        if r.flag()? {
+            h.segmentation = Some(match &seq.segmentation {
                 Some(s) if !s.allow_change || r.flag()? => s.clone(),
                 _ => SegmentationParams {
                     allow_change: false,
                     features: parse_segment_features(r, max_segments)?,
                 },
-            })
-        } else {
-            None
-        };
+            });
+            let independent =
+                h.inter.as_ref().is_none_or(|i| i.derived_primary_ref_frame.is_none());
+            h.segmentation_update_map = independent || r.flag()?;
+            h.segmentation_temporal_update =
+                !independent && h.segmentation_update_map && r.flag()?;
+        }
 
         // setup_qm_params()
         let mut qm_levels = Vec::new();
         if r.flag()? {
-            let count = if segmentation.is_some() { r.f(2)? + 1 } else { 1 };
+            let count = if h.segmentation.is_some() { r.f(2)? + 1 } else { 1 };
             for _ in 0..count {
                 let y = r.f(4)? as u8;
                 let (mut u, mut v) = (y, y);
@@ -371,49 +352,10 @@ impl FrameHeader {
                 qm_levels.push([y, u, v]);
             }
         }
-        let delta_q_present = quant.base_q_idx > 0 && r.flag()?;
-        let delta_q_res = if delta_q_present { r.f(2)? } else { 0 };
+        h.delta_q_present = h.quant.base_q_idx > 0 && r.flag()?;
+        h.delta_q_res = if h.delta_q_present { r.f(2)? } else { 0 };
 
-        let mut h = Self {
-            frame_type,
-            immediate_output,
-            implicit_output,
-            order_hint_lsbs,
-            refresh_frame_flags,
-            width,
-            height,
-            mi_cols,
-            mi_rows,
-            superblock_size,
-            allow_screen_content_tools,
-            allow_intrabc,
-            disable_cdf_update,
-            tiles,
-            context_update_tile_id,
-            tile_size_bytes,
-            quant,
-            segmentation,
-            qm: None,
-            delta_q_present,
-            delta_q_res,
-            coded_lossless: true,
-            lossless: [false; 16],
-            allow_tcq: false,
-            allow_parity_hiding: false,
-            deblock: [false; 4],
-            deblock_delta_q: [0; 4],
-            gdf: None,
-            cdef: None,
-            lr: Default::default(),
-            num_filter_classes: 1,
-            subclass_lookup: None,
-            ccso: Default::default(),
-            ccso_luma_size_log2: 0,
-            tx_mode_select: false,
-            reduced_tx_set: 0,
-            film_grain: None,
-        };
-        let deltas_lossless = !delta_q_present
+        let deltas_lossless = !h.delta_q_present
             && h.quant.dc_delta.iter().chain(&h.quant.ac_delta).all(|&delta| delta <= 0);
         let mut segment_level = [[15; 16]; 3];
         for segment in 0..max_segments {
@@ -435,21 +377,217 @@ impl FrameHeader {
         h.allow_parity_hiding =
             !h.coded_lossless && seq.enable_parity_hiding && !h.allow_tcq && r.flag()?;
         if !h.coded_lossless {
+            if let Some(inter) = h.inter.as_mut().filter(|_| seq.enable_df_sub_pu) {
+                inter.allow_df_sub_pu = r.flag()?;
+            }
             h.parse_deblock(r, seq, mono)?;
             h.parse_gdf(r, seq)?;
             h.parse_cdef(r, seq, mono)?;
-            h.parse_lr(r, seq, planes)?;
-            h.parse_ccso(r, seq, planes)?;
+            h.parse_lr(r, cx, planes)?;
+            h.parse_ccso(r, cx, planes)?;
             h.tx_mode_select = r.flag()?;
         }
-        h.reduced_tx_set = r.f(2)? as u8;
-        if seq.film_grain_params_present
-            && (immediate_output || implicit_output)
-            && (single || r.flag()?)
-        {
-            h.film_grain = Some((r.f(3)? as u8, r.f(16)? as u16));
+        h.parse_reference_mode(r)?;
+        if let Some(inter) = &mut h.inter {
+            inter.allow_bawp = seq.enable_bawp && r.flag()?;
+            inter.allow_warpmv_mode =
+                inter.motion_modes >> motion_mode::DELTAWARP & 1 != 0 && r.flag()?;
         }
+        h.reduced_tx_set = r.f(2)? as u8;
+        h.parse_global_motion(r, cx)?;
+        h.parse_film_grain(r, seq)?;
         Ok(h)
+    }
+
+    /// A header with the inferred value of each element.
+    fn new(seq: &SequenceHeader) -> Self {
+        Self {
+            frame_type: FrameType::Key,
+            immediate_output: true,
+            implicit_output: false,
+            order_hint: 0,
+            long_term_id_plus_1: 0,
+            refresh_frame_flags: 0,
+            width: 0,
+            height: 0,
+            mi_cols: 0,
+            mi_rows: 0,
+            superblock_size: seq.superblock_size,
+            allow_screen_content_tools: false,
+            allow_intrabc: false,
+            disable_cdf_update: false,
+            tiles: TileInfo::single(seq.superblock_size),
+            context_update_tile_id: 0,
+            tile_size_bytes: 0,
+            quant: QuantParams {
+                base_q_idx: 0,
+                dc_delta: [0; 3],
+                ac_delta: [0; 3],
+                max_q: if seq.bit_depth == 8 { 255 } else { 255 + 2 * 24 },
+            },
+            segmentation: None,
+            segmentation_update_map: false,
+            segmentation_temporal_update: false,
+            qm: None,
+            delta_q_present: false,
+            delta_q_res: 0,
+            coded_lossless: true,
+            lossless: [false; 16],
+            allow_tcq: false,
+            allow_parity_hiding: false,
+            deblock: [false; 4],
+            deblock_delta_q: [0; 4],
+            gdf: None,
+            cdef: None,
+            lr: Default::default(),
+            num_filter_classes: 1,
+            subclass_lookup: None,
+            ccso: Default::default(),
+            ccso_luma_size_log2: 0,
+            tx_mode_select: false,
+            reduced_tx_set: 0,
+            film_grain: None,
+            inter: None,
+        }
+    }
+
+    /// The rest of the header of a frame that shows the TIP frame.
+    fn parse_tip_frame(
+        &mut self,
+        r: &mut BitReader,
+        cx: &HeaderContext,
+        signal_primary: bool,
+    ) -> Result<()> {
+        let seq = cx.seq;
+        let Some(inter) = &mut self.inter else { return Ok(()) };
+        if inter.tip.mode != TipFrameMode::AsOutput {
+            return Err(Error::Invalid("TIP frame"));
+        }
+        if seq.enable_tip_explicit_qp {
+            self.quant = QuantParams::parse(r, seq, true)?;
+        } else {
+            let mut quants = Vec::new();
+            for index in inter.closest.into_iter().flatten() {
+                let slot = inter.ref_frame_idx[usize::from(index)];
+                quants.push(&cx.slot(slot.into())?.header.quant);
+            }
+            let [past, future] = quants[..] else { return Err(Error::Invalid("TIP references")) };
+            // The base deltas are part of the values, and must not be rounded.
+            let average = |a: i32, b: i32, base: i32| ((a + b - 2 * base + 1) >> 1) + base;
+            let base = seq.base_uv_ac_delta_q;
+            self.quant = QuantParams {
+                base_q_idx: average(past.base_q_idx, future.base_q_idx, 0),
+                dc_delta: [seq.base_y_dc_delta_q, seq.base_uv_dc_delta_q, seq.base_uv_dc_delta_q],
+                ac_delta: std::array::from_fn(|i| {
+                    if i == 0 {
+                        0
+                    } else {
+                        average(past.ac_delta[i], future.ac_delta[i], base)
+                    }
+                }),
+                max_q: past.max_q,
+            };
+        }
+        inter.allow_df_sub_pu = seq.enable_df_sub_pu && r.flag()?;
+        inter.tip.deblock = inter.allow_df_sub_pu && r.flag()?;
+        if inter.tip.deblock {
+            self.parse_tile_info(r, seq)?;
+        }
+        self.parse_film_grain(r, seq)?;
+        self.coded_lossless = false;
+        self.choose_primary_ref_frame(cx, signal_primary)
+    }
+
+    fn parse_film_grain(&mut self, r: &mut BitReader, seq: &SequenceHeader) -> Result<()> {
+        if seq.film_grain_params_present
+            && (self.immediate_output || self.implicit_output)
+            && (seq.single_picture_header || r.flag()?)
+        {
+            self.film_grain = Some((r.f(3)? as u8, r.f(16)? as u16));
+        }
+        Ok(())
+    }
+
+    /// frame_size()
+    pub(crate) fn parse_size(
+        &mut self,
+        r: &mut BitReader,
+        seq: &SequenceHeader,
+        size_override: bool,
+    ) -> Result<()> {
+        let mut size = (seq.max_frame_width, seq.max_frame_height);
+        if size_override {
+            size = (r.f(seq.frame_width_bits)? + 1, r.f(seq.frame_height_bits)? + 1);
+            if size.0 > seq.max_frame_width || size.1 > seq.max_frame_height {
+                return Err(Error::Invalid("frame size"));
+            }
+        }
+        self.set_size(size);
+        Ok(())
+    }
+
+    pub(crate) fn set_size(&mut self, (width, height): (u32, u32)) {
+        self.width = width;
+        self.height = height;
+        self.mi_cols = 2 * width.div_ceil(8);
+        self.mi_rows = 2 * height.div_ceil(8);
+    }
+
+    /// screen_content_params() and intrabc_params(). Returns force_integer_mv.
+    pub(crate) fn parse_screen_content(
+        &mut self,
+        r: &mut BitReader,
+        seq: &SequenceHeader,
+    ) -> Result<bool> {
+        self.allow_screen_content_tools = match seq.force_screen_content_tools {
+            2 => r.flag()?,
+            v => v != 0,
+        };
+        let force_integer_mv = self.allow_screen_content_tools
+            && match seq.force_integer_mv {
+                2 => r.flag()?,
+                v => v != 0,
+            };
+        self.allow_intrabc = r.flag()?;
+        if self.allow_intrabc {
+            if self.frame_type != FrameType::Inter && r.flag()? {
+                r.flag()?;
+            }
+            if seq.allow_frame_max_bvp_drl_bits && r.flag()? {
+                r.ns(2)?;
+            }
+        }
+        Ok(force_integer_mv)
+    }
+
+    /// tile_info()
+    fn parse_tile_info(&mut self, r: &mut BitReader, seq: &SequenceHeader) -> Result<()> {
+        let seq_size = (seq.max_frame_width, seq.max_frame_height);
+        let sb = self.superblock_size;
+        let reused = seq
+            .tile_info
+            .as_ref()
+            .and_then(|t| t.reuse((self.mi_cols, self.mi_rows), seq_size, sb));
+        self.tiles = match reused {
+            Some(tiles) if !seq.allow_tile_info_change || r.flag()? => tiles,
+            _ => TileInfo::parse(
+                r,
+                (self.width, self.height),
+                seq.superblock_size,
+                sb,
+                (seq.tier, seq.level_idx),
+            )?,
+        };
+        if self.tiles.count() > 1 {
+            if !seq.enable_avg_cdf || !seq.avg_cdf_type {
+                self.context_update_tile_id = r.f(self.tiles.rows_log2 + self.tiles.cols_log2)?;
+                if self.context_update_tile_id as usize >= self.tiles.count() {
+                    return Err(Error::Invalid("context_update_tile_id"));
+                }
+            }
+            self.tile_size_bytes = r.f(2)? + 1;
+        }
+        Ok(())
     }
 
     fn parse_deblock(&mut self, r: &mut BitReader, seq: &SequenceHeader, mono: bool) -> Result<()> {
@@ -525,7 +663,10 @@ impl FrameHeader {
         Ok(())
     }
 
-    fn parse_lr(&mut self, r: &mut BitReader, seq: &SequenceHeader, planes: usize) -> Result<()> {
+    fn parse_lr(&mut self, r: &mut BitReader, cx: &HeaderContext, planes: usize) -> Result<()> {
+        let seq = cx.seq;
+        // temporal_pred_flag
+        let mut temporal = [false; 3];
         if !seq.enable_restoration {
             return Ok(());
         }
@@ -541,11 +682,30 @@ impl FrameHeader {
             let tool = r.ns(tools.len() as u32)? as usize;
             self.lr[plane].restoration_type = tools[tool];
             if matches!(tools[tool], WienerNonsep | Switchable) && r.flag()? {
-                let mut classes = 1;
+                const CLASSES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+                let mut filters = Vec::new();
+                if let Some(inter) = &self.inter {
+                    temporal[plane] = r.flag()?;
+                    if temporal[plane] {
+                        let index = r.f(ceil_log2(inter.num_refs() as u32))? as usize;
+                        let slot = inter.ref_frame_idx.get(index);
+                        let slot = *slot.ok_or(Error::Invalid("rst_ref_pic_idx"))?;
+                        let lr = &cx.slot(slot.into())?.header.lr;
+                        let own = plane == 0 || !lr[plane].frame_filters.is_empty();
+                        filters = lr[if own { plane } else { 3 - plane }].frame_filters.clone();
+                        if filters.is_empty() {
+                            return Err(Error::Invalid("rst_ref_pic_idx"));
+                        }
+                    }
+                }
                 if plane == 0 {
-                    let index = r.f(3)? as usize;
-                    classes = [1, 2, 3, 4, 6, 8, 12, 16][index];
-                    self.num_filter_classes = classes;
+                    let index = if temporal[0] {
+                        let index = CLASSES.iter().position(|&n| n == filters.len());
+                        index.ok_or(Error::Invalid("NumFilterClasses"))?
+                    } else {
+                        r.f(3)? as usize
+                    };
+                    self.num_filter_classes = CLASSES[index];
                     let set = match self.quant.base_q_idx {
                         ..=129 => 0,
                         130..=189 => 1,
@@ -554,7 +714,11 @@ impl FrameHeader {
                     };
                     self.subclass_lookup = Some(&PC_WIENER_SUB_CLASSIFY2[set][index]);
                 }
-                self.lr[plane].frame_filters = vec![[0; WIENER_NS_CHROMA_COEFFS]; classes];
+                if !temporal[plane] {
+                    let classes = if plane == 0 { self.num_filter_classes } else { 1 };
+                    filters = vec![[0; WIENER_NS_CHROMA_COEFFS]; classes];
+                }
+                self.lr[plane].frame_filters = filters;
             }
         }
         let (ss_x, ss_y) = seq.chroma_format.subsampling();
@@ -564,7 +728,7 @@ impl FrameHeader {
                 3
             } else if r.flag()? {
                 1
-            } else if r.flag()? {
+            } else if self.superblock_size == SuperblockSize::Sb256 || r.flag()? {
                 0
             } else if self.superblock_size == SuperblockSize::Sb128 || r.flag()? {
                 2
@@ -575,15 +739,40 @@ impl FrameHeader {
         }
         self.lr[2].unit_size = self.lr[1].unit_size;
         for plane in 0..planes {
-            if !self.lr[plane].frame_filters.is_empty() {
+            if !self.lr[plane].frame_filters.is_empty() && !temporal[plane] {
                 let no_pc_wiener = seq.lr_tools_disable[0] >> 1 & 1 != 0;
-                read_frame_filters(r, plane, no_pc_wiener, &mut self.lr[plane].frame_filters)?;
+                let references = self.reference_filters(cx, plane, no_pc_wiener)?;
+                let filters = &mut self.lr[plane].frame_filters;
+                read_frame_filters(r, plane, no_pc_wiener, &references, filters)?;
             }
         }
         Ok(())
     }
 
-    fn parse_ccso(&mut self, r: &mut BitReader, seq: &SequenceHeader, planes: usize) -> Result<()> {
+    /// The filters of reference frames in the order of search_frame_filters().
+    fn reference_filters(
+        &self,
+        cx: &HeaderContext,
+        plane: usize,
+        no_pc_wiener: bool,
+    ) -> Result<Vec<WienerNs>> {
+        let pc_wiener = if plane > 0 || no_pc_wiener { 0 } else { 16 };
+        let classes = self.lr[plane].frame_filters.len();
+        let max = if no_pc_wiener { 16 } else { 64 } - classes - pc_wiener;
+        let mut filters = Vec::new();
+        for &slot in self.inter.iter().flat_map(|inter| &inter.ref_frame_idx) {
+            let lr = &cx.slot(slot.into())?.header.lr;
+            filters.extend(&lr[plane].frame_filters);
+            if plane > 0 {
+                filters.extend(&lr[3 - plane].frame_filters);
+            }
+        }
+        filters.truncate(max);
+        Ok(filters)
+    }
+
+    fn parse_ccso(&mut self, r: &mut BitReader, cx: &HeaderContext, planes: usize) -> Result<()> {
+        let seq = cx.seq;
         if !seq.enable_ccso {
             return Ok(());
         }
@@ -604,6 +793,9 @@ impl FrameHeader {
             if !r.flag()? {
                 continue;
             }
+            let (params, read) = self.parse_ccso_reuse(r, cx, plane)?;
+            self.ccso[plane] = params;
+            let Some(params) = self.ccso[plane].as_mut().filter(|_| read) else { continue };
             let bo_only = r.flag()?;
             let scale_idx = r.f(2)? as u8;
             let (mut quant_idx, mut ext_filter, mut edge_clf) = (0, 0, 0);
@@ -629,7 +821,8 @@ impl FrameHeader {
                     }
                 }
             }
-            self.ccso[plane] = Some(CcsoPlane {
+            *params = CcsoPlane {
+                reuse_blocks: params.reuse_blocks,
                 bo_only,
                 scale_idx,
                 quant_idx,
@@ -637,7 +830,7 @@ impl FrameHeader {
                 edge_clf,
                 max_band_log2,
                 offsets,
-            });
+            };
         }
         Ok(())
     }
@@ -654,7 +847,7 @@ pub(crate) fn inverse_recenter(r: u32, v: u32) -> u32 {
 }
 
 /// decode_signed_subexp_with_ref(), section 5.18.9.3.
-fn signed_subexp_with_ref(
+pub(crate) fn signed_subexp_with_ref(
     r: &mut BitReader,
     low: i32,
     high: i32,
@@ -705,24 +898,25 @@ fn translated_pc_wiener(m: usize) -> WienerNs {
     })
 }
 
-/// read_wienerns_filter() with readFrameFilters equal to 1 and no reference frames.
+/// read_wienerns_filter() with readFrameFilters equal to 1.
 fn read_frame_filters(
     r: &mut BitReader,
     plane: usize,
     no_pc_wiener: bool,
+    references: &[WienerNs],
     filters: &mut [WienerNs],
 ) -> Result<()> {
     let classes = filters.len();
-    let pc_count = if plane > 0 || no_pc_wiener { 0 } else { 64 - classes };
-    // Reference frames would form a group between these two.
-    let base = [0, classes, classes];
+    let known = classes + references.len();
+    let pc_count = if plane > 0 || no_pc_wiener { 0 } else { 64 - known };
+    let base = [0, classes, known];
     let mut hits = [0usize; 3];
     let mut matches = Vec::new();
     for c in 0..classes {
-        let counts = [c + 1, 0, pc_count];
+        let counts = [c + 1, references.len(), pc_count];
         let ranks = if c == 0 { counts } else { hits };
-        let mut predicted = 0;
-        for i in 1..3 {
+        let mut predicted = usize::from(c == 0 && counts[1] > 2);
+        for i in if predicted == 1 { 3..3 } else { 1..3 } {
             if ranks[i] > ranks[predicted] {
                 predicted = i;
             }
@@ -762,7 +956,8 @@ fn read_frame_filters(
         let mut filter = match matches[c] {
             0 => [0; WIENER_NS_CHROMA_COEFFS],
             m if m < classes => filters[m - 1],
-            m => translated_pc_wiener(m - classes),
+            m if m < known => references[m - classes],
+            m => translated_pc_wiener(m - known),
         };
         if !merged[c] {
             let mut subset = 0;
@@ -793,9 +988,9 @@ fn read_frame_filters(
 
 impl<'a> TileGroup<'a> {
     /// tile_group_obu(). `current` is the header of the frame being decoded, if any.
-    pub fn parse(
+    pub(crate) fn parse(
         obu: &Obu<'a>,
-        seq: &SequenceHeader,
+        cx: &HeaderContext,
         current: Option<&FrameHeader>,
     ) -> Result<Self> {
         if !obu.header.obu_type.is_tile_group() {
@@ -805,11 +1000,11 @@ impl<'a> TileGroup<'a> {
         let first = r.flag()?;
         let mut header = None;
         if first {
-            header = Some(FrameHeader::parse(r, seq, obu.header.obu_type)?);
+            header = Some(Arc::new(FrameHeader::parse(r, cx)?));
         } else if r.flag()? {
             return Err(Error::Unsupported("repeated frame header"));
         }
-        let frame = header.as_ref().or(current).ok_or(Error::Invalid("missing frame header"))?;
+        let frame = header.as_deref().or(current).ok_or(Error::Invalid("missing frame header"))?;
         let count = frame.tiles.count();
         let (mut start, mut end) = (0, count - 1);
         if count > 1 && r.flag()? {

@@ -54,7 +54,11 @@ impl TileParser<'_> {
         }
         let (row, col) = (r >> shift, c >> shift);
         for plane in 0..self.planes {
-            if self.h.ccso[plane].is_some() {
+            if let Some(reused) = &self.cx.ccso_blocks[plane] {
+                let reused = &reused[plane];
+                let used = row < reused.rows && col < reused.cols && reused.at(row, col);
+                self.out.ccso_blocks[plane].set(row, col, used);
+            } else if self.h.ccso[plane].is_some() {
                 let blocks = &mut self.out.ccso_blocks[plane];
                 let left = c >= self.col_start + (1 << shift) && blocks.at(row, col - 1);
                 let used = self.sym.flag(&mut self.cdf.ccso_blk[plane][2 * usize::from(left)]);

@@ -6,9 +6,12 @@
 
 mod bits;
 mod block;
+mod cdfs;
 mod frame;
+mod inter_header;
 mod obu;
 mod sequence;
+mod stream;
 mod symbol;
 pub mod tables;
 mod tile;
@@ -16,11 +19,13 @@ mod tile_data;
 
 pub use bits::BitReader;
 pub use block::*;
+pub use cdfs::Cdfs;
 pub use frame::*;
+pub use inter_header::*;
 pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
 pub use sequence::{ChromaFormat, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize};
+pub use stream::{CodedFrame, Event, StreamParser};
 pub use tile::TileInfo;
-pub use tile_data::parse_tile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

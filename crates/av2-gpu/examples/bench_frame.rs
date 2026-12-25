@@ -2,8 +2,8 @@
 //! result against the CPU decoder: `bench_frame <stream.obu> [runs]`.
 //!
 //! Prints medians in milliseconds; the first run, which allocates, is separate.
-use av2_bitstream::ObuIter;
-use av2_decoder::{Decoder, Stage};
+use av2_bitstream::{Event, ObuIter, StreamParser};
+use av2_decoder::{reconstruct, Stage};
 use av2_gpu::{Context, FramePass, FrameTimes};
 use std::time::{Duration, Instant};
 
@@ -12,11 +12,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args.next().ok_or("usage: bench_frame <stream.obu> [runs]")?;
     let runs = args.next().map_or(Ok(21), |s| s.parse::<usize>())?.max(1);
     let data = std::fs::read(path)?;
-    let mut decoder = Decoder::default();
+    let mut parser = StreamParser::default();
     let mut coded = None;
     let start = Instant::now();
     for obu in ObuIter::new(&data) {
-        coded = decoder.parse(&obu?)?;
+        coded = parser.parse(&obu?)?.into_iter().find_map(|event| match event {
+            Event::Decode(frame) => Some(frame),
+            _ => None,
+        });
         if coded.is_some() {
             break;
         }
@@ -26,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut stages = Vec::new();
     let mut start = Instant::now();
-    let frame = coded.reconstruct(&mut |stage, _| {
+    let frame = reconstruct(&coded, &mut |stage, _| {
         stages.push((stage, start.elapsed()));
         start = Instant::now();
     });

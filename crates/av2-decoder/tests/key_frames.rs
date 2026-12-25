@@ -13,9 +13,8 @@ fn decode(stream: &[u8]) -> Result<u64> {
     let mut decoder = Decoder::default();
     let mut raw = Vec::new();
     for obu in ObuIter::new(stream) {
-        if let Some(coded) = decoder.parse(&obu?)? {
-            let frame = coded.reconstruct(&mut |_, _| ());
-            frame.write_raw(&frame.planes, frame.bit_depth > 8, &mut raw);
+        for frame in decoder.decode(&obu?)? {
+            frame.write_raw(frame.bit_depth > 8, &mut raw);
         }
     }
     Ok(raw.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

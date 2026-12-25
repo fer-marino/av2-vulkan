@@ -11,8 +11,9 @@ mod tx_size;
 use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::SymbolDecoder;
-use crate::tables::cdf::{CoefCdfs, ModeCdfs, DEFAULT_COEF_CDFS, DEFAULT_MODE_CDFS};
-use crate::{ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
+use crate::tables::cdf::{CoefCdfs, ModeCdfs};
+use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tree {
@@ -62,7 +63,20 @@ impl DecodedFlags {
     }
 }
 
+/// What all tiles of a frame have in common.
+pub(crate) struct TileContext {
+    pub seq: Arc<SequenceHeader>,
+    pub header: Arc<FrameHeader>,
+    /// CDFs at the start of each tile.
+    pub cdfs: Cdfs,
+    /// PrevSegmentIds; `None` if all are zero.
+    pub previous_segment_ids: Option<Arc<Grid<u8>>>,
+    /// The ccso_blk values of another frame, for the planes that reuse them.
+    pub ccso_blocks: [Option<Arc<[Grid<bool>; 3]>>; 3],
+}
+
 struct TileParser<'a> {
+    cx: &'a TileContext,
     seq: &'a SequenceHeader,
     h: &'a FrameHeader,
     out: &'a mut ParsedFrame,
@@ -108,37 +122,30 @@ struct TileParser<'a> {
     saved: residual::ChromaResidual,
 }
 
-/// Parses one tile into `out`. `tile` counts in raster order.
-pub fn parse_tile(
-    seq: &SequenceHeader,
-    h: &FrameHeader,
+/// Parses one tile into `out`. `tile` counts in raster order. Returns the CDFs
+/// at the end of the tile.
+pub(crate) fn parse_tile(
+    cx: &TileContext,
     tile: usize,
     data: &[u8],
     out: &mut ParsedFrame,
-) -> Result<()> {
+) -> Result<Cdfs> {
+    let (seq, h) = (&*cx.seq, &*cx.header);
     let [rows, cols] = h.tiles.bounds(tile, h.mi_rows, h.mi_cols);
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
     let sb4 = 1 << h.superblock_size.mi_log2();
     // Blocks can extend past the frame up to the end of the superblock.
     let (padded_rows, padded_cols) = (mi_rows.next_multiple_of(sb4), mi_cols.next_multiple_of(sb4));
     let edge = |n: usize| EdgeContext { level: vec![0; n], dc: vec![0; n] };
-    let mut cdf = Box::new(DEFAULT_MODE_CDFS.clone());
-    if seq.reduced_tx_part_set {
-        cdf.tx_partition_type = cdf.tx_partition_type_reduced;
-    }
-    let coef_set = match h.quant.base_q_idx {
-        ..=90 => 0,
-        91..=140 => 1,
-        141..=190 => 2,
-        _ => 3,
-    };
+    let Cdfs { modes, coefs } = cx.cdfs.clone();
     let mut parser = TileParser {
+        cx,
         seq,
         h,
         out,
         sym: SymbolDecoder::new(data, !h.disable_cdf_update),
-        cdf,
-        coef_cdf: Box::new(DEFAULT_COEF_CDFS[coef_set].clone()),
+        cdf: modes,
+        coef_cdf: coefs,
         planes: if seq.chroma_format == ChromaFormat::Monochrome { 1 } else { 3 },
         ss: seq.chroma_format.subsampling(),
         mi_rows,
@@ -174,7 +181,8 @@ pub fn parse_tile(
         saved: Default::default(),
     };
     parser.decode_tile()?;
-    parser.sym.finish()
+    parser.sym.finish()?;
+    Ok(Cdfs { modes: parser.cdf, coefs: parser.coef_cdf })
 }
 
 impl TileParser<'_> {

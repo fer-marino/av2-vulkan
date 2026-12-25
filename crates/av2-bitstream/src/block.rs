@@ -239,6 +239,13 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
+    /// SegmentIds
+    pub fn segment_ids(&self) -> Grid<u8> {
+        let map = &self.block_map[0];
+        let data = map.data.iter().map(|&i| self.blocks[i as usize].segment_id).collect();
+        Grid { cols: map.cols, rows: map.rows, data }
+    }
+
     pub fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
         let (rows, cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let (ss_x, ss_y) = seq.chroma_format.subsampling();

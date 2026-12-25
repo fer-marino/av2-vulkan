@@ -1,6 +1,5 @@
 //! Streams for the tests, and comparison of planes.
-use av2_bitstream::ObuIter;
-use av2_decoder::{CodedFrame, Decoder};
+use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
 use av2_dsp::plane::Plane;
 use std::path::PathBuf;
 
@@ -20,9 +19,13 @@ pub fn frames() -> Vec<(String, CodedFrame)> {
     for path in streams() {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let data = std::fs::read(&path).unwrap();
-        let mut decoder = Decoder::default();
+        let mut parser = StreamParser::default();
         for obu in ObuIter::new(&data) {
-            frames.extend(decoder.parse(&obu.unwrap()).unwrap().map(|f| (name.clone(), f)));
+            for event in parser.parse(&obu.unwrap()).unwrap() {
+                if let Event::Decode(frame) = event {
+                    frames.push((name.clone(), *frame));
+                }
+            }
         }
     }
     frames

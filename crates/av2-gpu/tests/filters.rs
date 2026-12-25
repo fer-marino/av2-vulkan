@@ -1,7 +1,8 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
+use av2_bitstream::CodedFrame;
 use av2_bitstream::RestorationType;
-use av2_decoder::{CodedFrame, Stage};
+use av2_decoder::{filter, reconstruct, Stage};
 use av2_dsp::{plane::Plane, testing::Rng};
 use av2_gpu::{Context, FilterPass};
 use common::{differences, frames};
@@ -12,7 +13,7 @@ mod common;
 /// stage and plane.
 fn compare(pass: &mut FilterPass, coded: &CodedFrame, input: &[Plane]) -> Vec<String> {
     let mut stages = Vec::new();
-    coded.filter(input.to_vec(), &mut |stage, planes| stages.push((stage, planes.to_vec())));
+    filter(coded, input.to_vec(), &mut |stage, planes| stages.push((stage, planes.to_vec())));
     let mut wrong = Vec::new();
     for (stage, expected) in &stages {
         let mut planes = input.to_vec();
@@ -30,7 +31,7 @@ fn filters_match_the_cpu_decoder() {
     let frames = frames();
     for (name, coded) in &frames {
         let mut input = Vec::new();
-        coded.reconstruct(&mut |stage, planes| {
+        reconstruct(coded, &mut |stage, planes| {
             if stage == Stage::Reconstruction {
                 input = planes.to_vec();
             }
@@ -52,7 +53,7 @@ fn filters_match_on_random_samples() {
     let mut rng = Rng(3);
     for (name, mut coded) in frames() {
         let bit_depth = u32::from(coded.sequence.bit_depth);
-        let planes = coded.reconstruct(&mut |_, _| ()).planes;
+        let planes = reconstruct(&coded, &mut |_, _| ()).planes;
         for contrast in [4, 6, bit_depth] {
             let mut input = planes.clone();
             for plane in &mut input {

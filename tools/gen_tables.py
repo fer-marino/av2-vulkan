@@ -128,6 +128,11 @@ def cdf_struct(name, doc, fields, copies):
     for field, tables in fields.items():
         out += f"    pub {field}: {rust_type(dims(tables[0]), 'u16')},\n"
     out += "}\n"
+    out += (f"\nimpl {name} {{\n    /// Calls `f` with each CDF and the same one of `other`.\n"
+            "    pub(crate) fn zip(&mut self, other: &Self, "
+            "f: &mut impl FnMut(&mut [u16], &[u16])) {\n")
+    out += "".join(f"        self.{field}.zip(&other.{field}, f);\n" for field in fields)
+    out += "    }\n}\n"
     static_name = "DEFAULT_" + re.sub(r"(?<!^)([A-Z])", r"_\1", name).upper()
     out += f"\n#[rustfmt::skip]\npub static {static_name}: "
     out += f"[{name}; {copies}] = [\n" if copies > 1 else f"{name} =\n"
@@ -148,7 +153,7 @@ def cdfs():
             coefs[field] = table
         else:
             modes[field] = [table]
-    return (HEADER
+    return (HEADER + "use crate::cdfs::ZipCdfs;\n\n"
             + "// Each innermost array holds N - 1 cumulative values, the rate and the use count.\n"
             + cdf_struct("ModeCdfs", "Default CDFs that do not depend on base_q_idx.", modes, 1)
             + cdf_struct("CoefCdfs", "Default CDFs selected by init_coeff_cdfs().", coefs, 4))

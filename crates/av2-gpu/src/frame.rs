@@ -6,7 +6,8 @@ use crate::{
     transform::TransformPass,
     Buffer, Context, MemoryUse, PlaneLayout, Result,
 };
-use av2_decoder::{recon::Reconstruction, CodedFrame, Stage};
+use av2_bitstream::CodedFrame;
+use av2_decoder::{recon::Reconstruction, Stage};
 use av2_dsp::plane::Plane;
 use std::{
     sync::Arc,
@@ -67,7 +68,7 @@ impl FramePass {
     pub fn run(&mut self, frame: &CodedFrame, last: Stage) -> Result<Vec<Plane>> {
         let mut times = FrameTimes::default();
         let start = Instant::now();
-        let CodedFrame { sequence: seq, header, parsed } = frame;
+        let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let mut planes: Vec<_> = sizes.into_iter().map(|(w, h)| Plane::new(w, h)).collect();
         let layouts = PlaneLayout::of(&planes);

@@ -1,6 +1,6 @@
 //! Decodes whole frames on the GPU and compares them with the CPU decoder, which
 //! is itself tested against the reference decoder on the same streams.
-use av2_decoder::Stage;
+use av2_decoder::{reconstruct, Stage};
 use av2_gpu::{Context, FramePass};
 use common::{differences, frames};
 
@@ -14,7 +14,7 @@ fn frames_match_the_cpu_decoder() {
     let frames = frames();
     for (name, coded) in &frames {
         let mut stages = Vec::new();
-        coded.reconstruct(&mut |stage, planes| stages.push((stage, planes.to_vec())));
+        reconstruct(coded, &mut |stage, planes| stages.push((stage, planes.to_vec())));
         for (stage, expected) in &stages {
             if matches!(stage, Stage::Reconstruction | Stage::Restoration) {
                 let planes = pass.run(coded, *stage).unwrap();
