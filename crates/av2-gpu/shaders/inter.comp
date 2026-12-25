@@ -225,16 +225,12 @@ int bilinear(int list, ivec2 at, ivec2 mv, ivec4 limits) {
     return round2(8 * ((16 - f.y) * rows[0] + f.y * rows[1]), 11);
 }
 
-// Adds the differences of every second row for an offset, which is `candidate` in units
-// of samples.
-void addSad(int index, ivec2 candidate, ivec2 size, int id) {
-    int count = size.x * (size.y / 2), sum = 0;
-    for (int i = id; i < count; i += 64) {
-        ivec2 at = ivec2(i % size.x, i / size.x * 2) + 2;
-        ivec2 a = at + candidate, b = at - candidate;
-        sum += abs(clip(rough[0][a.y * WIDE + a.x]) - clip(rough[1][b.y * WIDE + b.x]));
-    }
-    ADD(sads[index], sum);
+// The difference of a sample in every second row for an offset, which is `candidate` in
+// units of samples.
+int differenceAt(ivec2 candidate, int width, int sample_) {
+    ivec2 at = ivec2(sample_ % width, sample_ / width * 2) + 2;
+    ivec2 a = at + candidate, b = at - candidate;
+    return abs(clip(rough[0][a.y * WIDE + a.x]) - clip(rough[1][b.y * WIDE + b.x]));
 }
 
 // The search refine mv process, section 7.13.3.6. Sets refinedMvs.
@@ -253,14 +249,24 @@ void search(int id, ivec2 position, ivec2 size, ivec4 limits[2]) {
     if (id < 25) sads[id] = 0;
     barrier();
     ivec2 wide = size + 4;
+    int count = wide.x * (wide.y / 2);
     if (has(ALLOW_CENTER)) {
-        addSad(12, ivec2(0), wide, id);
+        int sum = 0;
+        for (int i = id; i < count; i += 64) sum += differenceAt(ivec2(0), wide.x, i);
+        ADD(sads[12], sum);
         barrier();
         int center = sads[12] >> (bitDepth - 8);
         if (center - (center >> 3) < wide.x * wide.y * 2) return;
     }
-    for (int i = 0; i < 25; i++) {
-        if (i != 12) addSad(i, ivec2(i % 5, i / 5) - 2, wide, id);
+    // The samples of all offsets but the one in the center, one after the other.
+    int sample_ = id;
+    for (int i = 0; i < 24; i++) {
+        int index = i < 12 ? i : i + 1, sum = 0;
+        for (; sample_ < count; sample_ += 64) {
+            sum += differenceAt(ivec2(index % 5, index / 5) - 2, wide.x, sample_);
+        }
+        sample_ -= count;
+        ADD(sads[index], sum);
     }
     barrier();
     if (id == 0) {
