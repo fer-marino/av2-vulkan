@@ -1,0 +1,174 @@
+#version 450
+// Inverse transform and reconstruction, AV2 specification section 7.15.
+//
+// One pipeline per transform size. A workgroup handles one block, or several
+// when blocks have fewer coefficients than the workgroup has invocations.
+// Only core Vulkan 1.1 compute features are used. Samples are packed two per
+// word. Every transform is at least 4 samples wide and 4-aligned, so blocks
+// never share a word.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint LOG2_W = 2;
+layout(constant_id = 1) const uint LOG2_H = 2;
+layout(constant_id = 2) const uint ROW_SHIFT = 7;
+layout(constant_id = 3) const uint COL_SHIFT = 10;
+layout(constant_id = 4) const uint LOSSLESS = 0;
+
+// Coefficients are coded for at most 32 frequencies per dimension.
+// (min and max are not specialization constant expressions.)
+const uint LOG2_CW = LOG2_W > 5u ? 5u : LOG2_W;
+const uint LOG2_CH = LOG2_H > 5u ? 5u : LOG2_H;
+const uint W = 1u << LOG2_CW;
+const uint H = 1u << LOG2_CH;
+const uint N = W * H;
+const uint GROUP = 64;
+const uint BLOCKS = N < GROUP ? GROUP / N : 1u;
+const uint ROUNDS = N > GROUP ? N / GROUP : 1u;
+const bool RECTANGULAR = ((LOG2_W + LOG2_H) & 1u) == 1u;
+
+const uint IDENTITY = 1;
+const uint FDDT = 5;
+
+struct Block {
+    uint coefs;    // first coefficient; W * H of them, row by row
+    uint dst;      // first sample, even
+    uint types;    // row type | column type << 4
+    uint nonzero;  // columns | rows << 16 that can hold non-zero coefficients
+};
+
+layout(std430, binding = 0) readonly buffer Blocks { Block blocks[]; };
+layout(std430, binding = 1) readonly buffer Coefs { int coefs[]; };
+layout(std430, binding = 2) readonly buffer Kernels { int kernels[]; };
+layout(std430, binding = 3) buffer Samples { uint samples[]; };
+
+layout(push_constant) uniform Push {
+    uint first_block;
+    uint block_count;
+    uint stride;  // in samples, even
+    uint bit_depth;
+};
+
+shared int tmp[N * BLOCKS];
+
+int round2(int v, uint shift) {
+    return (v + (1 << shift >> 1)) >> shift;
+}
+
+// Kernels are stored by size (4, 8, 16, 32), then by type. See kernel_table().
+uint kernel_offset(uint type, uint log2_n) {
+    uint slot = type == 0 ? 0 : min(type, 4) - 1;
+    uint base = log2_n == 2 ? 0 : log2_n == 3 ? 64 : log2_n == 4 ? 320 : 1344;
+    return base + (slot << 2 * log2_n);
+}
+
+int identity_scale(uint log2_n) {
+    return log2_n == 2 ? 128 : log2_n == 3 ? 181 : log2_n == 4 ? 256 : 362;
+}
+
+int wht(ivec4 src, uint shift, uint i) {
+    src >>= shift;
+    int a = src.x + src.y;
+    int d = src.z - src.w;
+    int e = (a - d) >> 1;
+    int b = e - src.w;
+    int c = e - src.y;
+    return i == 0 ? a - b : i == 1 ? b : i == 2 ? c : d + c;
+}
+
+int coefficient(uint at) {
+    int c = coefs[at];
+    return RECTANGULAR ? round2(c * 2896, 12) : c;
+}
+
+int row_transform(Block b, uint x, uint y) {
+    uint line = b.coefs + y * W;
+    if (LOSSLESS != 0) {
+        return wht(ivec4(coefs[line], coefs[line + 1], coefs[line + 2], coefs[line + 3]), 3, x);
+    }
+    uint type = b.types & 15u;
+    uint log2_n = LOG2_CW;
+    int sum = 0;
+    if (type == IDENTITY) {
+        sum = coefficient(line + x) * identity_scale(log2_n);
+    } else {
+        uint k = kernel_offset(type, log2_n) + (type == FDDT ? W - 1 - x : x);
+        uint count = b.nonzero & 0xffffu;
+        for (uint j = 0; j < count; j++) {
+            sum += kernels[k + j * W] * coefficient(line + j);
+        }
+    }
+    int limit = 1 << (bit_depth + 7);
+    return clamp(round2(sum, ROW_SHIFT), -limit, limit - 1);
+}
+
+int column_transform(Block b, uint base, uint x, uint y) {
+    uint column = base + x;
+    if (LOSSLESS != 0) {
+        return wht(ivec4(tmp[column], tmp[column + 4], tmp[column + 8], tmp[column + 12]), 0, y);
+    }
+    uint type = b.types >> 4;
+    uint log2_n = LOG2_CH;
+    int sum = 0;
+    if (type == IDENTITY) {
+        sum = tmp[column + y * W] * identity_scale(log2_n);
+    } else {
+        uint k = kernel_offset(type, log2_n) + (type == FDDT ? H - 1 - y : y);
+        uint count = b.nonzero >> 16;
+        for (uint j = 0; j < count; j++) {
+            sum += kernels[k + j * H] * tmp[column + j * W];
+        }
+    }
+    int limit = 1 << bit_depth;
+    return clamp(round2(sum, COL_SHIFT), -limit, limit - 1);
+}
+
+void add_pair(uint at, ivec2 residual) {
+    uint word = samples[at >> 1];
+    ivec2 p = ivec2(word & 0xffffu, word >> 16);
+    uvec2 q = uvec2(clamp(p + residual, ivec2(0), ivec2((1 << bit_depth) - 1)));
+    samples[at >> 1] = q.x | q.y << 16;
+}
+
+void main() {
+    uint first = gl_WorkGroupID.x * BLOCKS;
+
+    for (uint round = 0; round < ROUNDS; round++) {
+        uint item = gl_LocalInvocationID.x + round * GROUP;
+        uint index = first + item / N;
+        if (index < block_count) {
+            Block b = blocks[first_block + index];
+            uint i = item % N;
+            uint y = i / W;
+            tmp[item] = y < b.nonzero >> 16 ? row_transform(b, i % W, y) : 0;
+        }
+    }
+
+    barrier();
+
+    // Each invocation reconstructs pairs of horizontally adjacent samples.
+    // 64-sample dimensions duplicate every residual.
+    uint wide = LOG2_W > 5 ? 1 : 0;
+    uint high = LOG2_H > 5 ? 1 : 0;
+    for (uint round = 0; round < ROUNDS; round++) {
+        uint item = gl_LocalInvocationID.x + round * GROUP;
+        uint index = first + item / N;
+        if (index >= block_count || (item & 1u) != 0) {
+            continue;
+        }
+        Block b = blocks[first_block + index];
+        uint base = item - item % N;
+        uint x = item % W;
+        uint y = item % N / W;
+        ivec2 r = ivec2(column_transform(b, base, x, y), column_transform(b, base, x + 1, y));
+        for (uint copy = 0; copy <= high; copy++) {
+            uint at = b.dst + ((y << high) + copy) * stride + (x << wide);
+            if (wide == 0) {
+                add_pair(at, r);
+            } else {
+                add_pair(at, r.xx);
+                add_pair(at + 2, r.yy);
+            }
+        }
+    }
+}

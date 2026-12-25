@@ -1,0 +1,13 @@
+[package]
+name = "av2-gpu"
+description = "Vulkan compute reconstruction for AV2"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38"
+av2-dsp = { path = "../av2-dsp" }
+
+[lints]
+workspace = true

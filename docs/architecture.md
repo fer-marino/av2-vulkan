@@ -1,0 +1,73 @@
+# Architecture
+
+## Decision
+
+The CPU parses the bitstream. Vulkan compute does the sample work: inverse
+transforms, prediction and the in-loop filters.
+
+## Why parsing stays on the CPU
+
+Each symbol changes the range decoder state, and by default also the
+probabilities used for later symbols (section 8.2.6). Symbols within a tile are
+therefore strictly sequential, and a frame often has only a few tiles. A GPU
+needs thousands of independent work items. A CPU core with a short dependency
+chain is the better fit. Tiles are parsed on separate threads.
+
+This is reasoning from the specification, not a measurement. Profile it once
+whole frames decode.
+
+## Parsing does not wait for the GPU
+
+Two properties of AV2 matter here:
+
+1. The contexts for reading symbols use the modes and reference frames of
+   neighbouring blocks, not their motion vector values or samples (sections 7.11
+   and 8.3). Whole frames can therefore be parsed ahead of reconstruction.
+2. Motion vectors do depend on samples. With `enable_ref_frame_mvs`, refined
+   motion vectors, which are derived from reference samples, are stored with the
+   frame (section 7.22) and become candidates for later frames.
+
+So motion vectors are not derived while parsing. The stages of a frame are:
+
+| Stage | Where | Waits for |
+| --- | --- | --- |
+| 1. Parse symbols into block records and coefficients | CPU, one thread per tile | end-of-frame probabilities of the reference frame |
+| 2. Derive motion vectors | open, see below | refined motion vectors of the reference frames |
+| 3. Predict, inverse transform, reconstruct | GPU | reference samples |
+| 4. Deblock, CDEF, CCSO, loop restoration | GPU | stage 3 |
+
+Stage 2 on the CPU means reading refined vectors back from the GPU for each
+reference frame, which costs a round trip. On the GPU it avoids that, but its
+candidate scan depends on neighbouring blocks. Decide with measurements.
+
+Intra blocks need reconstructed neighbours, so stage 3 runs them as a wavefront.
+Inter blocks can run all at once. Key frames are the hard case for the GPU.
+
+There is no AV2 profile in Vulkan Video at the time of writing, so there is no
+fixed-function path to use instead.
+
+## Portability
+
+The primary target is the Radeon RX 7900 XT (RDNA 3). The baseline is core
+Vulkan 1.1 compute, 64 invocations per workgroup and 32-bit storage. Faster paths
+(8- and 16-bit storage, chosen subgroup sizes, integer dot product) are to be
+detected at run time and must have a fallback.
+
+## Transform stage
+
+- One pipeline per transform size, through specialization constants. Blocks of a
+  size go into one dispatch.
+- Transforms are matrix multiplications, as in the specification. The CPU counts
+  the columns and rows that hold non-zero coefficients, and the shader skips the rest.
+- Samples are 16 bit, packed two per word. Blocks are at least 4 samples wide and
+  aligned, so two blocks never write the same word.
+- `Context::run` waits for the queue and buffers are allocated per call. That is
+  fine for tests, not for playback. Frames in flight need a buffer ring.
+
+## Testing
+
+AVM v1.0.0 is the reference. Each stage has a scalar model checked against AVM,
+and the shader is checked against the model. There are no free official
+conformance streams known to this project, so test streams come from AVM's
+encoder. Software Vulkan drivers show correctness only; never quote their timings
+as GPU performance.

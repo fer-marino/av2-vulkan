@@ -1,0 +1,129 @@
+diff --git a/av2/decoder/obu.c b/av2/decoder/obu.c
+index 97d6740..c0f19a9 100644
+--- a/av2/decoder/obu.c
++++ b/av2/decoder/obu.c
+@@ -12,6 +12,8 @@
+ 
+ #include <assert.h>
+ 
++#include <stdio.h>
++#include <stdlib.h>
+ #include "config/avm_config.h"
+ #include "av2/common/banding_metadata.h"
+ #include "config/avm_scale_rtcd.h"
+@@ -694,6 +696,115 @@ static uint32_t read_sequence_header_obu(AV2Decoder *pbi, int xlayer_id,
+   av2_read_sequence_header(rb, seq_params);
+ 
+   seq_params->film_grain_params_present = avm_rb_read_bit(rb);
++  if (getenv("AV2_DUMP_SEQ")) {
++    fprintf(stderr, "seq_header_id=%d\n", (int)seq_params->seq_header_id);
++    fprintf(stderr, "seq_profile_idc=%d\n", (int)seq_params->seq_profile_idc);
++    fprintf(stderr, "single_picture_header_flag=%d\n", (int)seq_params->single_picture_header_flag);
++    fprintf(stderr, "seq_max_level_idx=%d\n", (int)seq_params->seq_max_level_idx);
++    fprintf(stderr, "seq_tier=%d\n", (int)seq_params->seq_tier);
++    fprintf(stderr, "subsampling_x=%d\n", (int)seq_params->subsampling_x);
++    fprintf(stderr, "subsampling_y=%d\n", (int)seq_params->subsampling_y);
++    fprintf(stderr, "monochrome=%d\n", (int)seq_params->monochrome);
++    fprintf(stderr, "bit_depth=%d\n", (int)seq_params->bit_depth);
++    fprintf(stderr, "seq_lcr_id=%d\n", (int)seq_params->seq_lcr_id);
++    fprintf(stderr, "still_picture=%d\n", (int)seq_params->still_picture);
++    fprintf(stderr, "max_tlayer_id=%d\n", (int)seq_params->max_tlayer_id);
++    fprintf(stderr, "max_mlayer_id=%d\n", (int)seq_params->max_mlayer_id);
++    fprintf(stderr, "seq_max_mlayer_cnt=%d\n", (int)seq_params->seq_max_mlayer_cnt);
++    fprintf(stderr, "monotonic_output_order_flag=%d\n", (int)seq_params->monotonic_output_order_flag);
++    fprintf(stderr, "max_frame_width=%d\n", (int)seq_params->max_frame_width);
++    fprintf(stderr, "max_frame_height=%d\n", (int)seq_params->max_frame_height);
++    fprintf(stderr, "conf_win_left_offset=%d\n", (int)seq_params->conf.conf_win_left_offset);
++    fprintf(stderr, "conf_win_right_offset=%d\n", (int)seq_params->conf.conf_win_right_offset);
++    fprintf(stderr, "conf_win_top_offset=%d\n", (int)seq_params->conf.conf_win_top_offset);
++    fprintf(stderr, "conf_win_bottom_offset=%d\n", (int)seq_params->conf.conf_win_bottom_offset);
++    fprintf(stderr, "decoder_model_info_present_flag=%d\n", (int)seq_params->decoder_model_info_present_flag);
++    fprintf(stderr, "mib_size=%d\n", (int)seq_params->mib_size);
++    fprintf(stderr, "enable_sdp=%d\n", (int)seq_params->enable_sdp);
++    fprintf(stderr, "enable_extended_sdp=%d\n", (int)seq_params->enable_extended_sdp);
++    fprintf(stderr, "enable_ext_partitions=%d\n", (int)seq_params->enable_ext_partitions);
++    fprintf(stderr, "enable_uneven_4way_partitions=%d\n", (int)seq_params->enable_uneven_4way_partitions);
++    fprintf(stderr, "max_pb_aspect_ratio_log2_m1=%d\n", (int)seq_params->max_pb_aspect_ratio_log2_m1);
++    fprintf(stderr, "enable_ext_seg=%d\n", (int)seq_params->enable_ext_seg);
++    fprintf(stderr, "seq_seg_info_present_flag=%d\n", (int)seq_params->seq_seg_info_present_flag);
++    fprintf(stderr, "enable_intra_dip=%d\n", (int)seq_params->enable_intra_dip);
++    fprintf(stderr, "enable_intra_edge_filter=%d\n", (int)seq_params->enable_intra_edge_filter);
++    fprintf(stderr, "enable_mrls=%d\n", (int)seq_params->enable_mrls);
++    fprintf(stderr, "enable_cfl_intra=%d\n", (int)seq_params->enable_cfl_intra);
++    fprintf(stderr, "cfl_ds_filter_index=%d\n", (int)seq_params->cfl_ds_filter_index);
++    fprintf(stderr, "enable_mhccp=%d\n", (int)seq_params->enable_mhccp);
++    fprintf(stderr, "enable_ibp=%d\n", (int)seq_params->enable_ibp);
++    fprintf(stderr, "seq_enabled_motion_modes=%d\n", (int)seq_params->seq_enabled_motion_modes);
++    fprintf(stderr, "seq_frame_motion_modes_present_flag=%d\n", (int)seq_params->seq_frame_motion_modes_present_flag);
++    fprintf(stderr, "enable_six_param_warp_delta=%d\n", (int)seq_params->enable_six_param_warp_delta);
++    fprintf(stderr, "enable_masked_compound=%d\n", (int)seq_params->enable_masked_compound);
++    fprintf(stderr, "enable_ref_frame_mvs=%d\n", (int)seq_params->order_hint_info.enable_ref_frame_mvs);
++    fprintf(stderr, "reduced_ref_frame_mvs_mode=%d\n", (int)seq_params->order_hint_info.reduced_ref_frame_mvs_mode);
++    fprintf(stderr, "order_hint_bits_minus_1=%d\n", (int)seq_params->order_hint_info.order_hint_bits_minus_1);
++    fprintf(stderr, "enable_refmvbank=%d\n", (int)seq_params->enable_refmvbank);
++    fprintf(stderr, "enable_drl_reorder=%d\n", (int)seq_params->enable_drl_reorder);
++    fprintf(stderr, "enable_explicit_ref_frame_map=%d\n", (int)seq_params->enable_explicit_ref_frame_map);
++    fprintf(stderr, "ref_frames=%d\n", (int)seq_params->ref_frames);
++    fprintf(stderr, "number_of_bits_for_lt_frame_id=%d\n", (int)seq_params->number_of_bits_for_lt_frame_id);
++    fprintf(stderr, "def_max_drl_bits=%d\n", (int)seq_params->def_max_drl_bits);
++    fprintf(stderr, "allow_frame_max_drl_bits=%d\n", (int)seq_params->allow_frame_max_drl_bits);
++    fprintf(stderr, "def_max_bvp_drl_bits=%d\n", (int)seq_params->def_max_bvp_drl_bits);
++    fprintf(stderr, "allow_frame_max_bvp_drl_bits=%d\n", (int)seq_params->allow_frame_max_bvp_drl_bits);
++    fprintf(stderr, "num_same_ref_compound=%d\n", (int)seq_params->num_same_ref_compound);
++    fprintf(stderr, "enable_tip=%d\n", (int)seq_params->enable_tip);
++    fprintf(stderr, "enable_tip_hole_fill=%d\n", (int)seq_params->enable_tip_hole_fill);
++    fprintf(stderr, "enable_mv_traj=%d\n", (int)seq_params->enable_mv_traj);
++    fprintf(stderr, "enable_bawp=%d\n", (int)seq_params->enable_bawp);
++    fprintf(stderr, "enable_cwp=%d\n", (int)seq_params->enable_cwp);
++    fprintf(stderr, "enable_imp_msk_bld=%d\n", (int)seq_params->enable_imp_msk_bld);
++    fprintf(stderr, "enable_lf_sub_pu=%d\n", (int)seq_params->enable_lf_sub_pu);
++    fprintf(stderr, "enable_tip_explicit_qp=%d\n", (int)seq_params->enable_tip_explicit_qp);
++    fprintf(stderr, "enable_opfl_refine=%d\n", (int)seq_params->enable_opfl_refine);
++    fprintf(stderr, "enable_refinemv=%d\n", (int)seq_params->enable_refinemv);
++    fprintf(stderr, "enable_tip_refinemv=%d\n", (int)seq_params->enable_tip_refinemv);
++    fprintf(stderr, "enable_bru=%d\n", (int)seq_params->enable_bru);
++    fprintf(stderr, "enable_adaptive_mvd=%d\n", (int)seq_params->enable_adaptive_mvd);
++    fprintf(stderr, "enable_mvd_sign_derive=%d\n", (int)seq_params->enable_mvd_sign_derive);
++    fprintf(stderr, "enable_flex_mvres=%d\n", (int)seq_params->enable_flex_mvres);
++    fprintf(stderr, "enable_global_motion=%d\n", (int)seq_params->enable_global_motion);
++    fprintf(stderr, "enable_short_refresh_frame_flags=%d\n", (int)seq_params->enable_short_refresh_frame_flags);
++    fprintf(stderr, "force_screen_content_tools=%d\n", (int)seq_params->force_screen_content_tools);
++    fprintf(stderr, "force_integer_mv=%d\n", (int)seq_params->force_integer_mv);
++    fprintf(stderr, "enable_fsc=%d\n", (int)seq_params->enable_fsc);
++    fprintf(stderr, "enable_idtx_intra=%d\n", (int)seq_params->enable_idtx_intra);
++    fprintf(stderr, "enable_ist=%d\n", (int)seq_params->enable_ist);
++    fprintf(stderr, "enable_inter_ist=%d\n", (int)seq_params->enable_inter_ist);
++    fprintf(stderr, "enable_chroma_dctonly=%d\n", (int)seq_params->enable_chroma_dctonly);
++    fprintf(stderr, "enable_inter_ddt=%d\n", (int)seq_params->enable_inter_ddt);
++    fprintf(stderr, "reduced_tx_part_set=%d\n", (int)seq_params->reduced_tx_part_set);
++    fprintf(stderr, "enable_cctx=%d\n", (int)seq_params->enable_cctx);
++    fprintf(stderr, "enable_tcq=%d\n", (int)seq_params->enable_tcq);
++    fprintf(stderr, "enable_parity_hiding=%d\n", (int)seq_params->enable_parity_hiding);
++    fprintf(stderr, "enable_avg_cdf=%d\n", (int)seq_params->enable_avg_cdf);
++    fprintf(stderr, "avg_cdf_type=%d\n", (int)seq_params->avg_cdf_type);
++    fprintf(stderr, "separate_uv_delta_q=%d\n", (int)seq_params->separate_uv_delta_q);
++    fprintf(stderr, "equal_ac_dc_q=%d\n", (int)seq_params->equal_ac_dc_q);
++    fprintf(stderr, "base_y_dc_delta_q=%d\n", (int)seq_params->base_y_dc_delta_q);
++    fprintf(stderr, "base_uv_dc_delta_q=%d\n", (int)seq_params->base_uv_dc_delta_q);
++    fprintf(stderr, "base_uv_ac_delta_q=%d\n", (int)seq_params->base_uv_ac_delta_q);
++    fprintf(stderr, "y_dc_delta_q_enabled=%d\n", (int)seq_params->y_dc_delta_q_enabled);
++    fprintf(stderr, "uv_dc_delta_q_enabled=%d\n", (int)seq_params->uv_dc_delta_q_enabled);
++    fprintf(stderr, "uv_ac_delta_q_enabled=%d\n", (int)seq_params->uv_ac_delta_q_enabled);
++    fprintf(stderr, "disable_loopfilters_across_tiles=%d\n", (int)seq_params->disable_loopfilters_across_tiles);
++    fprintf(stderr, "enable_cdef=%d\n", (int)seq_params->enable_cdef);
++    fprintf(stderr, "enable_gdf=%d\n", (int)seq_params->enable_gdf);
++    fprintf(stderr, "gdf_unit_matches_sb_size=%d\n", (int)seq_params->gdf_unit_matches_sb_size);
++    fprintf(stderr, "enable_restoration=%d\n", (int)seq_params->enable_restoration);
++    fprintf(stderr, "lr_tools_disable_mask[0]=%d\n", (int)seq_params->lr_tools_disable_mask[0]);
++    fprintf(stderr, "lr_tools_disable_mask[1]=%d\n", (int)seq_params->lr_tools_disable_mask[1]);
++    fprintf(stderr, "enable_ccso=%d\n", (int)seq_params->enable_ccso);
++    fprintf(stderr, "ccso_unit_matches_sb_size=%d\n", (int)seq_params->ccso_unit_matches_sb_size);
++    fprintf(stderr, "enable_cdef_on_skip_txfm=%d\n", (int)seq_params->enable_cdef_on_skip_txfm);
++    fprintf(stderr, "df_par_bits_minus2=%d\n", (int)seq_params->df_par_bits_minus2);
++    fprintf(stderr, "seq_tile_info_present_flag=%d\n", (int)seq_params->seq_tile_info_present_flag);
++    fprintf(stderr, "film_grain_params_present=%d\n", (int)seq_params->film_grain_params_present);
++    fprintf(stderr, "bits=%d\n", (int)(rb->bit_offset - saved_bit_offset));
++  }
+ 
+   size_t bits_before_ext = rb->bit_offset - saved_bit_offset;
+   seq_params->seq_extension_present_flag = avm_rb_read_bit(rb);

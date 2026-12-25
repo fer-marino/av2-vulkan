@@ -1,0 +1,9 @@
+[package]
+name = "av2-dsp"
+description = "Scalar AV2 reconstruction kernels, the bit-exact model for the GPU shaders"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/av2-bitstream", "crates/av2-dsp", "crates/av2-gpu"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[profile.release]
+debug = 1
