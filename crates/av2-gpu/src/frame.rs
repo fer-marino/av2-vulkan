@@ -11,8 +11,8 @@ use crate::{
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use av2_bitstream::{
-    BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion,
-    REFS_PER_FRAME,
+    derive_motion, BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver,
+    UnrefinedMotion, REFS_PER_FRAME,
 };
 use av2_decoder::{
     plan::{self, BlendStep, InterPlan},
@@ -138,13 +138,21 @@ impl PreparedFrame {
         };
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
+        let has_copies = parsed.blocks.iter().any(|b| b.inter.intrabc.is_some());
+        // An error comes up again when the frame starts.
+        let motion = match (has_copies, &header.inter) {
+            (false, _) => Some(FrameMotion::default()),
+            (true, None) => derive_motion(&frame, |_| None).ok(),
+            (true, Some(_)) => None,
+        };
         let filters = FilterInput::new(&frame, &plan::sub_pus(&frame), &layouts);
         let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
-        let predict = if parsed.blocks.iter().any(|b| b.inter.intrabc.is_some()) {
-            PreparedPredict::NeedsMotion(blocks)
-        } else {
-            let motion = FrameMotion::default();
-            PreparedPredict::Ready(predict_input(context, &frame, &motion, blocks, bands, &layouts))
+        let predict = match motion {
+            Some(motion) => {
+                let input = predict_input(context, &frame, &motion, blocks, bands, &layouts);
+                PreparedPredict::Ready(input)
+            }
+            None => PreparedPredict::NeedsMotion(blocks),
         };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
@@ -457,7 +465,7 @@ impl Submitter<'_, '_> {
         if let Some(blocks) = blocks.take() {
             let input = predict_input(context, frame, motion, blocks, bands, self.layouts);
             predict.prepare(frame, &input, self.layouts, self.shared)?;
-        } else {
+        } else if header.inter.is_some() {
             predict.set_bawps(band, || band_blends(frame, motion, bands, band));
         }
         let mut needed = predict.needed_rows(band);

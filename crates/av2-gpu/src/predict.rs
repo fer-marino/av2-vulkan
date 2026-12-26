@@ -660,6 +660,9 @@ pub(crate) struct PreparedBlocks {
     raw: Vec<i32>,
 }
 
+/// How many threads prepare the blocks of a frame without references.
+const INTRA_THREADS: usize = 4;
+
 impl PreparedBlocks {
     /// Returns also the residuals that need an inverse transform.
     pub fn new(
@@ -673,16 +676,36 @@ impl PreparedBlocks {
             let block = &parsed.blocks[tx.block as usize];
             bands.at(block.mi_row.into())
         };
-        let mut pieces: Vec<Piece> = Vec::new();
+        let mut runs = Vec::new();
         let mut first = 0;
         for run in parsed.tx_blocks.chunk_by(|a, b| a.block == b.block || band_of(a) == band_of(b))
         {
             let band = band_of(&run[0]);
             for txs in run.chunks(Piece::BLOCKS) {
-                pieces.push(Piece::new(&reconstruction, layouts, (band, first), txs));
+                runs.push((band, first, txs));
                 first += txs.len();
             }
         }
+        let prepare = |runs: &[(usize, usize, &[TxBlock])]| -> Vec<Piece> {
+            let new =
+                |&(band, first, txs): &_| Piece::new(&reconstruction, layouts, (band, first), txs);
+            runs.iter().map(new).collect()
+        };
+        // Other frames wait for a frame without references, and it is large.
+        let threads = if header.inter.is_none() { INTRA_THREADS } else { 1 };
+        let mut pieces = std::thread::scope(|scope| {
+            let mut shares = runs.chunks(runs.len().div_ceil(threads).max(1));
+            let own = shares.next().unwrap_or_default();
+            let others: Vec<_> = shares.map(|share| scope.spawn(|| prepare(share))).collect();
+            let mut pieces = prepare(own);
+            for other in others {
+                match other.join() {
+                    Ok(new) => pieces.extend(new),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            pieces
+        });
         let mut transforms = TransformBatch::with_parts(bands.count());
         let mut raw = Vec::new();
         for piece in &mut pieces {

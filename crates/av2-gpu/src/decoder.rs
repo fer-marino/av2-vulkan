@@ -20,7 +20,7 @@ const FRAMES_IN_FLIGHT: usize = 8;
 /// OBUs that wait for the parser.
 const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one.
-const MAX_FRAME_THREADS: usize = 32;
+const MAX_FRAME_THREADS: usize = 48;
 /// Threads that store refined motion vectors. Mostly they wait for the device.
 const SAVE_THREADS: usize = 8;
 
@@ -225,7 +225,7 @@ impl Decoder {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
         let frame_threads = setting("AV2_FRAME_THREADS");
-        let frame_threads = frame_threads.unwrap_or((3 * cores).min(MAX_FRAME_THREADS)).max(1);
+        let frame_threads = frame_threads.unwrap_or((4 * cores).min(MAX_FRAME_THREADS)).max(1);
         // This also limits how many frames wait for a thread.
         let (parts, waiting) = sync_channel::<Result<OutputPart>>(frame_threads);
         let (pictures, output) = channel();
