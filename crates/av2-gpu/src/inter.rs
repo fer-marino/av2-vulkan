@@ -1,6 +1,7 @@
 //! Inter prediction from reference frames.
 use crate::{
     context::{Commands, Point},
+    frame::MISSING_REFERENCE,
     program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Picture, PlaneLayout, Result,
 };
@@ -14,7 +15,6 @@ use av2_dsp::{
 use std::{
     ops::Range,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
 };
 
 /// Mirrors `Part` in shaders/parts.glsl.
@@ -106,30 +106,76 @@ pub(crate) struct Reference {
     planes: [[i32; 4]; 3],
 }
 
-/// The references of a frame in the order of `ref_frame_idx`, as far as it uses them.
+/// The pictures of the references of a frame in the order of `ref_frame_idx`. Those that are
+/// missing have an error only if something uses them.
 #[derive(Default)]
-pub(crate) struct UsedReferences([Option<Arc<Picture>>; REFS_PER_FRAME]);
+pub(crate) struct UsedReferences(pub [Option<Arc<Picture>>; REFS_PER_FRAME]);
 
 impl UsedReferences {
-    /// Adds the references with a bit in `used`. `reference` can wait. Returns how long that
-    /// took.
-    pub fn fetch(
-        &mut self,
-        used: u32,
-        reference: impl Fn(usize) -> Result<Arc<Picture>>,
-    ) -> Result<Duration> {
-        let start = Instant::now();
-        for (i, picture) in self.0.iter_mut().enumerate() {
-            if used >> i & 1 != 0 && picture.is_none() {
-                *picture = Some(reference(i)?);
-            }
-        }
-        Ok(start.elapsed())
+    /// Whether [`UsedReferences::wait`] returns at once.
+    pub fn are_submitted(&self, needed: &NeededRows) -> bool {
+        self.0.iter().zip(needed.0).all(|(picture, rows)| {
+            let submitted = |picture: &Arc<Picture>| picture.progress.is_submitted(rows);
+            rows == 0 || picture.as_ref().is_none_or(submitted)
+        })
     }
 
-    /// When each of them is complete.
-    pub fn ready(&self) -> impl Iterator<Item = Point> + '_ {
-        self.0.iter().flatten().map(|picture| picture.ready)
+    /// Waits until the commands for some luma rows of each reference are submitted. Returns
+    /// when the device completes them.
+    pub fn wait(&self, needed: &NeededRows) -> Result<Vec<Point>> {
+        let used = self.0.iter().zip(needed.0).filter(|&(_, rows)| rows > 0);
+        used.map(|(picture, rows)| match picture {
+            Some(picture) => picture.progress.wait(rows),
+            None => Err(MISSING_REFERENCE.into()),
+        })
+        .collect()
+    }
+}
+
+/// How many luma rows from the top a step needs of each reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NeededRows([usize; REFS_PER_FRAME]);
+
+impl NeededRows {
+    /// More rows than the filters read below a block, and than the motion vectors change by
+    /// the refinement.
+    const MARGIN: i32 = 16;
+
+    /// Adds the rows before `end` and those that filters read after it. Negative references
+    /// are none.
+    pub fn add(&mut self, reference: i32, end: i32) {
+        if let Some(rows) = usize::try_from(reference).ok().and_then(|i| self.0.get_mut(i)) {
+            // The rows above the frame are copies of the first one.
+            *rows = (*rows).max(end.saturating_add(Self::MARGIN).max(1) as usize);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (rows, &other) in self.0.iter_mut().zip(&other.0) {
+            *rows = (*rows).max(other);
+        }
+    }
+
+    /// Adds the rows that a part needs.
+    fn add_part(&mut self, part: &PlannedPart, warps: &[PlannedWarp], scales: &[[i32; 2]]) {
+        let (x, y) = (i32::from(part.x), i32::from(part.y));
+        let (right, bottom) = (x + i32::from(part.w), y + i32::from(part.h));
+        for (list, &reference) in part.refs.iter().enumerate() {
+            let Ok(index) = usize::try_from(reference) else { continue };
+            let mut end = bottom + (part.mvs[list][0] >> 3) + 1;
+            if scales.get(index).is_some_and(|&scale| scale != UNSCALED) {
+                end = i32::MAX;
+            } else if part.flags & WARP[list] != 0 {
+                let params = &warps[part.warp as usize + list].params;
+                // The model is linear, so that a corner is the lowest point. It uses blocks of
+                // 8x8 samples.
+                let (x, y, right, bottom) = (x & !7, y & !7, (right + 7) & !7, (bottom + 7) & !7);
+                let corners = [(x, y), (right, y), (x, bottom), (right, bottom)];
+                let ends = corners.map(|(x, y)| y + (warp_mv_floor(params, y, x)[0] >> 3) + 1);
+                end = end.max(ends.into_iter().max().unwrap_or(end));
+            }
+            self.add(reference.into(), end);
+        }
     }
 }
 
@@ -203,8 +249,7 @@ pub(crate) struct InterInput {
     /// The end of each kind in `parts`
     ends: [usize; Kind::ALL.len()],
     warps: Vec<Warp>,
-    /// A bit for each reference that a part uses.
-    pub used: u32,
+    pub needed: NeededRows,
 }
 
 impl InterInput {
@@ -237,11 +282,11 @@ impl InterInput {
             parts.extend(own.map(|(part, _)| Part::new(part)));
             parts.len()
         });
-        let used = planned.iter().flat_map(|part| part.refs);
-        let used = used.filter_map(|i| usize::try_from(i).ok()).fold(0, |all, i| all | 1 << i);
+        let mut needed = NeededRows::default();
+        planned.iter().for_each(|part| needed.add_part(part, warps, scales));
         let has_warps = planned.iter().any(|part| part.flags & (WARP[0] | WARP[1]) != 0);
         let warps = if has_warps { warps.iter().map(warp).collect() } else { Vec::new() };
-        Self { parts, ends, used, warps }
+        Self { parts, ends, needed, warps }
     }
 }
 

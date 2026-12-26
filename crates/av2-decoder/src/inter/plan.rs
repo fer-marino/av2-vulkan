@@ -148,12 +148,18 @@ pub fn sub_pus(frame: &CodedFrame) -> SubPus {
     predictor.sub_pus
 }
 
-/// The steps of all blocks that follow the prediction of the parts, in decoding order.
-pub fn blends(frame: &CodedFrame, motion: &FrameMotion) -> Vec<BlendStep> {
+/// The steps of some blocks, given by their indices in decoding order, that follow the
+/// prediction of the parts.
+pub fn blends(
+    frame: &CodedFrame,
+    motion: &FrameMotion,
+    blocks: impl Iterator<Item = usize>,
+) -> Vec<BlendStep> {
     let predictor = frame.header.inter.as_ref();
     let predictor = predictor.map(|header| InterPredictor::new(frame, header, motion, &[]));
     let mut steps = Vec::new();
-    for (index, b) in frame.parsed.blocks.iter().enumerate().filter(|(_, b)| b.is_inter) {
+    let blocks = blocks.map(|index| (index, &frame.parsed.blocks[index]));
+    for (index, b) in blocks.filter(|(_, b)| b.is_inter) {
         if b.inter.intrabc.is_some() {
             steps.extend(BlockCopy::of_block(frame, motion, index).map(|copy| BlendStep {
                 block: index as u32,

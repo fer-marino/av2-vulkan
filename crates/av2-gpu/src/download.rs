@@ -78,7 +78,7 @@ impl Downloader {
         let bytes = Buffer::reserve(&mut slot.bytes, context, size, MemoryUse::Readback)?.raw;
         let program = &slot.program;
         program.set_buffers(&[picture.samples.raw, bytes]);
-        let after = Some(picture.ready);
+        let after = Some(picture.progress.end()?);
         slot.submission.submit(context.choose_queue(after), after, |commands| {
             if is_packed {
                 program.bind(commands, 0);

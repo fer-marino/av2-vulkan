@@ -31,16 +31,28 @@ struct Block {
 type Key = (usize, bool);
 
 /// The transform blocks of a frame plane. Blocks must not overlap.
-#[derive(Default)]
 pub struct TransformBatch {
-    blocks: BTreeMap<Key, Vec<Block>>,
+    /// Separate for each part that has its own commands
+    parts: Vec<BTreeMap<Key, Vec<Block>>>,
     coefs: Vec<i32>,
     /// One past the largest (x, y) that a block touches.
     extent: (usize, usize),
     stride: usize,
 }
 
+impl Default for TransformBatch {
+    fn default() -> Self {
+        Self::with_parts(1)
+    }
+}
+
 impl TransformBatch {
+    /// A batch for a frame that is split.
+    pub(crate) fn with_parts(count: usize) -> Self {
+        let parts = vec![BTreeMap::new(); count];
+        Self { parts, coefs: Vec::new(), extent: (0, 0), stride: 0 }
+    }
+
     /// `stride` is the distance between rows of the plane, in samples.
     pub fn new(stride: usize) -> Self {
         assert!(stride.is_multiple_of(2), "rows must start on a word");
@@ -103,16 +115,16 @@ impl TransformBatch {
         for row in coefs.chunks(w).take(rows) {
             self.coefs.extend_from_slice(&row[..columns]);
         }
-        self.blocks.entry((size.index(), lossless)).or_default().push(block);
+        self.parts[0].entry((size.index(), lossless)).or_default().push(block);
     }
 
-    /// Adds the blocks of another batch for the same plane.
-    pub(crate) fn append(&mut self, other: Self) {
+    /// Adds the blocks of another batch for the same plane to a part.
+    pub(crate) fn append(&mut self, part: usize, other: Self) {
         let start = self.coefs.len() as u32;
         self.coefs.extend(other.coefs);
-        for (key, blocks) in other.blocks {
+        for (key, blocks) in other.parts.into_iter().flatten() {
             let moved = blocks.into_iter().map(|b| Block { coefs: b.coefs + start, ..b });
-            self.blocks.entry(key).or_default().extend(moved);
+            self.parts[part].entry(key).or_default().extend(moved);
         }
         let (w, h) = other.extent;
         self.extent = (self.extent.0.max(w), self.extent.1.max(h));
@@ -220,14 +232,14 @@ impl TransformPass {
         self.times
     }
 
-    /// Uploads a batch and creates the pipelines it needs.
-    pub(crate) fn prepare(&mut self, batch: &TransformBatch) -> Result<()> {
-        for &key in batch.blocks.keys() {
+    /// Uploads a batch for `target` and creates the pipelines it needs.
+    pub(crate) fn prepare(&mut self, batch: &TransformBatch, target: vk::Buffer) -> Result<()> {
+        for &key in batch.parts.iter().flat_map(BTreeMap::keys) {
             self.add_shader(key)?;
         }
         let context = &self.context;
         let start = Instant::now();
-        let count = batch.blocks.values().map(Vec::len).sum();
+        let count = batch.parts.iter().flat_map(BTreeMap::values).map(Vec::len).sum();
         let blocks = Buffer::reserve(&mut self.blocks, context, count, MemoryUse::Upload)?;
         let coefs =
             Buffer::reserve(&mut self.coefs, context, batch.coefs.len(), MemoryUse::Upload)?;
@@ -235,31 +247,29 @@ impl TransformPass {
 
         let start = Instant::now();
         let mut at = 0;
-        for group in batch.blocks.values() {
+        for group in batch.parts.iter().flat_map(BTreeMap::values) {
             blocks.write(at, group);
             at += group.len();
         }
         coefs.write(0, &batch.coefs);
+        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
         self.times.upload = start.elapsed();
         Ok(())
     }
 
-    /// Records the transforms of a prepared batch into `target`.
+    /// Records the transforms of a part of the prepared batch.
     pub(crate) fn record(
         &self,
         commands: Commands,
         batch: &TransformBatch,
+        part: usize,
         bit_depth: u32,
-        target: vk::Buffer,
     ) {
         assert!(matches!(bit_depth, 8 | 10));
-        let (Some(blocks), Some(coefs)) = (&self.blocks, &self.coefs) else {
-            panic!("prepare() comes first");
-        };
-        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
         let max_groups = self.context.limits.max_compute_work_group_count[0] as usize;
-        let mut first = 0;
-        for (key, blocks) in &batch.blocks {
+        let earlier = batch.parts[..part].iter().flat_map(BTreeMap::values);
+        let mut first = earlier.map(Vec::len).sum::<usize>() as i32;
+        for (key, blocks) in &batch.parts[part] {
             self.program.bind(commands, self.shaders[key]);
             let (w, h) = TxSize::from_index(key.0).unwrap().coded_dims();
             let per_group = (64 / (w * h)).max(1);
@@ -278,25 +288,27 @@ impl TransformPass {
     pub fn run(&mut self, batch: &TransformBatch, bit_depth: u32, plane: &mut [u16]) -> Result<()> {
         // Rows below the last block stay as they are.
         let plane = &mut plane[..batch.extent.1 * batch.stride];
-        if batch.blocks.is_empty() {
+        if batch.parts.iter().all(BTreeMap::is_empty) {
             return Ok(());
         }
-        self.prepare(batch)?;
         let context = self.context.clone();
-        let mut times = self.times;
         let start = Instant::now();
         let samples = Buffer::reserve(&mut self.samples, &context, plane.len(), MemoryUse::Upload)?;
         let target = samples.raw;
         let result =
             Buffer::reserve(&mut self.result, &context, plane.len(), MemoryUse::Readback)?.raw;
-        times.allocate += start.elapsed();
+        let allocated = start.elapsed();
         let start = Instant::now();
         samples.write(0, plane);
-        times.upload += start.elapsed();
+        let uploaded = start.elapsed();
+        self.prepare(batch, target)?;
+        let mut times = self.times;
+        times.allocate += allocated;
+        times.upload += uploaded;
 
         let (submit, gpu) = context.run(None, |commands| {
             context.write_timestamp(commands, 0);
-            self.record(commands, batch, bit_depth, target);
+            self.record(commands, batch, 0, bit_depth);
             context.write_timestamp(commands, 1);
             context.copy_buffer(commands, target, result, size_of_val(plane) as u64);
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);

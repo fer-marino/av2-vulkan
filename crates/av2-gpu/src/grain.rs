@@ -132,7 +132,7 @@ impl GrainPass {
         };
         let program = &slot.program;
         program.set_buffers(&[picture.samples.raw, samples.raw, tables.raw]);
-        let after = Some(picture.ready);
+        let after = Some(picture.progress.end()?);
         let ready = slot.submission.submit(context.choose_queue(after), after, |commands| {
             program.bind(commands, 0);
             for plane in &planes {

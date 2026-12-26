@@ -1,6 +1,8 @@
 //! Prediction from neighboring blocks, and the sum with the residuals.
 use crate::{
+    bands::Bands,
     context::{barrier, Commands, SHADER_ACCESS},
+    inter::NeededRows,
     program::{shader, Program},
     transform::TransformBatch,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
@@ -197,6 +199,8 @@ struct Writers {
     /// same samples as others.
     ends: Vec<(u16, u16)>,
     ss: (u32, u32),
+    /// The number of blocks in earlier bands. Those are always complete.
+    earlier: u32,
 }
 
 /// Finds the blocks that each block reads. Its level is one more than the highest
@@ -230,14 +234,14 @@ impl Writers {
             stride: std::array::from_fn(|i| size(i).0),
             ends: Vec::new(),
             ss,
+            earlier: 0,
         }
     }
 
-    /// Adds the blocks before the block `limit` that wrote a rectangle of units to those
-    /// in `list` from `start` on.
+    /// Adds the blocks that wrote a rectangle of units to those in `list` from `start` on.
     fn find(
         &self,
-        (list, start, limit): (&mut Vec<u32>, usize, u32),
+        (list, start): (&mut Vec<u32>, usize),
         plane: usize,
         (x, y): (usize, usize),
         (w, h): (usize, usize),
@@ -255,8 +259,11 @@ impl Writers {
                     self.ends.get(block).map_or((0, 0), |&(x, y)| (x.into(), y.into()));
                 column = right.max(column + 1);
                 next_row = next_row.min(below);
-                if writer != 0 && writer <= limit && !list[start..].contains(&(writer - 1)) {
-                    list.push(writer - 1);
+                if writer > self.earlier {
+                    let writer = writer - self.earlier - 1;
+                    if !list[start..].contains(&writer) {
+                        list.push(writer);
+                    }
                 }
             }
             row = next_row.clamp(row + 1, y + h);
@@ -267,7 +274,7 @@ impl Writers {
     /// For steps that use luma, also those in the luma block at the same position.
     fn find_around(
         &self,
-        (list, start, limit): (&mut Vec<u32>, usize, u32),
+        (list, start): (&mut Vec<u32>, usize),
         plane: usize,
         site: &Site,
         uses_luma: bool,
@@ -276,7 +283,7 @@ impl Writers {
         let (right, below) = (site.above_right / 4, site.below_left / 4);
         let (above, left) = (usize::from(site.have_above), usize::from(site.have_left));
         let mut find = |plane: usize, at, size| {
-            self.find((&mut *list, start, limit), plane, at, size);
+            self.find((&mut *list, start), plane, at, size);
         };
         // The row above with both corners, then the column to the left.
         find(plane, (x - left, y - above), (left + w + right, above));
@@ -292,11 +299,11 @@ impl Writers {
         }
     }
 
-    /// Notes that the block with this index writes a rectangle of samples.
+    /// Notes that the block with this index in its band writes a rectangle of samples.
     fn write(&mut self, index: u32, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
         for row in y / 4..(y + h) / 4 {
             let start = row * self.stride[plane] + x / 4;
-            self.units[plane][start..start + w / 4].fill(index + 1);
+            self.units[plane][start..start + w / 4].fill(self.earlier + index + 1);
         }
     }
 }
@@ -316,7 +323,7 @@ impl Dependencies {
     /// Lets the next blocks read around a block, see [`Writers::find_around`].
     fn read_around(&mut self, plane: usize, site: &Site, uses_luma: bool) {
         self.around.clear();
-        self.writers.find_around((&mut self.around, 0, u32::MAX), plane, site, uses_luma);
+        self.writers.find_around((&mut self.around, 0), plane, site, uses_luma);
     }
 
     /// Lets the next blocks read nothing outside their own area.
@@ -331,7 +338,7 @@ impl Dependencies {
         let [x, right] = [area[0], area[2]].map(|v| unit(v, layout.width));
         let [y, bottom] = [area[1], area[3]].map(|v| unit(v, layout.height));
         let size = (right - x + 1, bottom - y + 1);
-        self.writers.find((&mut self.around, 0, u32::MAX), plane, (x, y), size);
+        self.writers.find((&mut self.around, 0), plane, (x, y), size);
     }
 
     /// Adds a block. It also reads its own area, unless no block wrote there before.
@@ -340,7 +347,7 @@ impl Dependencies {
         self.lists.extend(&self.around);
         if !is_first {
             let units = |(x, y): (usize, usize)| (x / 4, y / 4);
-            let list = (&mut self.lists, start, u32::MAX);
+            let list = (&mut self.lists, start);
             self.writers.find(list, plane, units(at), units(size));
         }
         self.writers.write(self.levels.len() as u32, plane, at, size);
@@ -349,6 +356,14 @@ impl Dependencies {
             self.writers.ends.push((end.0 as u16, end.1 as u16));
         }
         self.end_list(start);
+    }
+
+    /// Forgets all blocks but where they wrote.
+    fn start_band(&mut self) {
+        self.writers.earlier += self.levels.len() as u32;
+        self.levels.clear();
+        self.ends.clear();
+        self.lists.clear();
     }
 
     /// Completes a block whose list starts at `start`.
@@ -379,6 +394,34 @@ struct Blocks {
 }
 
 impl Blocks {
+    /// Adds a transform block.
+    fn push_tx(&mut self, from: &Reconstruction, tx: &TxBlock, block: Block, reads: Reads) {
+        let (site, plane) = (from.site(tx), usize::from(tx.plane));
+        match reads {
+            Reads::Nothing => self.dependencies.read_nothing(),
+            Reads::Plane => self.dependencies.read_around(plane, &site, false),
+            Reads::PlaneAndLuma => self.dependencies.read_around(plane, &site, true),
+        }
+        // Only the steps of inter blocks write to the same samples.
+        let is_first = !from.is_inter(tx);
+        self.dependencies.add(plane, (site.x, site.y), (site.w, site.h), is_first);
+        self.blocks.push(block);
+    }
+
+    /// Takes all blocks out. Later ones do not depend on them.
+    fn finish_band(&mut self, can_wait: bool) -> BandInput {
+        let levels = self.dependencies.level_sizes();
+        let order = self.order(&levels);
+        let (blocks, waits, run_count) = if can_wait {
+            self.runs(&order)
+        } else {
+            (order.iter().map(|&i| self.blocks[i as usize]).collect(), Vec::new(), 0)
+        };
+        self.blocks.clear();
+        self.dependencies.start_band();
+        BandInput { blocks, waits, run_count, bawps: std::mem::take(&mut self.bawps), levels }
+    }
+
     fn push(&mut self, plane: usize, at: (usize, usize), size: (usize, usize), block: Block) {
         self.dependencies.add(plane, at, size, false);
         self.blocks.push(block);
@@ -539,8 +582,11 @@ enum Reads {
     PlaneAndLuma,
 }
 
-/// What some transform blocks need, without their order.
+/// What some transform blocks of a band need, without their order.
 struct Piece {
+    band: usize,
+    /// The position of the first one in [`ParsedFrame::tx_blocks`]
+    first: usize,
     /// `None` if there is nothing to do.
     blocks: Vec<Option<(Block, Reads)>>,
     transforms: TransformBatch,
@@ -552,9 +598,15 @@ impl Piece {
     /// Number of transform blocks in each but the last one.
     const BLOCKS: usize = 512;
 
-    fn new(reconstruction: &Reconstruction, layouts: &[PlaneLayout], txs: &[TxBlock]) -> Self {
+    fn new(
+        reconstruction: &Reconstruction,
+        layouts: &[PlaneLayout],
+        (band, first): (usize, usize),
+        txs: &[TxBlock],
+    ) -> Self {
         let blocks = Vec::with_capacity(txs.len());
-        let mut piece = Self { blocks, transforms: TransformBatch::default(), raw: Vec::new() };
+        let transforms = TransformBatch::default();
+        let mut piece = Self { band, first, blocks, transforms, raw: Vec::new() };
         for tx in txs {
             let block = piece.block(reconstruction, &layouts[usize::from(tx.plane)], tx);
             piece.blocks.push(block);
@@ -610,113 +662,154 @@ pub(crate) struct PreparedBlocks {
 
 impl PreparedBlocks {
     /// Returns also the residuals that need an inverse transform.
-    pub fn new(frame: &CodedFrame, layouts: &[PlaneLayout]) -> (Self, TransformBatch) {
+    pub fn new(
+        frame: &CodedFrame,
+        layouts: &[PlaneLayout],
+        bands: Bands,
+    ) -> (Self, TransformBatch) {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let reconstruction = Reconstruction::new(seq, header, parsed);
-        let mut pieces: Vec<Piece> = parsed
-            .tx_blocks
-            .chunks(Piece::BLOCKS)
-            .map(|txs| Piece::new(&reconstruction, layouts, txs))
-            .collect();
-        let mut transforms = TransformBatch::default();
+        let band_of = |tx: &TxBlock| {
+            let block = &parsed.blocks[tx.block as usize];
+            bands.at(block.mi_row.into())
+        };
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut first = 0;
+        for run in parsed.tx_blocks.chunk_by(|a, b| a.block == b.block || band_of(a) == band_of(b))
+        {
+            let band = band_of(&run[0]);
+            for txs in run.chunks(Piece::BLOCKS) {
+                pieces.push(Piece::new(&reconstruction, layouts, (band, first), txs));
+                first += txs.len();
+            }
+        }
+        let mut transforms = TransformBatch::with_parts(bands.count());
         let mut raw = Vec::new();
         for piece in &mut pieces {
             for (block, _) in piece.blocks.iter_mut().flatten() {
                 block.raw_residual += raw.len() as u32;
             }
             raw.append(&mut piece.raw);
-            transforms.append(std::mem::take(&mut piece.transforms));
+            transforms.append(piece.band, std::mem::take(&mut piece.transforms));
         }
         (Self { pieces, raw }, transforms)
     }
 }
 
-/// The input of the shader for a frame.
-pub(crate) struct PredictInput {
+/// The input of the shader for a band of a frame.
+struct BandInput {
     blocks: Vec<Block>,
     waits: Vec<u32>,
     /// Zero if blocks cannot wait for each other. Then they are sorted by level.
     run_count: usize,
     bawps: Vec<Bawp>,
-    raw: Vec<i32>,
     /// Number of blocks of each level.
     levels: Vec<usize>,
 }
 
+/// The input of the shader for a frame.
+pub(crate) struct PredictInput {
+    bands: Vec<BandInput>,
+    raw: Vec<i32>,
+}
+
 impl PredictInput {
-    /// `blends` are the steps of all inter blocks in decoding order. The references in
-    /// [`Blend::Bawp`] may be missing until [`PredictPass::set_bawps`]. `can_wait` tells
-    /// whether blocks can wait for each other on the device.
+    /// `blends` returns the steps of all inter blocks of a band in decoding order. The
+    /// references in [`Blend::Bawp`] may be missing until [`PredictPass::set_bawps`].
+    /// `can_wait` tells whether blocks can wait for each other on the device.
     pub fn new(
         frame: &CodedFrame,
         prepared: PreparedBlocks,
-        blends: &[BlendStep],
+        bands: Bands,
+        blends: impl Fn(usize) -> Vec<BlendStep>,
         layouts: &[PlaneLayout],
         can_wait: bool,
     ) -> Self {
         let PreparedBlocks { pieces, raw } = prepared;
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let ss = seq.chroma_format.subsampling();
+        let reconstruction = Reconstruction::new(seq, header, parsed);
         let mut blocks = Blocks {
             blocks: Vec::with_capacity(parsed.tx_blocks.len()),
             bawps: Vec::new(),
             dependencies: Dependencies::new(Writers::new(layouts, ss), !frame.has_motion()),
         };
-        let mut blends = blends.iter().peekable();
-        let reconstruction = Reconstruction::new(seq, header, parsed);
-        let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
-        for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
-            while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+        let bands = (0..bands.count()).map(|band| {
+            let blends = blends(band);
+            let mut blends = blends.iter().peekable();
+            for piece in pieces.iter().filter(|piece| piece.band == band) {
+                let txs = &parsed.tx_blocks[piece.first..];
+                for (tx, prepared) in txs.iter().zip(&piece.blocks) {
+                    while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
+                        blocks.push_blend(step, &layouts[usize::from(step.plane)]);
+                    }
+                    let Some((block, reads)) = prepared else { continue };
+                    blocks.push_tx(&reconstruction, tx, *block, *reads);
+                }
+            }
+            for step in blends {
                 blocks.push_blend(step, &layouts[usize::from(step.plane)]);
             }
-            let Some((block, reads)) = prepared else { continue };
-            let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
-            match reads {
-                Reads::Nothing => blocks.dependencies.read_nothing(),
-                Reads::Plane => blocks.dependencies.read_around(plane, &site, false),
-                Reads::PlaneAndLuma => blocks.dependencies.read_around(plane, &site, true),
-            }
-            // Only the steps of inter blocks write to the same samples.
-            let is_first = !reconstruction.is_inter(tx);
-            let (at, size) = ((site.x, site.y), (site.w, site.h));
-            blocks.dependencies.add(plane, at, size, is_first);
-            blocks.blocks.push(*block);
-        }
-        for step in blends {
-            blocks.push_blend(step, &layouts[usize::from(step.plane)]);
-        }
+            blocks.finish_band(can_wait)
+        });
+        let bands = bands.collect();
+        Self { bands, raw }
+    }
+}
 
-        let levels = blocks.dependencies.level_sizes();
-        let bawps = std::mem::take(&mut blocks.bawps);
-        let order = blocks.order(&levels);
-        let (blocks, waits, run_count) = if can_wait {
-            blocks.runs(&order)
-        } else {
-            (order.iter().map(|&i| blocks.blocks[i as usize]).collect(), Vec::new(), 0)
-        };
-        Self { blocks, waits, run_count, bawps, raw, levels }
+/// The luma rows of the references that some block adaptive weights depend on.
+fn needed_rows(bawps: &[Bawp]) -> NeededRows {
+    let mut needed = NeededRows::default();
+    for bawp in bawps {
+        // The site of luma covers that of chroma.
+        needed.add(bawp.reference_index, bawp.reference[0][1] + bawp.size[0][1]);
+    }
+    needed
+}
+
+/// The buffers for a band. Kept between frames, because allocating is slow.
+struct PredictBand {
+    program: Program,
+    blocks: Option<Buffer<Block>>,
+    waits: Option<Buffer<u32>>,
+    progress: Option<Buffer<u32>>,
+    bawps: Option<Buffer<Bawp>>,
+    /// Number of blocks of each level.
+    levels: Vec<usize>,
+    run_count: usize,
+    bawp_count: usize,
+    needed: NeededRows,
+}
+
+impl PredictBand {
+    fn new(context: &Arc<Context>) -> Result<Self> {
+        Ok(Self {
+            program: Program::new(context, 10, PUSH_WORDS * 4, &[shader!("predict")])?,
+            blocks: None,
+            waits: None,
+            progress: None,
+            bawps: None,
+            levels: Vec::new(),
+            run_count: 0,
+            bawp_count: 0,
+            needed: NeededRows::default(),
+        })
     }
 }
 
 /// Predicts all blocks of a frame that need their neighbors, and adds all residuals.
 pub(crate) struct PredictPass {
     context: Arc<Context>,
-    program: Program,
     tables: Buffer<i32>,
-    // Kept between frames, because allocating is slow.
-    blocks: Option<Buffer<Block>>,
-    waits: Option<Buffer<u32>>,
-    progress: Option<Buffer<u32>>,
-    bawps: Option<Buffer<Bawp>>,
     raw_residuals: Option<Buffer<i32>>,
     color_maps: Option<Buffer<u8>>,
-    /// Number of blocks of each level.
-    levels: Vec<usize>,
-    run_count: usize,
-    bawp_count: usize,
-    used: u32,
+    bands: Vec<PredictBand>,
     push: [i32; PUSH_WORDS],
 }
+
+/// The buffers of other passes that the shader needs: samples, residuals, and
+/// [`Reference::table`](crate::inter::Reference::table).
+pub(crate) type SharedBuffers = [vk::Buffer; 3];
 
 impl PredictPass {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
@@ -729,55 +822,74 @@ impl PredictPass {
         }
         Ok(Self {
             context: context.clone(),
-            program: Program::new(context, 10, PUSH_WORDS * 4, &[shader!("predict")])?,
             tables: Buffer::from_slice(context, &table_data())?,
-            blocks: None,
-            waits: None,
-            progress: None,
-            bawps: None,
             raw_residuals: None,
             color_maps: None,
-            levels: Vec::new(),
-            run_count: 0,
-            bawp_count: 0,
-            used: 0,
+            // This also compiles the shader.
+            bands: vec![PredictBand::new(context)?],
             push: [0; PUSH_WORDS],
         })
     }
 
-    /// Uploads the input for a frame, apart from the transforms.
+    /// Uploads the input for a frame, apart from the transforms. The shader reads and writes
+    /// the `shared` buffers.
     pub fn prepare(
         &mut self,
         frame: &CodedFrame,
         input: &PredictInput,
         layouts: &[PlaneLayout],
+        shared: SharedBuffers,
     ) -> Result<()> {
         let CodedFrame { sequence: seq, parsed, .. } = frame;
-        let PredictInput { blocks, waits, run_count, bawps, raw, levels } = input;
-        self.run_count = *run_count;
-        self.bawp_count = bawps.len();
-        let references = bawps.iter().filter_map(|bawp| u32::try_from(bawp.reference_index).ok());
-        self.used = references.fold(0, |used, i| used | 1 << i);
-        self.levels.clone_from(levels);
+        let PredictInput { bands, raw } = input;
         let ss = seq.chroma_format.subsampling();
         let context = &self.context;
         let upload = MemoryUse::Upload;
-        Buffer::reserve(&mut self.blocks, context, blocks.len(), upload)?.write(0, blocks);
-        Buffer::reserve(&mut self.waits, context, waits.len(), upload)?.write(0, waits);
-        Buffer::reserve(&mut self.progress, context, blocks.len() + 1, MemoryUse::Device)?;
-        Buffer::reserve(&mut self.bawps, context, bawps.len(), upload)?.write(0, bawps);
-        Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?.write(0, raw);
+        let raw_residuals = Buffer::reserve(&mut self.raw_residuals, context, raw.len(), upload)?;
+        raw_residuals.write(0, raw);
         // The shader reads whole words.
         let maps = &parsed.color_maps;
         let size = maps.len().next_multiple_of(4);
-        Buffer::reserve(&mut self.color_maps, context, size, upload)?.write(0, maps);
+        let color_maps = Buffer::reserve(&mut self.color_maps, context, size, upload)?;
+        color_maps.write(0, maps);
 
-        self.push[1..6].copy_from_slice(&[
+        while self.bands.len() < bands.len() {
+            self.bands.push(PredictBand::new(context)?);
+        }
+        let [samples, residuals, references] = shared;
+        for (own, input) in self.bands.iter_mut().zip(bands) {
+            let BandInput { blocks, waits, run_count, bawps, levels } = input;
+            (own.run_count, own.bawp_count) = (*run_count, bawps.len());
+            own.levels.clone_from(levels);
+            own.needed = needed_rows(bawps);
+            let progress = blocks.len() + 1;
+            let progress =
+                Buffer::reserve(&mut own.progress, context, progress, MemoryUse::Device)?.raw;
+            let block_buffer = Buffer::reserve(&mut own.blocks, context, blocks.len(), upload)?;
+            block_buffer.write(0, blocks);
+            let wait_buffer = Buffer::reserve(&mut own.waits, context, waits.len(), upload)?;
+            wait_buffer.write(0, waits);
+            let bawp_buffer = Buffer::reserve(&mut own.bawps, context, bawps.len(), upload)?;
+            bawp_buffer.write(0, bawps);
+            own.program.set_buffers(&[
+                block_buffer.raw,
+                samples,
+                residuals,
+                raw_residuals.raw,
+                color_maps.raw,
+                self.tables.raw,
+                bawp_buffer.raw,
+                references,
+                wait_buffer.raw,
+                progress,
+            ]);
+        }
+
+        self.push[1..5].copy_from_slice(&[
             seq.bit_depth.into(),
             ss.0 as i32,
             ss.1 as i32,
             seq.cfl_ds_filter_index.into(),
-            *run_count as i32,
         ]);
         for (values, plane) in self.push[6..].chunks_mut(4).zip(layouts) {
             values.copy_from_slice(&plane.words());
@@ -785,72 +897,49 @@ impl PredictPass {
         Ok(())
     }
 
-    /// Whether [`PredictPass::set_bawps`] must follow before the device starts.
-    pub fn needs_bawps(&self) -> bool {
-        self.bawp_count > 0
+    /// Uploads the parameters of all [`Blend::Bawp`] of a band again, if it has any. `blends`
+    /// are its steps with the motion vectors.
+    pub fn set_bawps(&mut self, band: usize, blends: impl FnOnce() -> Vec<BlendStep>) {
+        let band = &mut self.bands[band];
+        if band.bawp_count == 0 {
+            return;
+        }
+        let bawps: Vec<_> = blends().iter().filter_map(|step| Bawp::of(&step.blend)).collect();
+        assert_eq!(bawps.len(), band.bawp_count, "these are other steps than before");
+        band.bawps.as_mut().expect("prepare() comes first").write(0, &bawps);
+        band.needed = needed_rows(&bawps);
     }
 
-    /// A bit for each reference frame that the shader reads
-    pub fn used_references(&self) -> u32 {
-        self.used
-    }
-
-    /// Uploads the parameters of all [`Blend::Bawp`] again.
-    pub fn set_bawps(&mut self, blends: &[BlendStep]) {
-        let bawps: Vec<_> = blends.iter().filter_map(|step| Bawp::of(&step.blend)).collect();
-        assert_eq!(bawps.len(), self.bawp_count, "these are other steps than before");
-        self.bawps.as_mut().expect("prepare() comes first").write(0, &bawps);
+    /// The luma rows that the shader needs of each reference for a band.
+    pub fn needed_rows(&self, band: usize) -> NeededRows {
+        self.bands[band].needed
     }
 
     /// Length of the longest chain of blocks that depend on each other.
     pub fn level_count(&self) -> usize {
-        self.levels.len()
+        self.bands.iter().map(|band| band.levels.len()).max().unwrap_or(0)
     }
 
-    /// Records the prediction of the prepared frame. `residuals` must be readable
-    /// by shaders; the caller makes `samples` visible to what follows. `references`
-    /// describes the reference frames.
-    pub fn record(
-        &self,
-        commands: Commands,
-        samples: vk::Buffer,
-        residuals: vk::Buffer,
-        references: vk::Buffer,
-    ) {
-        let (Some(blocks), Some(raw), Some(maps), Some(bawps)) =
-            (&self.blocks, &self.raw_residuals, &self.color_maps, &self.bawps)
-        else {
-            panic!("prepare() comes first");
-        };
-        let (Some(waits), Some(progress)) = (&self.waits, &self.progress) else {
-            panic!("prepare() comes first");
-        };
-        let buffers = [
-            blocks.raw,
-            samples,
-            residuals,
-            raw.raw,
-            maps.raw,
-            self.tables.raw,
-            bawps.raw,
-            references,
-            waits.raw,
-            progress.raw,
-        ];
-        self.program.set_buffers(&buffers);
-        self.program.bind(commands, 0);
-        self.program.push(commands, 0, &self.push);
-        if self.run_count > 0 {
+    /// Records the prediction of a band of the prepared frame. The residuals must be readable
+    /// by shaders; the caller makes the samples visible to what follows.
+    pub fn record(&self, commands: Commands, band: usize) {
+        let PredictBand { program, progress, levels, run_count, .. } = &self.bands[band];
+        let Some(progress) = progress else { panic!("prepare() comes first") };
+        let mut push = self.push;
+        push[5] = *run_count as i32;
+        program.bind(commands, 0);
+        program.push(commands, 0, &push);
+        if *run_count > 0 {
             self.context.clear_buffer(commands, progress.raw);
-            self.program.dispatch_range(commands, 0..self.run_count);
+            program.dispatch_range(commands, 0..*run_count);
             return;
         }
         let mut first = 0;
-        for (level, &count) in self.levels.iter().enumerate() {
+        for (level, &count) in levels.iter().enumerate() {
             if level > 0 {
                 barrier(&self.context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
             }
-            self.program.dispatch_range(commands, first..first + count);
+            program.dispatch_range(commands, first..first + count);
             first += count;
         }
     }

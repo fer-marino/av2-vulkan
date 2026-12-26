@@ -1,5 +1,6 @@
 //! The in-loop filters of a frame.
 use crate::{
+    bands::Bands,
     context::{barrier, Commands, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     program::{shader, Program},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
@@ -552,6 +553,34 @@ pub struct FilterTimes {
 
 const BINDINGS: usize = 7;
 
+/// How many luma rows before the end of the reconstructed ones the filters stop. The blocks
+/// of the next band need the last rows without deblocking. A cell of 64 rows is more than
+/// enough for that and for what the next step reads below its own rows.
+const DEBLOCKING_MARGIN: usize = 64;
+const CDEF_MARGIN: usize = DEBLOCKING_MARGIN + 64;
+/// A stripe ends 8 rows before a multiple of 64.
+const RESTORATION_MARGIN: usize = CDEF_MARGIN + 8;
+
+/// Whether a filter of [`Stage::Restoration`] changes a plane.
+fn is_restored(h: &FrameHeader, plane: usize) -> bool {
+    h.lr[plane].restoration_type != RestorationType::None || plane == 0 && h.gdf.is_some()
+}
+
+/// The index of the buffer with the result of [`FilterPass::record`].
+pub(crate) fn result_index(h: &FrameHeader, last: Stage) -> usize {
+    if tip_output(h).is_some() || last < Stage::Cdef {
+        return 0;
+    }
+    1 + usize::from(last >= Stage::Restoration && (0..3).any(|plane| is_restored(h, plane)))
+}
+
+/// The number of luma rows that are final after a band. The deblocking filter of the next one
+/// changes some rows above it.
+pub(crate) fn final_rows(h: &FrameHeader, last: Stage, bands: Bands, band: usize) -> usize {
+    let margins = [DEBLOCKING_MARGIN + 16, CDEF_MARGIN, RESTORATION_MARGIN];
+    bands.rows(band, margins[result_index(h, last)]).end
+}
+
 /// Applies the in-loop filters to reconstructed frames.
 pub struct FilterPass {
     context: Arc<Context>,
@@ -564,6 +593,8 @@ pub struct FilterPass {
     side: Option<Buffer<i32>>,
     /// CurrFrame, CdefFrame and LrFrame.
     samples: [Option<Buffer<u16>>; 3],
+    /// The same, also after `take`
+    raw_samples: [vk::Buffer; 3],
     /// Buffers that can replace those that [`FilterPass::take`] took.
     spare: Vec<Buffer<u16>>,
     result: Option<Buffer<u16>>,
@@ -595,6 +626,7 @@ impl FilterPass {
             units: None,
             side: None,
             samples: [None, None, None],
+            raw_samples: [vk::Buffer::null(); 3],
             spare: Vec::new(),
             result: None,
             layouts: Vec::new(),
@@ -626,11 +658,12 @@ impl FilterPass {
             !frame.sequence.disable_loopfilters_across_tiles || h.tiles.row_starts.len() <= 1;
         let count = self.sample_count();
         let uses = [input_use, MemoryUse::Device, MemoryUse::Device];
-        for (samples, memory_use) in self.samples.iter_mut().zip(uses) {
+        let buffers = self.samples.iter_mut().zip(&mut self.raw_samples);
+        for ((samples, raw), memory_use) in buffers.zip(uses) {
             if samples.is_none() {
                 *samples = self.spare.pop();
             }
-            Buffer::reserve(samples, &self.context, count, memory_use)?;
+            *raw = Buffer::reserve(samples, &self.context, count, memory_use)?.raw;
         }
         Ok(())
     }
@@ -646,7 +679,7 @@ impl FilterPass {
         let buffer = Buffer::reserve(&mut self.side, context, side.len(), upload)?;
         buffer.write(0, side);
         let side = buffer.raw;
-        let [a, b, c] = [0, 1, 2].map(|i| self.samples(i));
+        let [a, b, c] = self.raw_samples;
         self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, self.tables.raw]);
         Ok(())
     }
@@ -655,16 +688,12 @@ impl FilterPass {
         self.layouts.last().map_or(0, |plane| plane.offset + plane.len)
     }
 
-    fn samples(&self, i: usize) -> vk::Buffer {
-        self.samples[i].as_ref().expect("reserve() comes first").raw
-    }
-
     /// The buffer for the reconstructed samples of the prepared frame.
     pub(crate) fn input(&self) -> vk::Buffer {
-        self.samples(0)
+        self.raw_samples[0]
     }
 
-    /// Takes the buffer with the result out, whose index `record` returned.
+    /// Takes the buffer out that will have the result, whose index is [`result_index`].
     pub(crate) fn take(&mut self, result: usize) -> Buffer<u16> {
         self.samples[result].take().expect("reserve() comes first")
     }
@@ -674,28 +703,57 @@ impl FilterPass {
         self.spare.push(buffer);
     }
 
-    /// Records the filters up to the stage `last` for the prepared frame, and four
-    /// timestamps from index `timestamp` on. Returns the index of the buffer with the
-    /// result.
+    /// Records the filters up to the stage `last` for a band of the prepared frame, whose
+    /// blocks and those above it are reconstructed, and four timestamps from index
+    /// `timestamp` on.
+    ///
+    /// Each step leaves out some rows at the end of the band, because it needs rows below
+    /// that are not complete yet. The next band makes up for that.
     pub(crate) fn record(
         &self,
         commands: Commands,
         h: &FrameHeader,
         last: Stage,
-        timestamp: u32,
-    ) -> usize {
+        (bands, band): (Bands, usize),
+        timestamp: Option<u32>,
+    ) {
         let context = &self.context;
         let layouts = &self.layouts;
-        let [a, b, c] = [0, 1, 2].map(|i| self.samples(i));
-        let size = self.sample_count() as u64 * 2;
+        let [a, b, c] = self.raw_samples;
         let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
         let wait = || barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
-        let dispatch = |stage: usize, push: [usize; 2], (w, h): (usize, usize)| {
-            self.program.bind(commands, stage);
-            self.program.push(commands, 0, &push.map(|v| v as i32));
-            self.program.dispatch(commands, (w.div_ceil(8), h.div_ceil(8)));
+        let write_timestamp = |index: u32| {
+            if let Some(first) = timestamp {
+                context.write_timestamp(commands, first + index);
+            }
         };
+        let ss_y = |plane: usize| usize::from(layouts[0].height > layouts[plane].height);
+        // `size` is that of the whole frame in invocations, and a workgroup handles `height`
+        // luma rows.
+        let dispatch =
+            |stage: usize, push: [usize; 2], size: (usize, usize), height: usize, margin| {
+                let rows = bands.rows(band, margin);
+                let row = |luma: usize| (luma / height).min(size.1.div_ceil(8));
+                self.program.bind(commands, stage);
+                self.program.push(commands, 0, &push.map(|v| v as i32));
+                self.program.dispatch_rows(
+                    commands,
+                    size.0.div_ceil(8),
+                    row(rows.start)..row(rows.end),
+                );
+            };
         let units = |plane: usize| (layouts[plane].width / 4, layouts[plane].height / 4);
+        let copy = |from: vk::Buffer, to: vk::Buffer, margin: usize| {
+            let rows = bands.rows(band, margin);
+            let ranges = layouts.iter().enumerate().map(|(i, plane)| {
+                // The last band also copies what comes after the last row.
+                let at = |luma: usize| ((luma >> ss_y(i)) * plane.stride).min(plane.len);
+                let end = if rows.end == usize::MAX { plane.len } else { at(rows.end) };
+                let bytes = |sample: usize| (plane.offset + sample) as u64 * 2;
+                bytes(at(rows.start))..bytes(end)
+            });
+            context.copy_ranges(commands, from, to, ranges);
+        };
 
         let tip = tip_output(h);
         let deblock = tip.map_or(h.deblock[0] || h.deblock[1], |tip| tip.deblock);
@@ -703,52 +761,53 @@ impl FilterPass {
             for pass in 0..2 {
                 for plane in 0..layouts.len() {
                     if tip.is_some() || h.deblock[if plane == 0 { pass } else { plane + 1 }] {
-                        dispatch(DEBLOCKING, [plane, pass], units(plane));
+                        let height = 32 << ss_y(plane);
+                        dispatch(
+                            DEBLOCKING,
+                            [plane, pass],
+                            units(plane),
+                            height,
+                            DEBLOCKING_MARGIN,
+                        );
                     }
                 }
                 wait();
             }
         }
-        context.write_timestamp(commands, timestamp);
+        write_timestamp(0);
 
-        // Such frames have no other filters.
-        let last = if tip.is_some() { Stage::Deblocking } else { last };
-        let mut current = 0;
-        if last >= Stage::Cdef {
-            context.copy_buffer(commands, a, b, size);
-            current = 1;
+        let result = result_index(h, last);
+        if result >= 1 {
+            copy(a, b, CDEF_MARGIN);
             if h.cdef.is_some() {
                 let blocks = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
-                dispatch(CDEF, [layouts.len(), 0], blocks);
+                dispatch(CDEF, [layouts.len(), 0], blocks, 64, CDEF_MARGIN);
                 wait();
             }
         }
-        context.write_timestamp(commands, timestamp + 1);
+        write_timestamp(1);
 
-        if last >= Stage::Ccso {
+        if result >= 1 && last >= Stage::Ccso {
             for plane in (0..layouts.len()).filter(|&plane| h.ccso[plane].is_some()) {
-                dispatch(CCSO, [plane, 0], units(plane));
+                let height = 32 << ss_y(plane);
+                dispatch(CCSO, [plane, 0], units(plane), height, CDEF_MARGIN);
             }
         }
-        context.write_timestamp(commands, timestamp + 2);
+        write_timestamp(2);
 
-        let active = |&plane: &usize| {
-            h.lr[plane].restoration_type != RestorationType::None || plane == 0 && h.gdf.is_some()
-        };
-        if last >= Stage::Restoration && (0..layouts.len()).any(|plane| active(&plane)) {
-            context.copy_buffer(commands, b, c, size);
-            current = 2;
-            for plane in (0..layouts.len()).filter(active) {
+        if result == 2 {
+            copy(b, c, RESTORATION_MARGIN);
+            for plane in (0..layouts.len()).filter(|&plane| is_restored(h, plane)) {
                 let constants =
                     [plane > 0, plane == 0 && h.gdf.is_some(), self.same_region].map(u32::from);
                 let shader = RESTORATION_CONSTANTS.iter().position(|&c| c == constants);
                 let shader = RESTORATION + shader.expect("chroma has no GDF");
-                // The workgroups start two units above the frame.
-                dispatch(shader, [plane, 0], (mi_cols, mi_rows + 2));
+                // The workgroups start two units above the frame, so those of a band end
+                // where the rows of `copy` do.
+                dispatch(shader, [plane, 0], (mi_cols, mi_rows + 2), 32, CDEF_MARGIN);
             }
         }
-        context.write_timestamp(commands, timestamp + 3);
-        current
+        write_timestamp(3);
     }
 
     /// Filters the reconstructed `planes` in place up to and including the stage
@@ -780,8 +839,9 @@ impl FilterPass {
 
         (times.submit, times.gpu) = context.run(None, |commands| {
             context.write_timestamp(commands, 0);
-            let current = self.record(commands, &frame.header, last, 1);
-            let current = self.samples(current);
+            let bands = Bands::whole(frame);
+            self.record(commands, &frame.header, last, (bands, 0), Some(1));
+            let current = self.raw_samples[result_index(&frame.header, last)];
             context.copy_buffer(commands, current, result, count as u64 * 2);
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
             context.write_timestamp(commands, 5);

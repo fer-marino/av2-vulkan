@@ -99,7 +99,10 @@ impl Pipelines {
             .module(module)
             .name(c"main")
             .specialization_info(&specialization);
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout)
+            .flags(vk::PipelineCreateFlags::DISPATCH_BASE)];
         let cache = vk::PipelineCache::null();
         let created = unsafe { device.create_compute_pipelines(cache, &info, None) };
         unsafe { device.destroy_shader_module(module, None) };
@@ -229,6 +232,17 @@ impl Program {
             self.push(commands, 0, &[first as i32]);
             self.dispatch(commands, (groups, 1));
             first += groups;
+        }
+    }
+
+    /// Runs the workgroups in some of the rows that [`Program::dispatch`] would run.
+    pub fn dispatch_rows(&self, commands: Commands, columns: usize, rows: Range<usize>) {
+        let (first, count) = (rows.start as u32, rows.len() as u32);
+        if count > 0 {
+            let device = &self.context.device;
+            unsafe {
+                device.cmd_dispatch_base(commands.raw, 0, first, 0, columns as u32, count, 1)
+            };
         }
     }
 

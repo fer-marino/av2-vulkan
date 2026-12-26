@@ -1,5 +1,5 @@
 use crate::{
-    frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions, MISSING_REFERENCE},
+    frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions},
     trace::Trace,
     Context, Error, FrameTimes, GrainPass, Picture, Result,
 };
@@ -40,7 +40,7 @@ struct PictureState {
 }
 
 impl PendingPicture {
-    /// Waits until the frame is submitted.
+    /// Waits until the work on the frame has started.
     fn wait(&self) -> Option<&Arc<Picture>> {
         self.0.picture.wait().as_ref()
     }
@@ -48,7 +48,9 @@ impl PendingPicture {
     /// Like `wait`, but for the one who reports the error.
     fn result(&self) -> Result<Arc<Picture>> {
         let error = || lock(&self.0.error).take().unwrap_or(Error::Stopped);
-        self.wait().cloned().ok_or_else(error)
+        let picture = self.wait().ok_or_else(error)?;
+        picture.progress.end().map_err(|_| error())?;
+        Ok(picture.clone())
     }
 }
 
@@ -65,7 +67,9 @@ impl Drop for Job {
     fn drop(&mut self) {
         // The other threads must not wait for ever after an error. This has no effect after a
         // success.
-        let _ = self.picture.0.picture.set(None);
+        if let Some(picture) = self.picture.0.picture.get_or_init(|| None) {
+            picture.progress.fail();
+        }
     }
 }
 
@@ -143,31 +147,31 @@ impl Workshop {
             let next = lock(&self.jobs).recv();
             let Ok(mut job) = next else { return };
             match self.decode(&mut job, saver) {
-                Ok(picture) => drop(job.picture.0.picture.set(Some(picture))),
+                Ok(()) => {}
                 Err(error) => *lock(&job.picture.0.error) = Some(error),
             }
         }
     }
 
-    fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<Arc<Picture>> {
+    fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<()> {
         let turn = Turn { workshop: self, number: job.number, is_over: false };
         let task = job.task.take().ok_or(Error::Stopped)?;
         let start = Instant::now();
         let frame = task.run()?;
         let symbols = Instant::now();
         let order = frame.header.order_hint;
-        let frame = PreparedFrame::new(&self.context, frame.into());
+        let frame = PreparedFrame::new(&self.context, frame.into(), Submissions::Split);
         let prepared = Instant::now();
         let mut slot = turn.take_slot();
         let finished = slot.finish();
         let free = Instant::now();
-        let reference = |i: usize| {
-            let picture = job.refs.get(i).and_then(Option::as_ref).and_then(PendingPicture::wait);
-            Ok(picture.ok_or(MISSING_REFERENCE)?.clone())
+        let reference = |i: usize| job.refs.get(i)?.as_ref()?.wait().cloned();
+        let announce = |picture: &Arc<Picture>| {
+            let _ = job.picture.0.picture.set(Some(picture.clone()));
         };
-        let slices = Submissions::Slices;
+        let last = Stage::Restoration;
         let decoded = match &finished {
-            Ok(_) => slot.start(frame, reference, Stage::Restoration, slices, saver, &self.trace),
+            Ok(_) => slot.start(frame, reference, announce, last, saver, &self.trace),
             Err(_) => Err(Error::Stopped),
         };
         {
@@ -188,7 +192,7 @@ impl Workshop {
         lock(&self.slots).free.push_back(slot);
         self.slots_changed.notify_all();
         finished?;
-        Ok(decoded?.picture)
+        decoded.map(drop)
     }
 }
 

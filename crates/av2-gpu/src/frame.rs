@@ -1,26 +1,28 @@
 //! Decoding of whole frames.
 use crate::{
+    bands::{Bands, Progress},
     context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
-    filters::{FilterInput, FilterPass},
-    inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
-    predict::{PredictInput, PredictPass, PreparedBlocks},
-    team::Team,
+    filters::{final_rows, result_index, FilterInput, FilterPass},
+    inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
+    predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
+    team::{Handle, Team},
     trace::Trace,
     transform::{TransformBatch, TransformPass},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
-use ash::vk;
 use av2_bitstream::{
     BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion,
     REFS_PER_FRAME,
 };
 use av2_decoder::{
-    plan::{self, InterPlan},
+    plan::{self, BlendStep, InterPlan},
     recon::Reconstruction,
     Stage,
 };
 use av2_dsp::plane::Plane;
 use std::{
+    collections::BTreeMap,
+    ops::Range,
     sync::{
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
@@ -65,7 +67,7 @@ pub struct Picture {
     pub(crate) samples: Buffer<u16>,
     pub(crate) layouts: Vec<PlaneLayout>,
     /// When the samples are complete.
-    pub(crate) ready: Point,
+    pub(crate) progress: Progress,
     /// The size to show. The planes contain the coded area.
     pub width: u32,
     pub height: u32,
@@ -77,7 +79,8 @@ impl Picture {
     /// A picture of the same format with other samples.
     pub(crate) fn with_samples(&self, samples: Buffer<u16>, ready: Point) -> Self {
         let Self { context, layouts, .. } = self;
-        Self { context: context.clone(), samples, layouts: layouts.clone(), ready, ..*self }
+        let progress = Progress::complete(ready);
+        Self { context: context.clone(), samples, layouts: layouts.clone(), progress, ..*self }
     }
 
     /// Copies the samples to the host.
@@ -85,7 +88,7 @@ impl Picture {
         let count = self.layouts.last().map_or(0, |plane| plane.offset + plane.len);
         let copy = Buffer::<u16>::new(&self.context, count, MemoryUse::Readback)?;
         let context = &self.context;
-        context.run::<0>(Some(self.ready), |commands| {
+        context.run::<0>(Some(self.progress.end()?), |commands| {
             context.copy_buffer(commands, self.samples.raw, copy.raw, count as u64 * 2);
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
@@ -109,6 +112,8 @@ pub struct DecodedFrame {
 /// prepare different frames of a stream.
 pub(crate) struct PreparedFrame {
     frame: Arc<CodedFrame>,
+    submissions: Submissions,
+    bands: Bands,
     layouts: Vec<PlaneLayout>,
     transforms: TransformBatch,
     predict: PreparedPredict,
@@ -124,31 +129,59 @@ enum PreparedPredict {
 }
 
 impl PreparedFrame {
-    pub fn new(context: &Context, frame: Arc<CodedFrame>) -> Self {
+    pub fn new(context: &Context, frame: Arc<CodedFrame>, submissions: Submissions) -> Self {
         let start = Instant::now();
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
+        let bands = match submissions {
+            Submissions::Split => Bands::of(&frame),
+            Submissions::Frame => Bands::whole(&frame),
+        };
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let filters = FilterInput::new(&frame, &plan::sub_pus(&frame), &layouts);
-        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts);
+        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
         let predict = if parsed.blocks.iter().any(|b| b.inter.intrabc.is_some()) {
             PreparedPredict::NeedsMotion(blocks)
         } else {
-            let blends = plan::blends(&frame, &FrameMotion::default());
-            let can_wait = context.runs_all_workgroups;
-            PreparedPredict::Ready(PredictInput::new(&frame, blocks, &blends, &layouts, can_wait))
+            let motion = FrameMotion::default();
+            PreparedPredict::Ready(predict_input(context, &frame, &motion, blocks, bands, &layouts))
         };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
-        Self { frame, layouts, transforms, predict, filters, times }
+        Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
     }
 }
 
-/// How the inter prediction reaches the device.
+/// The steps of the inter blocks in a band.
+fn band_blends(
+    frame: &CodedFrame,
+    motion: &FrameMotion,
+    bands: Bands,
+    band: usize,
+) -> Vec<BlendStep> {
+    let blocks = frame.parsed.blocks.iter().enumerate();
+    let own = blocks.filter(|(_, block)| bands.at(block.mi_row.into()) == band);
+    plan::blends(frame, motion, own.map(|(index, _)| index))
+}
+
+fn predict_input(
+    context: &Context,
+    frame: &CodedFrame,
+    motion: &FrameMotion,
+    blocks: PreparedBlocks,
+    bands: Bands,
+    layouts: &[PlaneLayout],
+) -> PredictInput {
+    let blends = |band| band_blends(frame, motion, bands, band);
+    PredictInput::new(frame, blocks, bands, blends, layouts, context.runs_all_workgroups)
+}
+
+/// How a frame reaches the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Submissions {
-    /// The blocks with refined motion vectors come first, in a submission for each slice, so
-    /// that the next frames get these early.
-    Slices,
+    /// In bands, so that later frames can start as soon as the rows that they need are
+    /// complete. The blocks with refined motion vectors come first, in a submission for each
+    /// slice, so that the next frames get these early.
+    Split,
     /// All in one, for measurements.
     Frame,
 }
@@ -198,6 +231,7 @@ struct Save {
 
 /// The inter prediction of a slice of a frame.
 struct InterTask {
+    slice: usize,
     /// The parts whose refined motion vectors later frames wait for, and what to do with these
     refined: (InterInput, Vec<Save>),
     /// All others. A slice without refined parts can still have something to save.
@@ -272,94 +306,209 @@ impl MotionWorker<'_, '_> {
             let (refined, rest) = (input(&plan.refined), input(&plan.parts));
             let (early, late) = if refined.is_empty() { (vec![], saves) } else { (saves, vec![]) };
             // Unless the thread has stopped after an error, which it returns at the end.
-            let _ = tasks.send(InterTask { refined: (refined, early), rest: (rest, late) });
+            let _ = tasks.send(InterTask { slice, refined: (refined, early), rest: (rest, late) });
             times.prepare += start.elapsed();
         }
         Ok(times)
     }
 }
 
-/// Hands the inter prediction of a frame to the device.
-struct Submitter<'a, F> {
+/// The passes after the inter prediction when their input is uploaded.
+struct UploadedPasses<'a> {
+    transform: &'a TransformPass,
+    predict: &'a mut PredictPass,
+    filters: &'a FilterPass,
+    /// See [`PreparedPredict::NeedsMotion`].
+    blocks: Option<PreparedBlocks>,
+}
+
+type InterPart = (InterInput, Vec<Save>);
+
+/// Hands a frame to the device.
+struct Submitter<'a, 'd> {
     context: &'a Arc<Context>,
     frame: &'a Arc<CodedFrame>,
+    bands: Bands,
     layouts: &'a [PlaneLayout],
-    samples: vk::Buffer,
+    transforms: &'a TransformBatch,
+    last: Stage,
+    shared: SharedBuffers,
+    deriver: &'a MotionDeriver<'d>,
     refined: &'a RefinedMotion,
     saved: &'a Arc<Mutex<Duration>>,
     saver: &'a Sender<SaveTask>,
     trace: &'a Option<Arc<Trace>>,
-    /// Waits for a reference frame.
-    reference: &'a F,
     inter: &'a mut Vec<InterPass>,
-    references: &'a mut UsedReferences,
+    references: &'a UsedReferences,
+    picture: &'a Picture,
     submission: &'a mut Submission,
+    /// The ends of the submissions for refined motion vectors
     points: Vec<Point>,
-    /// That of the last part, if there is one
+    /// That of the bands
     queue: Option<usize>,
-    /// The number of passes in use
+    /// The number of inter passes in use
     passes: usize,
+    /// Waiting for the references
+    waited: Duration,
 }
 
-impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
-    /// `slices` is the number of tasks, unless there is an error.
-    fn run(mut self, tasks: Receiver<InterTask>, slices: usize) -> Result<Self> {
-        let mut last = Vec::with_capacity(slices);
-        while let Ok(first) = tasks.recv() {
-            self.references.fetch(first.refined.0.used, self.reference)?;
-            // More slices may have arrived while this waited. One submission is faster.
-            let tasks = std::iter::once(first).chain(tasks.try_iter());
-            let (refined, rest): (Vec<_>, Vec<_>) =
-                tasks.map(|task| (task.refined, task.rest)).unzip();
-            last.extend(rest);
-            self.submit(refined, false)?;
+impl Submitter<'_, '_> {
+    /// Returns how long this waited for references, and the most levels of a band.
+    fn run(
+        mut self,
+        tasks: Receiver<InterTask>,
+        uploads: Handle<Result<UploadedPasses>>,
+    ) -> Result<(Duration, usize)> {
+        let mut uploads = Some(uploads);
+        let mut passes = None;
+        // What is left of each slice
+        let mut refined: BTreeMap<usize, InterPart> = BTreeMap::new();
+        let mut rest: BTreeMap<usize, InterPart> = BTreeMap::new();
+        let mut band = 0;
+        while band < self.bands.count() {
+            let slices = self.bands.slices(band);
+            let is_known = slices.clone().all(|slice| rest.contains_key(&slice));
+            let mut new: Vec<_> = tasks.try_iter().collect();
+            if new.is_empty() && refined.is_empty() && !is_known {
+                // The channel ends early after an error, which the other threads return.
+                new.push(tasks.recv().map_err(|_| Error::Stopped)?);
+            }
+            if !new.is_empty() {
+                for task in new {
+                    if !task.refined.0.is_empty() {
+                        refined.insert(task.slice, task.refined);
+                    }
+                    rest.insert(task.slice, task.rest);
+                }
+                continue;
+            }
+
+            // Later frames wait for the refined motion vectors. One submission for several
+            // slices is faster.
+            let is_ready = |_: &usize, (input, _): &mut InterPart| {
+                self.references.are_submitted(&input.needed)
+            };
+            let ready: Vec<_> = refined.extract_if(.., is_ready).map(|(_, part)| part).collect();
+            if !ready.is_empty() {
+                self.submit_refined(ready)?;
+                continue;
+            }
+            if let Some((_, (input, _))) = refined.first_key_value() {
+                if !is_known || refined.keys().any(|slice| slices.contains(slice)) {
+                    let start = Instant::now();
+                    self.references.wait(&input.needed)?;
+                    self.waited += start.elapsed();
+                    continue;
+                }
+            }
+            if let Some(uploads) = uploads.take() {
+                passes = Some(uploads.join()??);
+            }
+            let passes = passes.as_mut().ok_or(Error::Stopped)?;
+            let parts = slices.filter_map(|slice| rest.remove(&slice)).collect();
+            self.submit_band(band, passes, parts)?;
+            band += 1;
         }
-        if last.len() == slices {
-            self.submit(last, true)?;
-        }
-        Ok(self)
+        Ok((self.waited, passes.map_or(0, |passes| passes.predict.level_count())))
     }
 
-    fn submit(&mut self, parts: Vec<(InterInput, Vec<Save>)>, is_last: bool) -> Result<()> {
-        let (context, frame, samples) = (self.context, self.frame, self.samples);
+    /// Uploads the input for some parts. Returns which passes predict them.
+    fn prepare(&mut self, parts: &[InterPart]) -> Result<Range<usize>> {
         let first = self.passes;
         for (input, _) in parts.iter().filter(|(input, _)| !input.is_empty()) {
-            self.references.fetch(input.used, self.reference)?;
-            let pass = inter_pass(context, self.inter, self.passes, self.refined)?;
-            pass.prepare(&frame.sequence, &frame.header, input, self.references, self.layouts)?;
+            if self.passes == self.inter.len() {
+                self.inter.push(InterPass::new(self.context, self.refined.clone())?);
+            }
+            let pass = &mut self.inter[self.passes];
+            let CodedFrame { sequence, header, .. } = &**self.frame;
+            pass.prepare(sequence, header, input, self.references, self.layouts)?;
             self.passes += 1;
         }
-        let mut point = Point::default();
-        let passes = &self.inter[first..self.passes];
-        if !passes.is_empty() {
-            let queue = if is_last {
-                context.choose_queue(self.references.ready())
-            } else {
-                Context::URGENT_QUEUE
-            };
-            let after = self.references.ready().chain(self.points.iter().copied());
-            point = self.submission.submit(queue, after, |commands| {
-                if first == 0 {
-                    context.write_timestamp(commands, 0);
-                }
-                // They write different samples.
-                passes.iter().for_each(|pass| pass.record(commands, samples));
-                barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
-                if is_last {
-                    context.write_timestamp(commands, 1);
-                }
-            })?;
-            self.points.push(point);
-            self.queue = is_last.then_some(queue);
+        Ok(first..self.passes)
+    }
+
+    fn submit_refined(&mut self, parts: Vec<InterPart>) -> Result<()> {
+        let passes = self.prepare(&parts)?;
+        let mut needed = NeededRows::default();
+        parts.iter().for_each(|(input, _)| needed.merge(&input.needed));
+        let after = self.references.wait(&needed)?;
+        let (context, inter, samples) = (self.context, &self.inter[passes], self.shared[0]);
+        let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
+            // They write different samples.
+            inter.iter().for_each(|pass| pass.record(commands, samples));
+            barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
+        })?;
+        self.points.push(point);
+        self.save(parts, point);
+        Ok(())
+    }
+
+    /// Submits all of a band but the parts in `submit_refined`.
+    fn submit_band(
+        &mut self,
+        band: usize,
+        passes: &mut UploadedPasses,
+        parts: Vec<InterPart>,
+    ) -> Result<()> {
+        let (context, frame, bands) = (self.context, self.frame, self.bands);
+        let CodedFrame { sequence: seq, header, .. } = &**frame;
+        let UploadedPasses { transform, predict, filters, blocks } = passes;
+        let motion = self.deriver.motion();
+        if let Some(blocks) = blocks.take() {
+            let input = predict_input(context, frame, motion, blocks, bands, self.layouts);
+            predict.prepare(frame, &input, self.layouts, self.shared)?;
+        } else {
+            predict.set_bawps(band, || band_blends(frame, motion, bands, band));
         }
+        let mut needed = predict.needed_rows(band);
+        parts.iter().for_each(|(input, _)| needed.merge(&input.needed));
+        let inter = self.prepare(&parts)?;
+
+        let start = Instant::now();
+        let mut after = self.references.wait(&needed)?;
+        self.waited += start.elapsed();
+        let queue = *self.queue.get_or_insert_with(|| context.choose_queue(after.iter().copied()));
+        after.extend(&self.points);
+        let inter = &self.inter[inter];
+        let (samples, transforms, last) = (self.shared[0], self.transforms, self.last);
+        let is_whole = bands.count() == 1;
+        let point = self.submission.submit(queue, after, |commands| {
+            let write_timestamp = |index| {
+                if is_whole {
+                    context.write_timestamp(commands, index);
+                }
+            };
+            let wait = |to| barrier(&context.device, commands, SHADER_ACCESS, to);
+            write_timestamp(0);
+            inter.iter().for_each(|pass| pass.record(commands, samples));
+            if is_whole {
+                wait(SHADER_ACCESS);
+            }
+            write_timestamp(1);
+            transform.record(commands, transforms, band, seq.bit_depth.into());
+            wait(SHADER_ACCESS);
+            write_timestamp(2);
+            predict.record(commands, band);
+            wait(SHADER_ACCESS);
+            write_timestamp(3);
+            filters.record(commands, header, last, (bands, band), is_whole.then_some(4));
+            wait(HOST_READ);
+        })?;
+        self.picture.progress.push(point);
+        self.save(parts, point);
+        Ok(())
+    }
+
+    /// Lets other threads store motion vectors when the device has refined them.
+    fn save(&self, parts: Vec<InterPart>, submission: Point) {
         let submitted = Instant::now();
         for Save { slice, motion, derived } in parts.into_iter().flat_map(|(_, saves)| saves) {
             let task = SaveTask {
-                context: context.clone(),
-                frame: frame.clone(),
+                context: self.context.clone(),
+                frame: self.frame.clone(),
                 slice,
                 motion,
-                submission: point,
+                submission,
                 refined: self.refined.clone(),
                 time: self.saved.clone(),
                 trace: self.trace.clone().map(|trace| (trace, [derived, submitted])),
@@ -367,7 +516,6 @@ impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
             // If the thread has stopped, the end of the frame tells the others so.
             let _ = self.saver.send(task);
         }
-        Ok(())
     }
 }
 
@@ -377,6 +525,8 @@ struct Pending {
     /// The time to store the refined motion vectors.
     saved: Arc<Mutex<Duration>>,
     submitted: Instant,
+    /// Whether there are timestamps for the whole frame
+    is_whole: bool,
     times: FrameTimes,
 }
 
@@ -409,19 +559,6 @@ impl Drop for Slot {
     }
 }
 
-/// The pass for a submission of a frame.
-fn inter_pass<'a>(
-    context: &Arc<Context>,
-    passes: &'a mut Vec<InterPass>,
-    index: usize,
-    refined: &RefinedMotion,
-) -> Result<&'a mut InterPass> {
-    if index == passes.len() {
-        passes.push(InterPass::new(context, refined.clone())?);
-    }
-    Ok(&mut passes[index])
-}
-
 impl Slot {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         let refined = RefinedMotion::default();
@@ -443,21 +580,23 @@ impl Slot {
         })
     }
 
-    /// Uploads and submits a frame. `reference` waits until a reference, given by its index in
-    /// `ref_frame_idx`, is submitted. Waits also for the motion vectors of earlier frames. If
-    /// the device refines these, other threads must submit the frames in the meantime. The
-    /// slot must not have a pending frame.
+    /// Uploads and submits a frame. `reference` waits until the slot of a reference, given by
+    /// its index in `ref_frame_idx`, has started. `announce` gets the picture as soon as
+    /// other frames can refer to it; if this fails later, the caller must tell its progress.
+    /// Waits also for the submission of rows of the references and for motion vectors of
+    /// earlier frames, so other threads must submit these frames in the meantime, unless they
+    /// are complete. The slot must not have a pending frame.
     pub fn start(
         &mut self,
         frame: PreparedFrame,
-        reference: impl Fn(usize) -> Result<Arc<Picture>> + Sync,
+        reference: impl Fn(usize) -> Option<Arc<Picture>>,
+        announce: impl FnOnce(&Arc<Picture>),
         last: Stage,
-        submissions: Submissions,
         saver: &Sender<SaveTask>,
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let coded = frame.frame.clone();
-        let decoded = self.try_start(frame, reference, last, submissions, saver, trace);
+        let decoded = self.try_start(frame, reference, announce, last, saver, trace);
         if decoded.is_err() {
             coded.abandon_motion();
             // The device can already work on a part of the frame.
@@ -470,18 +609,20 @@ impl Slot {
     fn try_start(
         &mut self,
         prepared: PreparedFrame,
-        reference: impl Fn(usize) -> Result<Arc<Picture>> + Sync,
+        reference: impl Fn(usize) -> Option<Arc<Picture>>,
+        announce: impl FnOnce(&Arc<Picture>),
         last: Stage,
-        submissions: Submissions,
         saver: &Sender<SaveTask>,
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         let PreparedFrame {
             frame,
+            submissions,
+            bands,
             layouts,
             transforms,
-            predict: predict_input,
+            predict: input,
             filters: filter_input,
             times,
         } = prepared;
@@ -502,7 +643,9 @@ impl Slot {
             submission,
             pending,
         } = self;
-        *references = UsedReferences::default();
+        let count = header.inter.as_ref().map_or(0, |inter| inter.num_refs());
+        *references = UsedReferences(std::array::from_fn(|i| reference(i).filter(|_| i < count)));
+        reference_table.write(0, &Reference::table(header, references));
         for picture in std::mem::take(pictures) {
             match Arc::try_unwrap(picture) {
                 Ok(picture) => filters.recycle(picture.samples),
@@ -511,41 +654,61 @@ impl Slot {
         }
         filters.reserve(&frame, &layouts, MemoryUse::Device)?;
         let samples = filters.input();
-        let device = &context.device;
+        let count = layouts.iter().map(|plane| plane.len).sum();
+        let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
+        let shared = [samples, residuals, reference_table.raw];
+        let rows = (0..bands.count()).map(|band| final_rows(header, last, bands, band));
+        let picture = Arc::new(Picture {
+            context: context.clone(),
+            samples: filters.take(result_index(header, last)),
+            layouts: layouts.clone(),
+            progress: Progress::new(rows.collect()),
+            width: header.width,
+            height: header.height,
+            bit_depth: seq.bit_depth,
+            chroma_format: seq.chroma_format,
+        });
+        pictures.push(picture.clone());
+        announce(&picture);
         let pending = pending.insert(Pending {
             frame: frame.clone(),
             saved: Arc::default(),
             submitted: Instant::now(),
+            is_whole: bands.count() == 1,
             times,
         });
         let times = &mut pending.times;
         times.prepare += start.elapsed();
 
-        // Another thread hands the inter prediction to the device, because it has to wait for
-        // the references. The rest does not need them. A third thread uploads the input of
-        // the later steps while this one derives the motion vectors.
+        // Another thread hands the work to the device, because it has to wait for the
+        // references. A third thread uploads the input that does not need motion vectors.
         let (sender, tasks) = channel();
         let saved = pending.saved.clone();
+        let deriver = MotionDeriver::new(&frame);
+        let slices = deriver.motion().slice_count();
+        let threads = if header.inter.is_some() { MOTION_THREADS.min(slices) } else { 1 };
         let submitter = Submitter {
             context,
             frame: &frame,
+            bands,
             layouts: &layouts,
-            samples,
+            transforms: &transforms,
+            last,
+            shared,
+            deriver: &deriver,
             refined,
             saved: &saved,
             saver,
             trace,
-            reference: &reference,
             inter,
             references,
+            picture: &picture,
             submission,
             points: Vec::new(),
             queue: None,
             passes: 0,
+            waited: Duration::ZERO,
         };
-        let deriver = MotionDeriver::new(&frame);
-        let slices = deriver.motion().slice_count();
-        let threads = if header.inter.is_some() { MOTION_THREADS.min(slices) } else { 1 };
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
                 frame: &frame,
@@ -564,20 +727,20 @@ impl Slot {
             workers[slice % threads].slices.push(turn);
         }
         team.scope(|scope| {
-            let submitter = scope.spawn(move || submitter.run(tasks, slices))?;
             let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
             let uploads = scope.spawn(move || {
-                transform.prepare(own_transforms)?;
+                transform.prepare(own_transforms, residuals)?;
                 filters.prepare(&filter_input)?;
-                let blocks = match predict_input {
+                let blocks = match input {
                     PreparedPredict::Ready(input) => {
-                        predict.prepare(own_frame, &input, own_layouts)?;
+                        predict.prepare(own_frame, &input, own_layouts, shared)?;
                         None
                     }
                     PreparedPredict::NeedsMotion(blocks) => Some(blocks),
                 };
-                Ok::<_, Error>((transform, filters, predict, blocks))
+                Ok::<_, Error>(UploadedPasses { transform, predict, filters, blocks })
             })?;
+            let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;
             let first = workers.remove(0);
             let others: Vec<_> = workers
                 .into_iter()
@@ -602,66 +765,11 @@ impl Slot {
             if stopped {
                 return Err(Error::Stopped);
             }
-            let start = Instant::now();
-            let uploads = uploads.join()??;
-            let (transform, filters, predict, blocks) = uploads;
-            if let Some(blocks) = blocks {
-                let blends = plan::blends(&frame, deriver.motion());
-                let can_wait = context.runs_all_workgroups;
-                let input = PredictInput::new(&frame, blocks, &blends, &layouts, can_wait);
-                predict.prepare(&frame, &input, &layouts)?;
-            } else if predict.needs_bawps() {
-                predict.set_bawps(&plan::blends(&frame, deriver.motion()));
-            }
-            let count = layouts.iter().map(|plane| plane.len).sum();
-            let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
-            times.prepare += start.elapsed();
-            times.levels = predict.level_count();
-
-            let start = Instant::now();
-            let submitted = submitter.join()??;
-            let Submitter { references, submission, points, queue, .. } = submitted;
-            references.fetch(predict.used_references(), &reference)?;
-            times.references += start.elapsed();
-            reference_table.write(0, &Reference::table(header, references));
-
-            let mut result = 0;
-            let has_inter = !points.is_empty();
-            let has_rest = queue.is_some();
-            let queue = queue.unwrap_or_else(|| context.choose_queue(references.ready()));
-            let after = references.ready().chain(points);
-            let ready = submission.submit(queue, after, |commands| {
-                if !has_inter {
-                    context.write_timestamp(commands, 0);
-                }
-                if !has_rest {
-                    context.write_timestamp(commands, 1);
-                }
-                // The device may have waited for this submission.
-                context.write_timestamp(commands, 2);
-                transform.record(commands, &transforms, seq.bit_depth.into(), residuals);
-                barrier(device, commands, SHADER_ACCESS, SHADER_ACCESS);
-                context.write_timestamp(commands, 3);
-                predict.record(commands, samples, residuals, reference_table.raw);
-                barrier(device, commands, SHADER_ACCESS, SHADER_ACCESS);
-                context.write_timestamp(commands, 4);
-                result = filters.record(commands, header, last, 5);
-            })?;
-            pending.submitted = Instant::now();
-
-            let picture = Arc::new(Picture {
-                context: context.clone(),
-                samples: filters.take(result),
-                layouts: layouts.clone(),
-                ready,
-                width: header.width,
-                height: header.height,
-                bit_depth: seq.bit_depth,
-                chroma_format: seq.chroma_format,
-            });
-            pictures.push(picture.clone());
-            Ok(DecodedFrame { picture })
-        })
+            (times.references, times.levels) = submitter.join()??;
+            Ok::<_, Error>(())
+        })?;
+        pending.submitted = Instant::now();
+        Ok(DecodedFrame { picture })
     }
 
     /// The times of the pending frame until its submission.
@@ -686,12 +794,9 @@ impl Slot {
         times.save += *pending.saved.lock().unwrap_or_else(|e| e.into_inner());
         self.references = UsedReferences::default();
         times.submit = pending.submitted.elapsed();
-        // Without the time between the submissions for inter prediction and for the rest
-        let deltas = self.submission.timestamp_deltas()?;
-        times.gpu = deltas.map(|[inter, _, rest @ ..]: [_; 8]| {
-            let [transform, intra, deblock, cdef, ccso, restoration] = rest;
-            [inter, transform, intra, deblock, cdef, ccso, restoration]
-        });
+        if pending.is_whole {
+            times.gpu = self.submission.timestamp_deltas()?;
+        }
         Ok(Some(times))
     }
 }
@@ -770,7 +875,7 @@ impl FramePass {
         last: Stage,
     ) -> Result<DecodedFrame> {
         let context = self.slots[self.next].context.clone();
-        let mut frame = PreparedFrame::new(&context, frame.clone());
+        let mut frame = PreparedFrame::new(&context, frame.clone(), Submissions::Frame);
         let start = Instant::now();
         let index = self.next;
         self.next = (index + 1) % self.slots.len();
@@ -779,11 +884,9 @@ impl FramePass {
             self.times = times;
         }
         frame.times.wait += start.elapsed();
-        let reference = |i: usize| {
-            let decoded = refs.get(i).and_then(Option::as_ref).ok_or(MISSING_REFERENCE)?;
-            Ok(decoded.picture.clone())
-        };
-        slot.start(frame, reference, last, Submissions::Frame, self.savers.sender(), &None)
+        let reference = |i: usize| Some(refs.get(i)?.as_ref()?.picture.clone());
+        let saver = self.savers.sender();
+        slot.start(frame, reference, |_| (), last, saver, &None)
     }
 
     /// Waits until all frames are complete.

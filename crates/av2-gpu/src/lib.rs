@@ -3,6 +3,7 @@
 //! Portable by design: requires Vulkan 1.3 and a compute queue, and nothing
 //! vendor specific. The device is chosen by type, or by name with `AV2_GPU`.
 
+mod bands;
 mod block_cache;
 mod context;
 mod decoder;

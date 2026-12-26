@@ -2,6 +2,7 @@ use crate::{program::Pipelines, Result};
 use ash::{ext, vk};
 use std::{
     ffi::c_void,
+    ops::Range,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex, MutexGuard,
@@ -227,9 +228,27 @@ impl Context {
         to: vk::Buffer,
         size: u64,
     ) {
+        self.copy_ranges(commands, from, to, std::iter::once(0..size));
+    }
+
+    /// Like [`Context::copy_buffer`] for some ranges of bytes, which stay where they are.
+    pub(crate) fn copy_ranges(
+        &self,
+        commands: Commands,
+        from: vk::Buffer,
+        to: vk::Buffer,
+        ranges: impl Iterator<Item = Range<u64>>,
+    ) {
+        let ranges = ranges.filter(|range| !range.is_empty()).map(|range| {
+            let copy = vk::BufferCopy::default().src_offset(range.start).dst_offset(range.start);
+            copy.size(range.end - range.start)
+        });
+        let regions: Vec<_> = ranges.collect();
+        if regions.is_empty() {
+            return;
+        }
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
-        let region = [vk::BufferCopy::default().size(size)];
-        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &region) };
+        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
         barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
     }
 
