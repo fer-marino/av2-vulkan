@@ -130,17 +130,17 @@ impl CodedFrame {
         }
     }
 
-    /// Derives the next slice with the motion that the earlier frames share. Waits for those
-    /// that matter. Returns how long that took.
-    pub fn derive_slice<'a>(&'a self, deriver: &mut MotionDeriver<'a>) -> Result<Duration> {
+    /// Computes the motion field of a slice with the motion that the earlier frames share.
+    /// Waits for those that matter. Returns how long that took.
+    pub fn project_motion<'a>(&'a self, deriver: &MotionDeriver<'a>, slice: usize) -> Duration {
         let waited = Cell::new(Duration::ZERO);
-        deriver.derive_slice(|i, slice| {
+        deriver.project(slice, |i| {
             let start = Instant::now();
             let motion = self.reference(i)?.motion.0.get(slice)?.wait().as_ref();
             waited.set(waited.get() + start.elapsed());
             Some(SavedRows { motion: motion?, first: slice * SLICE_ROWS / 2 })
-        })?;
-        Ok(waited.get())
+        });
+        waited.get()
     }
 }
 

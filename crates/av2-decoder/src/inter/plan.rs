@@ -256,7 +256,7 @@ impl InterPlan {
             }
         }
         let (size, own_motion) = (predictor.part_size(unit), unit.tip || unit.refine);
-        let mvs = predictor.motion.blocks[unit.block].mvs;
+        let mvs = predictor.motion.block(unit.block).mvs;
         let parts = if part.flags & STORE != 0 { &mut self.refined } else { &mut self.parts };
         for i in (0..unit.size.1).step_by(size) {
             for j in (0..unit.size.0).step_by(size) {

@@ -33,7 +33,7 @@ impl BlockCopy {
             (false, false) => 0..0,
         };
         let morph = b.inter.intrabc.is_some_and(|intrabc| intrabc.morph);
-        let mv = if planes.is_empty() { [0; 2] } else { motion.blocks[index].mvs[0] };
+        let mv = if planes.is_empty() { [0; 2] } else { motion.block(index).mvs[0] };
         planes.map(move |plane| {
             let luma = plane == 0;
             let (row, col, size) = if luma {

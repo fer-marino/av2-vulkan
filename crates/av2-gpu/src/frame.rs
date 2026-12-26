@@ -10,10 +10,11 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::{
-    ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME,
+    BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion,
+    REFS_PER_FRAME,
 };
 use av2_decoder::{
-    plan::{self, InterPlan, Part},
+    plan::{self, InterPlan},
     recon::Reconstruction,
     Stage,
 };
@@ -132,8 +133,7 @@ impl PreparedFrame {
         let predict = if parsed.blocks.iter().any(|b| b.inter.intrabc.is_some()) {
             PreparedPredict::NeedsMotion(blocks)
         } else {
-            let unknown = FrameMotion::placeholder(parsed.blocks.len());
-            let blends = plan::blends(&frame, &unknown);
+            let blends = plan::blends(&frame, &FrameMotion::default());
             let can_wait = context.runs_all_workgroups;
             PreparedPredict::Ready(PredictInput::new(&frame, blocks, &blends, &layouts, can_wait))
         };
@@ -195,13 +195,87 @@ struct Save {
     derived: Instant,
 }
 
-/// Inter prediction of a part of a frame.
+/// The inter prediction of a slice of a frame.
 struct InterTask {
-    input: InterInput,
-    /// Those that this part refines
-    saves: Vec<Save>,
-    /// Whether this is everything that is left.
-    is_last: bool,
+    /// The parts whose refined motion vectors later frames wait for, and what to do with these
+    refined: (InterInput, Vec<Save>),
+    /// All others. A slice without refined parts can still have something to save.
+    rest: (InterInput, Vec<Save>),
+}
+
+/// At most this many threads derive the motion vectors of a frame. Only one at a time can
+/// work on the blocks; the others do what comes before and after that for other slices.
+const MOTION_THREADS: usize = 3;
+
+/// Derives the motion vectors of a frame and plans the inter prediction.
+struct MotionWorker<'d, 'a> {
+    frame: &'a Arc<CodedFrame>,
+    deriver: &'d MotionDeriver<'a>,
+    submissions: Submissions,
+    tasks: Sender<InterTask>,
+    /// The slices that this thread handles
+    slices: Vec<SliceTurn<'d, 'a>>,
+}
+
+/// Lets the blocks of the slices of a frame follow each other.
+struct SliceTurn<'d, 'a> {
+    slice: usize,
+    /// Receives nothing after an error in an earlier slice.
+    own: Receiver<BlockDeriver<'d, 'a>>,
+    next: Sender<BlockDeriver<'d, 'a>>,
+}
+
+impl MotionWorker<'_, '_> {
+    /// Returns the parts of the times that belong to this.
+    fn run(self) -> Result<FrameTimes> {
+        let Self { frame, deriver, submissions, tasks, slices } = self;
+        let CodedFrame { sequence: seq, header, .. } = &**frame;
+        let mut times = FrameTimes::default();
+        for SliceTurn { slice, own, next } in slices {
+            let start = Instant::now();
+            let mut waited = frame.project_motion(deriver, slice);
+            let mut blocks = None;
+            deriver.prepare(slice, || {
+                blocks = own.try_recv().ok();
+                blocks.is_some()
+            });
+            let turn = Instant::now();
+            let mut blocks = match blocks {
+                Some(blocks) => blocks,
+                None => own.recv().map_err(|_| Error::Stopped)?,
+            };
+            waited += turn.elapsed();
+            blocks.derive(slice)?;
+            // There is none after the last slice.
+            let _ = next.send(blocks);
+            let derived = Instant::now();
+            times.wait += waited;
+            times.motion += (derived - start).saturating_sub(waited);
+
+            let motion = UnrefinedMotion::new(frame, deriver.motion(), slice);
+            let mut saves = Vec::new();
+            if motion.is_complete() {
+                frame.share_motion(slice, Some(motion.finish(frame, |_| [[0; 2]; 2])));
+            } else {
+                saves.push(Save { slice, motion, derived });
+            }
+            times.save += derived.elapsed();
+
+            let start = Instant::now();
+            let mut plan = InterPlan::default();
+            plan.add_slice(frame, deriver.motion(), slice);
+            if submissions == Submissions::Frame {
+                plan.parts.append(&mut plan.refined);
+            }
+            let input = |parts| InterInput::new(seq, header, parts, &plan.warps);
+            let (refined, rest) = (input(&plan.refined), input(&plan.parts));
+            let (early, late) = if refined.is_empty() { (vec![], saves) } else { (saves, vec![]) };
+            // Unless the thread has stopped after an error, which it returns at the end.
+            let _ = tasks.send(InterTask { refined: (refined, early), rest: (rest, late) });
+            times.prepare += start.elapsed();
+        }
+        Ok(times)
+    }
 }
 
 /// Hands the inter prediction of a frame to the device.
@@ -227,22 +301,28 @@ struct Submitter<'a, F> {
 }
 
 impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
-    fn run(mut self, tasks: Receiver<InterTask>) -> Result<Self> {
+    /// `slices` is the number of tasks, unless there is an error.
+    fn run(mut self, tasks: Receiver<InterTask>, slices: usize) -> Result<Self> {
+        let mut last = Vec::with_capacity(slices);
         while let Ok(first) = tasks.recv() {
-            self.references.fetch(first.input.used, self.reference)?;
-            // More parts may have arrived while this waited. One submission is faster.
-            let (last, parts): (Vec<_>, _) =
-                std::iter::once(first).chain(tasks.try_iter()).partition(|task| task.is_last);
-            self.submit(parts, false)?;
+            self.references.fetch(first.refined.0.used, self.reference)?;
+            // More slices may have arrived while this waited. One submission is faster.
+            let tasks = std::iter::once(first).chain(tasks.try_iter());
+            let (refined, rest): (Vec<_>, Vec<_>) =
+                tasks.map(|task| (task.refined, task.rest)).unzip();
+            last.extend(rest);
+            self.submit(refined, false)?;
+        }
+        if last.len() == slices {
             self.submit(last, true)?;
         }
         Ok(self)
     }
 
-    fn submit(&mut self, tasks: Vec<InterTask>, is_last: bool) -> Result<()> {
+    fn submit(&mut self, parts: Vec<(InterInput, Vec<Save>)>, is_last: bool) -> Result<()> {
         let (context, frame, samples) = (self.context, self.frame, self.samples);
         let first = self.passes;
-        for InterTask { input, .. } in tasks.iter().filter(|task| !task.input.is_empty()) {
+        for (input, _) in parts.iter().filter(|(input, _)| !input.is_empty()) {
             self.references.fetch(input.used, self.reference)?;
             let pass = inter_pass(context, self.inter, self.passes, self.refined)?;
             pass.prepare(&frame.sequence, &frame.header, input, self.references, self.layouts)?;
@@ -272,7 +352,7 @@ impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
             self.queue = is_last.then_some(queue);
         }
         let submitted = Instant::now();
-        for Save { slice, motion, derived } in tasks.into_iter().flat_map(|task| task.saves) {
+        for Save { slice, motion, derived } in parts.into_iter().flat_map(|(_, saves)| saves) {
             let task = SaveTask {
                 context: context.clone(),
                 frame: frame.clone(),
@@ -459,8 +539,28 @@ impl Slot {
             queue: None,
             passes: 0,
         };
+        let deriver = MotionDeriver::new(&frame);
+        let slices = deriver.motion().slice_count();
+        let threads = if header.inter.is_some() { MOTION_THREADS.min(slices) } else { 1 };
+        let mut workers: Vec<_> = (0..threads)
+            .map(|_| MotionWorker {
+                frame: &frame,
+                deriver: &deriver,
+                submissions,
+                tasks: sender.clone(),
+                slices: Vec::new(),
+            })
+            .collect();
+        drop(sender);
+        let (first, mut own) = channel();
+        let _ = first.send(BlockDeriver::new(&deriver));
+        for slice in 0..slices {
+            let (next, after) = channel();
+            let turn = SliceTurn { slice, own: std::mem::replace(&mut own, after), next };
+            workers[slice % threads].slices.push(turn);
+        }
         std::thread::scope(|scope| {
-            let submitter = scope.spawn(|| submitter.run(tasks));
+            let submitter = scope.spawn(move || submitter.run(tasks, slices));
             let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
             let uploads = scope.spawn(move || {
                 transform.prepare(own_transforms)?;
@@ -474,42 +574,29 @@ impl Slot {
                 };
                 Ok::<_, Error>((transform, filters, predict, blocks))
             });
-            let mut deriver = MotionDeriver::new(&frame);
-            let mut plan = InterPlan::default();
-            // Unless the thread has stopped after an error, which it returns at the end.
-            let submit = |parts: &[Part], plan: &InterPlan, saves, is_last| {
-                let input = InterInput::new(seq, header, parts, &plan.warps);
-                let _ = sender.send(InterTask { input, saves, is_last });
-            };
-            let mut saves = Vec::new();
-            for slice in 0.. {
-                if deriver.is_complete() {
-                    break;
+            let first = workers.remove(0);
+            let others: Vec<_> =
+                workers.into_iter().map(|worker| scope.spawn(|| worker.run())).collect();
+            let results = std::iter::once(first.run())
+                .chain(others.into_iter().map(|thread| thread.join().map_err(|_| Error::Stopped)?));
+            // The error of the slice that failed first is the reason for those of the others.
+            let mut stopped = false;
+            for result in results {
+                match result {
+                    Err(Error::Stopped) => stopped = true,
+                    result => {
+                        let part = result?;
+                        times.wait += part.wait;
+                        times.motion += part.motion;
+                        times.save += part.save;
+                        times.prepare += part.prepare;
+                    }
                 }
-                let start = Instant::now();
-                let waited = frame.derive_slice(&mut deriver)?;
-                times.wait += waited;
-                let derived = Instant::now();
-                times.motion += derived - start - waited;
-                let motion = UnrefinedMotion::new(&frame, deriver.motion(), slice);
-                if motion.is_complete() {
-                    frame.share_motion(slice, Some(motion.finish(&frame, |_| [[0; 2]; 2])));
-                } else {
-                    saves.push(Save { slice, motion, derived });
-                }
-                times.save += derived.elapsed();
-                let start = Instant::now();
-                plan.add_slice(&frame, deriver.motion(), slice);
-                if submissions == Submissions::Slices && !plan.refined.is_empty() {
-                    submit(&plan.refined, &plan, std::mem::take(&mut saves), false);
-                    plan.refined.clear();
-                }
-                times.prepare += start.elapsed();
+            }
+            if stopped {
+                return Err(Error::Stopped);
             }
             let start = Instant::now();
-            plan.parts.append(&mut plan.refined);
-            submit(&plan.parts, &plan, saves, true);
-            drop(sender);
             let uploads = uploads.join().map_err(|_| Error::Stopped)??;
             let (transform, filters, predict, blocks) = uploads;
             if let Some(blocks) = blocks {

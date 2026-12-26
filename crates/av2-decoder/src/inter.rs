@@ -316,7 +316,7 @@ impl<'a> InterPredictor<'a> {
                 ..Unit::new(index, refs, size)
             };
         }
-        let motion = &self.motion.blocks[index];
+        let motion = self.motion.block(index);
         let mut unit = Unit::new(index, m.ref_frame, size);
         let global = matches!(b.y_mode, GLOBALMV | GLOBAL_GLOBALMV) && size.0.min(size.1) >= 8;
         let local = self.motion.warp_params(index);
@@ -472,7 +472,7 @@ impl<'a> InterPredictor<'a> {
             Unit { tip: true, .. } => 8,
             Unit { refine: true, .. } => 16,
             _ => {
-                let mvs = self.motion.blocks[unit.block].mvs;
+                let mvs = self.motion.block(unit.block).mvs;
                 return self.predict_part(planes, unit, &r, (0, 0), mvs, None);
             }
         };
@@ -490,7 +490,7 @@ impl<'a> InterPredictor<'a> {
                 let mvs = if unit.tip {
                     self.motion.tip_mvs(self.frame, unit.block, row, col)
                 } else {
-                    self.motion.blocks[unit.block].mvs
+                    self.motion.block(unit.block).mvs
                 };
                 self.predict_refined(planes, unit, &at, (i, j), mvs);
             }
@@ -795,7 +795,7 @@ impl<'a> InterPredictor<'a> {
     /// The motion vectors that motion_field_motion_vector_storage() reads with a
     /// mvMethod other than zero.
     fn store_refined(&mut self, unit: &Unit, (row, col): (usize, usize)) {
-        let block = self.motion.blocks[unit.block].mvs;
+        let block = self.motion.block(unit.block).mvs;
         let small = !unit.tip && !unit.build_tip && unit.size.0 <= 8 && unit.size.1 <= 8;
         for r in (0..unit.size.1 / 4).step_by(2) {
             for c in (0..unit.size.0 / 4).step_by(2) {
@@ -821,7 +821,7 @@ impl<'a> InterPredictor<'a> {
     fn bawp_site(&self, index: usize, r: &Rect) -> BawpSite {
         let b = &self.frame.parsed.blocks[index];
         let (ss_x, ss_y) = self.subsampling(r.plane);
-        let mv = full_mv(self.motion.blocks[index].mvs[0]);
+        let mv = full_mv(self.motion.block(index).mvs[0]);
         let (have_above, have_left) =
             available(&self.frame.header, b.mi_row.into(), b.mi_col.into());
         BawpSite {

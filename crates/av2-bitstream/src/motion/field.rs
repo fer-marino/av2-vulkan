@@ -1,11 +1,10 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
-use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS8};
+use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS, SLICE_ROWS8};
 use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
-use std::cell::OnceCell;
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 /// REFMVS_LIMIT
 pub(super) const STORED_LIMIT: i32 = 2047;
@@ -63,8 +62,9 @@ type Position = [i32; 2];
 /// Motion vectors for each 8x8 luma block of a frame.
 #[derive(Clone, Debug, Default)]
 pub struct MotionField {
-    /// Empty if the frame does not use motion vectors of references.
-    mvs: Vec<FieldMv>,
+    /// Those of each slice that is known. Empty if the frame does not use motion vectors
+    /// of references.
+    slices: Vec<OnceLock<Vec<FieldMv>>>,
     cols: usize,
     /// The result of get_tip_offsets()
     tip_offsets: [i32; 3],
@@ -75,7 +75,8 @@ pub struct MotionField {
 impl MotionField {
     /// MotionFieldMvs with its MotionFieldOffset, if MotionFieldValid.
     pub(super) fn at(&self, row8: usize, col8: usize) -> Option<(Mv, i32)> {
-        self.mvs.get(row8 * self.cols + col8)?.get()
+        let slice = self.slices.get(row8 / SLICE_ROWS8)?.get()?;
+        slice.get(row8 % SLICE_ROWS8 * self.cols + col8)?.get()
     }
 
     /// The motion vectors to ClosestPast and ClosestFuture at a position.
@@ -103,6 +104,7 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
     let estimator = Estimator { frame, header, order_hint: frame.header.order_hint };
     let projections = estimator.choose_projections();
     let projections = projections.into_iter().map(|p| estimator.prepare(p)).collect();
+    let slice_count = rows.div_ceil(SLICE_ROWS8);
     let mut tip_offsets = [0; 3];
     if header.tip.mode != TipFrameMode::Disabled {
         if let [Some(past), Some(future)] = header.closest {
@@ -118,39 +120,38 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
         projections,
         references,
         layout: Layout::new(header.proj_step, unit_log2, rows, cols),
-        units: vec![OnceCell::new(); rows.div_ceil(1 << unit_log2) * cols.div_ceil(1 << unit_log2)],
+        units: vec![OnceLock::new(); rows.div_ceil(1 << unit_log2) * cols.div_ceil(1 << unit_log2)],
     };
     let [offset, past, future] = tip_offsets;
     let tip_scales = [past, future].map(|to| scale_factor(to, offset));
-    let mvs = vec![FieldMv::NOTHING; rows * cols];
-    (MotionField { mvs, cols, tip_offsets, tip_scales }, trajectories)
+    let slices = vec![OnceLock::new(); slice_count];
+    (MotionField { slices, cols, tip_offsets, tip_scales }, trajectories)
 }
 
 impl MotionField {
-    /// Computes the next slice. `saved` has its rows of the stored motion of each reference.
+    /// Computes a slice. `saved` has its rows of the stored motion of each reference.
+    /// Different threads can do this for different slices.
     pub(super) fn add_slice<'s>(
-        &mut self,
+        &self,
         header: &InterHeader,
-        trajectories: &mut Trajectories<'s>,
+        trajectories: &Trajectories<'s>,
         slice: usize,
         saved: impl Fn(usize) -> Option<SavedRows<'s>>,
     ) {
-        if self.mvs.is_empty() {
-            return;
-        }
-        for projection in &mut trajectories.projections {
-            projection.saved.push(saved(projection.source));
+        let Some(own) = self.slices.get(slice) else { return };
+        for projection in &trajectories.projections {
+            projection.saved[slice].get_or_init(|| saved(projection.source));
         }
         let projections = &trajectories.projections;
-        let Layout { unit_log2, cols, .. } = trajectories.layout;
-        let first = slice * SLICE_ROWS8 * cols;
-        let last = self.mvs.len().min(first + SLICE_ROWS8 * cols);
+        let Layout { unit_log2, rows, cols, .. } = trajectories.layout;
+        let slice_rows = SLICE_ROWS8.min(rows - slice * SLICE_ROWS8);
+        let mut slice_mvs = vec![FieldMv::NOTHING; slice_rows * cols];
         let tip_distance = match header.closest {
             [Some(_), Some(_)] => Some(self.tip_offsets[0]),
             _ => None,
         };
         let mut sampled = SampledField::default();
-        for (index, mvs) in self.mvs[first..last].chunks_mut(cols << unit_log2).enumerate() {
+        for (index, mvs) in slice_mvs.chunks_mut(cols << unit_log2).enumerate() {
             let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
             let top = slice * SLICE_ROWS8 + (index << unit_log2);
             let mut band = Band { header, layout, top, mvs, sampled: &mut sampled };
@@ -163,6 +164,7 @@ impl MotionField {
                 band.prepare_tip(distance);
             }
         }
+        own.get_or_init(|| slice_mvs);
     }
 }
 
@@ -180,8 +182,8 @@ struct PreparedProjection<'a> {
     source: usize,
     backward: bool,
     target: Option<usize>,
-    /// The rows of each slice so far, if the reference has no errors.
-    saved: Vec<Option<SavedRows<'a>>>,
+    /// The rows of each slice that is known, if the reference has no errors.
+    saved: Vec<OnceLock<Option<SavedRows<'a>>>>,
     /// For each reference of the reference
     ends: Vec<End>,
 }
@@ -203,6 +205,13 @@ struct Estimator<'a> {
     frame: &'a CodedFrame,
     header: &'a InterHeader,
     order_hint: i32,
+}
+
+impl<'a> PreparedProjection<'a> {
+    /// The rows of the slice that contains a row in 8x8 units.
+    fn saved_at(&self, row8: usize) -> Option<SavedRows<'a>> {
+        self.saved[row8 / SLICE_ROWS8].get().copied().flatten()
+    }
 }
 
 impl Estimator<'_> {
@@ -357,8 +366,10 @@ impl Estimator<'_> {
                 rest: scale_factor(distance - to_current, distance),
             }
         };
+        let slices = (self.frame.header.mi_rows as usize).div_ceil(SLICE_ROWS);
+        let saved = vec![OnceLock::new(); slices];
         let ends = self.hints_of(source).iter().map(end).collect();
-        PreparedProjection { source, backward, target, saved: Vec::new(), ends }
+        PreparedProjection { source, backward, target, saved, ends }
     }
 }
 
@@ -423,7 +434,7 @@ pub(super) struct Trajectories<'s> {
     /// Of the whole frame
     layout: Layout,
     /// TrajMv of each unit, for the positions that are a multiple of the step.
-    units: Vec<OnceCell<Vec<PerReference>>>,
+    units: Vec<OnceLock<Vec<PerReference>>>,
 }
 
 impl Trajectories<'_> {
@@ -450,8 +461,7 @@ impl Trajectories<'_> {
         }
         let Layout { step_log2, unit_log2, rows, cols, .. } = self.layout;
         let (unit_row, unit_col) = (row8 >> unit_log2, col8 >> unit_log2);
-        let unit = &self.units[unit_row * cols.div_ceil(1 << unit_log2) + unit_col];
-        let unit = unit.get_or_init(|| self.project(unit_row, unit_col));
+        let unit = self.unit(unit_row, unit_col);
         let in_unit = |at: usize| (at & ((1 << unit_log2) - 1)) >> step_log2;
         let first = in_unit(row8) << (unit_log2 - step_log2) | in_unit(col8);
         let get = |down: usize, across: usize| {
@@ -474,6 +484,29 @@ impl Trajectories<'_> {
             (right && below).then(|| get(1, 1)).flatten(),
         ];
         Some(average(near.into_iter().flatten()))
+    }
+
+    fn unit(&self, unit_row: usize, unit_col: usize) -> &[PerReference] {
+        let Layout { unit_log2, cols, .. } = self.layout;
+        let unit = &self.units[unit_row * cols.div_ceil(1 << unit_log2) + unit_col];
+        unit.get_or_init(|| self.project(unit_row, unit_col))
+    }
+
+    /// Projects those that a block at a position in 4x4 units, with its size there, is likely
+    /// to use.
+    pub fn prepare(&self, (row, col): (usize, usize), (h4, w4): (usize, usize)) {
+        if self.references == 0 {
+            return;
+        }
+        let Layout { unit_log2, rows, cols, .. } = self.layout;
+        let units = |at: usize, size4: usize, end: usize| {
+            at >> (unit_log2 + 1)..=((at + size4 - 1) / 2).min(end - 1) >> unit_log2
+        };
+        for unit_row in units(row, h4, rows) {
+            for unit_col in units(col, w4, cols) {
+                self.unit(unit_row, unit_col);
+            }
+        }
     }
 
     /// The projection process of section 7.9.3 for the trajectories that start in one
@@ -558,8 +591,8 @@ impl UnitTrajectories {
     }
 
     fn project_frame(&mut self, projection: &PreparedProjection, top: usize, cols: Range<usize>) {
-        let &PreparedProjection { source, backward, target, ref saved, ref ends } = projection;
-        let Some(saved) = saved[top / SLICE_ROWS8] else { return };
+        let &PreparedProjection { source, backward, target, ref ends, .. } = projection;
+        let Some(saved) = projection.saved_at(top) else { return };
         let list = usize::from(backward);
         let Layout { step, unit_log2, rows, .. } = self.layout;
         let mut index = 0;
@@ -643,8 +676,8 @@ struct Band<'a> {
 impl Band<'_> {
     /// The projection process of section 7.9.3 without the trajectories.
     fn project_frame(&mut self, projection: &PreparedProjection) {
-        let &PreparedProjection { backward, target, ref saved, ref ends, .. } = projection;
-        let Some(saved) = saved[self.top / SLICE_ROWS8] else { return };
+        let &PreparedProjection { backward, target, ref ends, .. } = projection;
+        let Some(saved) = projection.saved_at(self.top) else { return };
         let sign = if backward { -1 } else { 1 };
         let list = usize::from(backward);
         let layout = self.layout;

@@ -1,5 +1,5 @@
 //! The motion vector and warp candidates of a block, section 7.12.2.
-use super::{is_reference, project, warp, Deriver, Mv, MV_LIMIT};
+use super::{is_reference, project, warp, BlockDeriver, Mv, MV_LIMIT};
 use crate::{inter_mode::*, ref_frame::*, *};
 
 /// MAX_REF_MV_STACK_SIZE
@@ -149,7 +149,7 @@ impl Stack {
     }
 }
 
-impl Deriver<'_> {
+impl BlockDeriver<'_, '_> {
     /// clamp_mv_row() and clamp_mv_col()
     fn clamp_mv(&self, area: warp::Area, mv: Mv) -> Mv {
         const BORDER: i32 = 128;
@@ -312,7 +312,7 @@ impl Deriver<'_> {
     /// SubMvs: the motion vector at a position in a block.
     fn sub_mv(&self, index: usize, row: i32, col: i32, list: usize) -> Mv {
         let block = &self.frame.parsed.blocks[index];
-        let motion = &self.motion.blocks[index];
+        let motion = self.motion.block(index);
         match self.motion.warp_params(index) {
             Some(params) if list == 0 || is_reference(block.inter.ref_frame[1]) => {
                 let (r, c) = (row - i32::from(block.mi_row), col - i32::from(block.mi_col));
@@ -435,7 +435,7 @@ impl Deriver<'_> {
             let at = (index, mv_row, mv_col);
             if target.refs[0] == INTRA {
                 if block.inter.intrabc.is_some() {
-                    let mvs = self.motion.blocks[index].mvs;
+                    let mvs = self.motion.block(index).mvs;
                     stack.add(Candidate { mvs, weight: i32::from(!far), ..Candidate::NONE });
                 }
             } else if target.compound {
@@ -576,7 +576,7 @@ impl Deriver<'_> {
                 self.candidate_mv(at, list, Some(stack.global_mvs[list]))
             });
             let offset = [row - target.area.row, col - target.area.col];
-            stack.add(Candidate { mvs, weight, offset, cwp: self.motion.blocks[index].cwp });
+            stack.add(Candidate { mvs, weight, offset, cwp: self.motion.block(index).cwp });
         } else {
             self.add_compound_derived(target, stack, at, refs);
         }
