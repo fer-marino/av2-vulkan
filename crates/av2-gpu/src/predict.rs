@@ -712,7 +712,8 @@ impl PreparedBlocks {
             pieces
         });
         let mut transforms = TransformBatch::with_parts(bands.count());
-        let mut raw = Vec::new();
+        transforms.reserve(pieces.iter().map(|piece| &piece.transforms));
+        let mut raw = Vec::with_capacity(pieces.iter().map(|piece| piece.raw.len()).sum());
         for piece in &mut pieces {
             for (block, _) in piece.blocks.iter_mut().flatten() {
                 block.raw_residual += raw.len() as u32;

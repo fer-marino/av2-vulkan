@@ -265,6 +265,7 @@ impl MotionWorker<'_, '_> {
         let Self { frame, deriver, submissions, tasks, slices } = self;
         let CodedFrame { sequence: seq, header, .. } = &**frame;
         let mut times = FrameTimes::default();
+        let mut plan = InterPlan::default();
         for SliceTurn { slice, own, next } in slices {
             let start = Instant::now();
             let mut waited = frame.project_motion(deriver, slice);
@@ -295,11 +296,11 @@ impl MotionWorker<'_, '_> {
             };
             let (sender, receiver) = channel();
             let mut save = Some(Save { slice, motion: receiver, derived });
-            let mut plan = InterPlan::default();
+            plan.clear();
             plan.add_refined(frame, deriver.motion(), slice);
             if submissions == Submissions::Split && !plan.refined.is_empty() {
                 send(TaskKind::Refined, &plan.refined, &plan.warps, save.take());
-                plan = InterPlan::default();
+                plan.clear();
             }
             let planned = Instant::now();
             times.prepare += planned - derived;

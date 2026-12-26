@@ -182,6 +182,13 @@ impl InterPlan {
         plan
     }
 
+    /// Removes everything, but keeps the memory.
+    pub fn clear(&mut self) {
+        self.parts.clear();
+        self.refined.clear();
+        self.warps.clear();
+    }
+
     /// Adds the blocks of a slice of the frame, whose motion must be known.
     pub fn add_slice(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
         self.add_refined(frame, motion, slice);

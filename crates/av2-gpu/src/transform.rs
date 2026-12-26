@@ -118,10 +118,15 @@ impl TransformBatch {
         self.parts[0].entry((size.index(), lossless)).or_default().push(block);
     }
 
+    /// Makes room for the coefficients of other batches, to avoid copies.
+    pub(crate) fn reserve<'a>(&mut self, others: impl Iterator<Item = &'a Self>) {
+        self.coefs.reserve(others.map(|other| other.coefs.len()).sum());
+    }
+
     /// Adds the blocks of another batch for the same plane to a part.
     pub(crate) fn append(&mut self, part: usize, other: Self) {
         let start = self.coefs.len() as u32;
-        self.coefs.extend(other.coefs);
+        self.coefs.extend_from_slice(&other.coefs);
         for (key, blocks) in other.parts.into_iter().flatten() {
             let moved = blocks.into_iter().map(|b| Block { coefs: b.coefs + start, ..b });
             self.parts[part].entry(key).or_default().extend(moved);
