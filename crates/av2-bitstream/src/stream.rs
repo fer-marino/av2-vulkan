@@ -592,8 +592,23 @@ fn parse_tiles(cx: &TileContext, frame: &mut CodedFrame, tiles: &[TileData]) -> 
     const MAX_THREADS: usize = 8;
     /// Sharing smaller frames takes longer than parsing them.
     const MIN_BYTES: usize = 4096;
-    let threads = rayon::current_num_threads().min(MAX_THREADS).min(tiles.len());
-    if threads <= 1 || tiles.iter().map(|tile| tile.data.len()).sum::<usize>() < MIN_BYTES {
+    /// Copying the results together costs more than it gains if there are enough other frames
+    /// to parse at the same time.
+    const MAX_FRAMES: usize = 2;
+    struct Parsing<'a>(&'a AtomicUsize);
+    impl Drop for Parsing<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let counter = frame.pool.parsing.clone();
+    let frames = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let _parsing = Parsing(&counter);
+    let threads = (rayon::current_num_threads() / frames).min(MAX_THREADS).min(tiles.len());
+    if threads <= 1
+        || frames > MAX_FRAMES
+        || tiles.iter().map(|tile| tile.data.len()).sum::<usize>() < MIN_BYTES
+    {
         let tiles = tiles.iter().enumerate();
         return tiles.map(|(i, &tile)| parse_tile(cx, i, tile, &mut frame.parsed)).collect();
     }

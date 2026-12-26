@@ -7,7 +7,7 @@ pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
 use std::{
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard},
 };
 
 /// MiSize, in the order of the specification.
@@ -470,7 +470,11 @@ impl<T: Copy> Grid<T> {
 /// Memory of parsed frames that are not needed any more. Allocating it for each frame
 /// would take longer than parsing a small one.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FramePool(Arc<Mutex<Vec<ParsedFrame>>>);
+pub(crate) struct FramePool {
+    unused: Arc<Mutex<Vec<ParsedFrame>>>,
+    /// Counts the frames of the stream whose tiles are being parsed.
+    pub parsing: Arc<AtomicUsize>,
+}
 
 impl FramePool {
     /// Enough for the frames between the parser and the reconstruction.
@@ -490,7 +494,7 @@ impl FramePool {
     }
 
     fn frames(&self) -> MutexGuard<'_, Vec<ParsedFrame>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.unused.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
