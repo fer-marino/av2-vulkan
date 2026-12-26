@@ -701,12 +701,14 @@ impl FilterPass {
             rasterize(2, 0, parts);
             wait();
         }
+        crate::probe::mark("raster");
         self.program.bind(commands, UNITS);
         for (i, plane) in self.layouts.iter().take(2).enumerate() {
             self.program.push(commands, 0, &[i as i32, 0]);
             self.program.dispatch(commands, (plane.width.div_ceil(32), plane.height.div_ceil(32)));
         }
         wait();
+        crate::probe::mark("units");
     }
 
     /// Filters the reconstructed `planes` in place up to and including the stage
