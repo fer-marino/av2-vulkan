@@ -1,7 +1,7 @@
 //! Parts of a frame that follow each other on the device, so that other frames can start
 //! before all of it is complete.
 use crate::{context::Point, Error, Result};
-use av2_bitstream::{CodedFrame, SLICE_ROWS};
+use av2_bitstream::{Block, CodedFrame, FrameMotion, SLICE_ROWS};
 use std::{
     ops::Range,
     sync::{Condvar, Mutex, MutexGuard},
@@ -25,17 +25,31 @@ impl Bands {
         Self { count: 1, slices }
     }
 
-    pub fn of(frame: &CodedFrame) -> Self {
+    /// `motion` has at least the vectors of the blocks with intra block copy.
+    pub fn of(frame: &CodedFrame, motion: &FrameMotion) -> Self {
         let whole = Self::whole(frame);
-        // Frames without references are slow to predict, and more parallel as a whole. The
-        // copies within a frame can come from anywhere before the filters.
-        let copies = frame.parsed.blocks.iter().any(|b| b.inter.intrabc.is_some());
-        if frame.header.inter.is_none() || copies {
+        // Frames without references are slow to predict, and more parallel as a whole.
+        if frame.header.inter.is_none() {
             return whole;
         }
         let rest = frame.header.mi_rows as usize % SLICE_ROWS;
         let is_short = rest > 0 && rest <= SLICE_ROWS / 2;
-        Self { count: (whole.slices - usize::from(is_short)).max(1), ..whole }
+        let bands = Self { count: (whole.slices - usize::from(is_short)).max(1), ..whole };
+        // The filters already change the samples of earlier bands. Copies in frames with
+        // references come from nearby, so that this is rare or never happens.
+        let copies = frame.parsed.blocks.iter().enumerate();
+        let mut copies = copies.filter(|(_, block)| block.inter.intrabc.is_some());
+        let stays_inside = |(index, block): (usize, &Block)| {
+            let row = usize::from(block.mi_row.min(block.chroma_mi_row));
+            let start = bands.at(block.mi_row.into()) * SLICE_ROWS * 4;
+            let source = row as i32 * 4 + (motion.block(index).mvs[0][0] >> 3);
+            source >= start as i32
+        };
+        if copies.all(stays_inside) {
+            bands
+        } else {
+            whole
+        }
     }
 
     pub fn count(self) -> usize {

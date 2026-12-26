@@ -192,6 +192,17 @@ pub fn derive_motion<'s>(
     Ok(deriver.motion)
 }
 
+/// Derives only the motion of the blocks with intra block copy, which needs nothing of other
+/// frames. That of all other blocks stays unknown.
+pub fn derive_copies(frame: &CodedFrame) -> Result<FrameMotion> {
+    let deriver = MotionDeriver::for_copies(frame);
+    let mut blocks = BlockDeriver { only_copies: true, ..BlockDeriver::new(&deriver) };
+    for slice in 0..deriver.motion.slice_count() {
+        blocks.derive(slice)?;
+    }
+    Ok(deriver.motion)
+}
+
 /// The motion of a frame while it is derived slice by slice. Several threads can share it.
 pub struct MotionDeriver<'a> {
     frame: &'a CodedFrame,
@@ -202,11 +213,19 @@ pub struct MotionDeriver<'a> {
 
 impl<'a> MotionDeriver<'a> {
     pub fn new(frame: &'a CodedFrame) -> Self {
+        let mut new = Self::for_copies(frame);
+        if frame.header.inter.is_some() {
+            (new.motion.field, new.trajectories) = field::start(frame);
+        }
+        new
+    }
+
+    /// Without the motion field.
+    fn for_copies(frame: &'a CodedFrame) -> Self {
         // Intra block copy uses nothing of the header for inter frames.
         static EMPTY: LazyLock<InterHeader> = LazyLock::new(InterHeader::default);
         let header = frame.header.inter.as_ref().unwrap_or(&EMPTY);
         let mut motion = FrameMotion::default();
-        let mut trajectories = Trajectories::default();
         let mi_rows = frame.header.mi_rows as usize;
         motion.slices = vec![Vec::new(); mi_rows.div_ceil(SLICE_ROWS)];
         if frame.has_motion() {
@@ -221,10 +240,7 @@ impl<'a> MotionDeriver<'a> {
                 start += run.len();
             }
         }
-        if frame.header.inter.is_some() {
-            (motion.field, trajectories) = field::start(frame);
-        }
-        Self { frame, header, motion, trajectories }
+        Self { frame, header, motion, trajectories: Trajectories::default() }
     }
 
     /// The motion so far.
@@ -262,6 +278,8 @@ pub struct BlockDeriver<'d, 'a> {
     motion: &'d FrameMotion,
     trajectories: &'d Trajectories<'a>,
     warp_count: usize,
+    /// See [`derive_copies`].
+    only_copies: bool,
     mi_rows: usize,
     mi_cols: usize,
     /// Superblock size in 4x4 units.
@@ -288,6 +306,7 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
             motion,
             trajectories,
             warp_count: 0,
+            only_copies: false,
             mi_rows: frame.header.mi_rows as usize,
             mi_cols: frame.header.mi_cols as usize,
             sb4: 1 << frame.header.superblock_size.mi_log2(),
@@ -322,7 +341,7 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
                     motion.blocks[index].get_or_init(|| own);
                     continue;
                 }
-                if block.is_inter {
+                if block.is_inter && (!self.only_copies || block.inter.intrabc.is_some()) {
                     let own = self.derive_block(index)?;
                     motion.blocks[index].get_or_init(|| own);
                 }

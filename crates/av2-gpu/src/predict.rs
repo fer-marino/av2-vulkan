@@ -55,10 +55,15 @@ struct Bawp {
 }
 
 impl Bawp {
-    /// The parameters of a [`Blend::Bawp`].
+    /// The parameters of a [`Blend::Bawp`], or of a [`Blend::Copy`] that adapts the samples.
     fn of(blend: &Blend) -> Option<Self> {
-        let Blend::Bawp { luma, site, scale, reference } = blend else { return None };
-        Some(Self::new(luma, site, *scale, Some(*reference)))
+        match blend {
+            Blend::Bawp { luma, site, scale, reference } => {
+                Some(Self::new(luma, site, *scale, Some(*reference)))
+            }
+            Blend::Copy(copy) => copy.morph.as_ref().map(|site| Self::new(site, site, None, None)),
+            Blend::Intra { .. } => None,
+        }
     }
 
     /// `reference` is `None` for the frame itself.
@@ -532,7 +537,7 @@ impl Blocks {
                 let source = [x >> 4, y >> 4, last(x, w), last(y, h)];
                 self.dependencies.read_area(plane, source, layout);
                 if let Some(site) = copy.morph {
-                    self.bawps.push(Bawp::new(&site, &site, None, None));
+                    self.bawps.extend(Bawp::of(&step.blend));
                     block.alpha = self.bawps.len() as i32;
                     let (w, h) = (w as i32, h as i32);
                     for (x, y) in [(at.0 as i32, at.1 as i32), site.reference] {

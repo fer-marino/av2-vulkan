@@ -11,7 +11,7 @@ use crate::{
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use av2_bitstream::{
-    derive_motion, BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver,
+    derive_copies, BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver,
     UnrefinedMotion, REFS_PER_FRAME,
 };
 use av2_decoder::{
@@ -116,44 +116,34 @@ pub(crate) struct PreparedFrame {
     bands: Bands,
     layouts: Vec<PlaneLayout>,
     transforms: TransformBatch,
-    predict: PreparedPredict,
+    /// Lacks at most what [`PredictPass::set_bawps`] adds.
+    predict: PredictInput,
     filters: FilterInput,
     times: FrameTimes,
-}
-
-enum PreparedPredict {
-    /// Lacks at most what [`PredictPass::set_bawps`] adds.
-    Ready(PredictInput),
-    /// The vectors of intra block copy decide which blocks wait for each other.
-    NeedsMotion(PreparedBlocks),
 }
 
 impl PreparedFrame {
     pub fn new(context: &Context, frame: Arc<CodedFrame>, submissions: Submissions) -> Self {
         let start = Instant::now();
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
-        let bands = match submissions {
-            Submissions::Split => Bands::of(&frame),
-            Submissions::Frame => Bands::whole(&frame),
-        };
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let has_copies = parsed.blocks.iter().any(|b| b.inter.intrabc.is_some());
-        // An error comes up again when the frame starts.
-        let motion = match (has_copies, &header.inter) {
-            (false, _) => Some(FrameMotion::default()),
-            (true, None) => derive_motion(&frame, |_| None).ok(),
-            (true, Some(_)) => None,
+        // The vectors of intra block copy decide which blocks wait for each other. An error comes
+        // up again when the frame starts.
+        let motion = match has_copies {
+            false => FrameMotion::default(),
+            true => derive_copies(&frame).unwrap_or_default(),
+        };
+        let bands = match submissions {
+            Submissions::Split => Bands::of(&frame, &motion),
+            Submissions::Frame => Bands::whole(&frame),
         };
         let filters = FilterInput::new(&frame, &plan::sub_pus(&frame), &layouts);
         let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
-        let predict = match motion {
-            Some(motion) => {
-                let input = predict_input(context, &frame, &motion, blocks, bands, &layouts);
-                PreparedPredict::Ready(input)
-            }
-            None => PreparedPredict::NeedsMotion(blocks),
-        };
+        let blends = |band| band_blends(&frame, &motion, bands, band);
+        let can_wait = context.runs_all_workgroups;
+        let predict = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait);
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
     }
@@ -174,18 +164,6 @@ fn band_blends(
     let blocks = frame.parsed.blocks.iter().enumerate();
     let own = blocks.filter(|(_, block)| bands.at(block.mi_row.into()) == band);
     plan::blends(frame, motion, own.map(|(index, _)| index))
-}
-
-fn predict_input(
-    context: &Context,
-    frame: &CodedFrame,
-    motion: &FrameMotion,
-    blocks: PreparedBlocks,
-    bands: Bands,
-    layouts: &[PlaneLayout],
-) -> PredictInput {
-    let blends = |band| band_blends(frame, motion, bands, band);
-    PredictInput::new(frame, blocks, bands, blends, layouts, context.runs_all_workgroups)
 }
 
 /// How a frame reaches the device.
@@ -350,8 +328,6 @@ struct UploadedPasses<'a> {
     transform: &'a TransformPass,
     predict: &'a mut PredictPass,
     filters: &'a FilterPass,
-    /// See [`PreparedPredict::NeedsMotion`].
-    blocks: Option<PreparedBlocks>,
 }
 
 type InterPart = (InterInput, Vec<Save>);
@@ -485,12 +461,9 @@ impl Submitter<'_, '_> {
     ) -> Result<()> {
         let (context, frame, bands) = (self.context, self.frame, self.bands);
         let CodedFrame { sequence: seq, header, .. } = &**frame;
-        let UploadedPasses { transform, predict, filters, blocks } = passes;
+        let UploadedPasses { transform, predict, filters } = passes;
         let motion = self.deriver.motion();
-        if let Some(blocks) = blocks.take() {
-            let input = predict_input(context, frame, motion, blocks, bands, self.layouts);
-            predict.prepare(frame, &input, self.layouts, self.shared)?;
-        } else if header.inter.is_some() {
+        if header.inter.is_some() {
             predict.set_bawps(band, || band_blends(frame, motion, bands, band));
         }
         let mut needed = predict.needed_rows(band);
@@ -770,14 +743,8 @@ impl Slot {
             let uploads = scope.spawn(move || {
                 transform.set_target(residuals);
                 filters.prepare(&filter_input)?;
-                let blocks = match input {
-                    PreparedPredict::Ready(input) => {
-                        predict.prepare(own_frame, &input, own_layouts, shared)?;
-                        None
-                    }
-                    PreparedPredict::NeedsMotion(blocks) => Some(blocks),
-                };
-                Ok::<_, Error>(UploadedPasses { transform, predict, filters, blocks })
+                predict.prepare(own_frame, &input, own_layouts, shared)?;
+                Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;
             let first = workers.remove(0);
