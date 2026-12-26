@@ -8,9 +8,7 @@ use ash::vk;
 use av2_bitstream::*;
 use av2_decoder::{filters::gdf_tables, Stage, SubPu, SubPus};
 use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
-use rayon::prelude::*;
 use std::{
-    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -87,20 +85,8 @@ pub(crate) struct FilterInput {
     frame: FrameInfo,
     units: Vec<u32>,
     side: Vec<i32>,
-    /// What [`FilterInput::add_rows`] needs for each plane, unless there is nothing to add.
+    /// What [`FilterInput::add_units`] needs for each plane, unless there is nothing to add.
     unit_planes: Vec<UnitPlane>,
-}
-
-/// The parts of blocks from the row `first` on, in 4x4 luma units.
-#[derive(Clone, Copy)]
-pub(crate) struct SubPuRows<'a> {
-    pub first: usize,
-    pub grids: Option<&'a [Grid<SubPu>; 2]>,
-}
-
-impl SubPuRows<'_> {
-    /// Rows that the ones after them need, which is one row of 4x4 chroma units.
-    pub const BEFORE: usize = 2;
 }
 
 fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
@@ -114,7 +100,7 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl FilterInput {
-    /// This does not need the motion vectors, but `add_rows` must follow for all rows.
+    /// This does not need the motion vectors, but `add_units` must follow.
     pub fn new(frame: &CodedFrame, planes: &[PlaneLayout]) -> Self {
         let mut unit_planes = Vec::new();
         let units = planes.iter().map(|plane| plane.width / 4 * (plane.height / 4)).sum();
@@ -271,11 +257,10 @@ impl FilterInput {
         Self { frame, units, side, unit_planes }
     }
 
-    /// Adds some rows of 4x4 luma units. Their start and end must be multiples of 64, or the end
-    /// of the frame. `sub_pus` must also contain [`SubPuRows::BEFORE`] rows before them.
-    pub fn add_rows(&mut self, frame: &CodedFrame, rows: Range<usize>, sub_pus: SubPuRows) {
+    /// Adds what depends on the motion vectors.
+    pub fn add_units(&mut self, frame: &CodedFrame, sub_pus: &SubPus) {
         for (i, plane) in self.unit_planes.iter().enumerate() {
-            plane.add_rows(frame, i, rows.clone(), sub_pus, &mut self.units);
+            plane.add_units(frame, i, sub_pus, &mut self.units);
         }
     }
 }
@@ -510,21 +495,13 @@ impl UnitPlane {
         Self { subsampling: (ss_x, ss_y), offset, rows, blocks, columns }
     }
 
-    fn add_rows(
-        &self,
-        frame: &CodedFrame,
-        plane: usize,
-        luma_rows: Range<usize>,
-        sub_pus: SubPuRows,
-        units: &mut [u32],
-    ) {
+    fn add_units(&self, frame: &CodedFrame, plane: usize, sub_pus: &SubPus, units: &mut [u32]) {
         let Self { subsampling: (ss_x, ss_y), offset, rows, ref blocks, ref columns } = *self;
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
         let block_map = &parsed.block_map[usize::from(plane > 0)];
         let tx_map = &parsed.tx_map[plane];
         let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
-        let SubPuRows { first, grids } = sub_pus;
-        let sub_pus = grids.filter(|_| filters_sub_pus);
+        let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
         let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
         let across_tiles = !seq.disable_loopfilters_across_tiles;
         let cols = columns.len();
@@ -545,7 +522,7 @@ impl UnitPlane {
             }
             match sub_pus {
                 Some(sub_pus) => {
-                    read_units(sub_pus.row((row << ss_y) - first), ss_x, cols, &mut to.sub_pus);
+                    read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
                     for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
                         *own = if own.is_none() { size } else { *own };
                     }
@@ -554,23 +531,17 @@ impl UnitPlane {
                 None => to.sub_pus.resize(cols + 1, SubPu::default()),
             }
         };
-        let [start, end] = [luma_rows.start, luma_rows.end].map(|row| (row >> ss_y).min(rows));
-        // Several bands for each task, because starting one takes some time as well.
-        let units = &mut units[offset..][start * cols..end * cols];
-        let bands = units.par_chunks_mut(cols * 32).enumerate().with_min_len(4);
-        bands.for_each_init(<[UnitRow; 2]>::default, |[above, own], (band, units)| {
-            let first = start + band * 32;
-            read(first.saturating_sub(1), None, above);
-            for (i, units) in units.chunks_exact_mut(cols).enumerate() {
-                let row = first + i;
-                read(row, Some(above), own);
-                let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
-                let has_top = row > 0 && (across_tiles || !is_start);
-                let top_mask = if has_top { !0 } else { !TOP_EDGE };
-                write_units(units, own, above, columns, top_mask);
-                std::mem::swap(above, own);
-            }
-        });
+        let [mut above, mut own] = <[UnitRow; 2]>::default();
+        read(0, None, &mut above);
+        let units = &mut units[offset..][..rows * cols];
+        for (row, units) in units.chunks_exact_mut(cols).enumerate() {
+            read(row, Some(&above), &mut own);
+            let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
+            let has_top = row > 0 && (across_tiles || !is_start);
+            let top_mask = if has_top { !0 } else { !TOP_EDGE };
+            write_units(units, &own, &above, columns, top_mask);
+            std::mem::swap(&mut above, &mut own);
+        }
     }
 }
 
@@ -821,8 +792,7 @@ impl FilterPass {
         let mut times = FilterTimes::default();
         let start = Instant::now();
         let mut input = FilterInput::new(frame, &layouts);
-        let sub_pus = SubPuRows { first: 0, grids: sub_pus.as_ref() };
-        input.add_rows(frame, 0..frame.header.mi_rows as usize, sub_pus);
+        input.add_units(frame, sub_pus);
         times.prepare = start.elapsed();
         let start = Instant::now();
         self.reserve(frame, &layouts, MemoryUse::Upload)?;

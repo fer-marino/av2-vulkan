@@ -1,7 +1,7 @@
 //! Decoding of whole frames.
 use crate::{
     context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
-    filters::{FilterInput, FilterPass, SubPuRows},
+    filters::{FilterInput, FilterPass},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
     predict::{PredictBuilder, PredictInput, PredictPass, PreparedBlocks},
     trace::Trace,
@@ -9,13 +9,11 @@ use crate::{
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use ash::vk;
-use av2_bitstream::{
-    ChromaFormat, CodedFrame, Grid, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME, SLICE_ROWS,
-};
+use av2_bitstream::{ChromaFormat, CodedFrame, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME};
 use av2_decoder::{
     plan::{Blend, BlendStep, InterPlan, Part},
     recon::Reconstruction,
-    Stage, SubPu,
+    Stage,
 };
 use av2_dsp::plane::Plane;
 use std::{
@@ -130,11 +128,10 @@ impl PreparedFrame {
         let blocks = PreparedBlocks::new(&frame, &layouts);
         let mut filters = FilterInput::new(&frame, &layouts);
         let (builder, transforms) = PredictBuilder::new(&frame, blocks, &layouts);
-        let predict = if header.inter.is_none() && header.intrabc.is_none() {
-            let sub_pus = SubPuRows { first: 0, grids: None };
-            filters.add_rows(&frame, 0..header.mi_rows as usize, sub_pus);
+        let predict = if !frame.has_motion() {
+            filters.add_units(&frame, &None);
             let can_wait = context.runs_all_workgroups;
-            PreparedPredict::Complete(builder.finish(&frame, Vec::new(), &layouts, can_wait))
+            PreparedPredict::Complete(builder.finish(&frame, &layouts, can_wait))
         } else {
             PreparedPredict::Started(builder.into())
         };
@@ -205,36 +202,11 @@ struct InterTask {
     is_last: bool,
 }
 
-/// The input for the other shaders that a slice of a frame adds.
+/// What a slice of a frame adds to the input for [`PredictPass`].
 struct SliceTask {
-    slice: usize,
     blends: Vec<BlendStep>,
     /// All blocks before this one are in this slice or an earlier one.
     end: usize,
-    /// The parts of blocks in the rows of the slice and [`SubPuRows::BEFORE`]
-    sub_pus: Option<[Grid<SubPu>; 2]>,
-}
-
-/// Prepares the input for the shaders after the inter prediction.
-struct Preparer<'a> {
-    frame: &'a CodedFrame,
-    layouts: &'a [PlaneLayout],
-    predict: PredictBuilder,
-    filters: FilterInput,
-}
-
-impl Preparer<'_> {
-    fn run(mut self, tasks: Receiver<SliceTask>) -> Self {
-        for SliceTask { slice, blends, end, sub_pus } in tasks {
-            let start = slice * SLICE_ROWS;
-            let first = start.saturating_sub(SubPuRows::BEFORE);
-            let sub_pus = SubPuRows { first, grids: sub_pus.as_ref() };
-            let rows = start..(start + SLICE_ROWS).min(self.frame.header.mi_rows as usize);
-            self.filters.add_rows(self.frame, rows, sub_pus);
-            self.predict.add(self.frame, blends, end, self.layouts);
-        }
-        self
-    }
 }
 
 /// Hands the inter prediction of a frame to the device.
@@ -432,7 +404,7 @@ impl Slot {
             layouts,
             transforms,
             predict: input,
-            filters: filter_input,
+            filters: mut filter_input,
             times,
         } = prepared;
         let CodedFrame { sequence: seq, header, .. } = &*frame;
@@ -496,15 +468,21 @@ impl Slot {
         std::thread::scope(|scope| {
             let submitter = scope.spawn(|| submitter.run(tasks));
             let (slices, slice_tasks) = channel();
-            let (complete, preparer) = match input {
-                PreparedPredict::Complete(input) => (Some((input, filter_input)), None),
-                PreparedPredict::Started(predict) => {
-                    let (frame, layouts) = (&*frame, &*layouts);
-                    let predict = *predict;
-                    let preparer = Preparer { frame, layouts, predict, filters: filter_input };
-                    (None, Some(scope.spawn(|| preparer.run(slice_tasks))))
-                }
-            };
+            let can_wait = context.runs_all_workgroups;
+            let (own_frame, own_layouts) = (&*frame, &*layouts);
+            let predict = scope.spawn(move || {
+                let input = match input {
+                    PreparedPredict::Complete(input) => input,
+                    PreparedPredict::Started(mut builder) => {
+                        for SliceTask { blends, end } in slice_tasks {
+                            builder.add(own_frame, blends, end, own_layouts);
+                        }
+                        builder.finish(own_frame, own_layouts, can_wait)
+                    }
+                };
+                predict.prepare(own_frame, &input, own_layouts)?;
+                Ok::<_, Error>(predict)
+            });
             let mut deriver = MotionDeriver::new(&frame);
             let mut plan = InterPlan::default();
             // Unless the thread has stopped after an error, which it returns at the end.
@@ -513,8 +491,6 @@ impl Slot {
                 let _ = sender.send(InterTask { input, saves, is_last });
             };
             let mut saves = Vec::new();
-            // The number of slices that the third thread prepares
-            let mut prepared = 0;
             // A bit for each reference that the steps after the inter prediction use
             let mut used = 0;
             for slice in 0.. {
@@ -545,49 +521,22 @@ impl Slot {
                     submit(&plan.refined, &plan, std::mem::take(&mut saves), false);
                     plan.refined.clear();
                 }
-                let end = deriver.motion().first_block_from(slice + 1);
-                if let Some(end) = end {
-                    let first = (slice * SLICE_ROWS).saturating_sub(SubPuRows::BEFORE);
-                    let rows = first..(slice + 1) * SLICE_ROWS;
-                    let copy = |grids: &[Grid<SubPu>; 2]| {
-                        grids.each_ref().map(|grid| grid.rows(rows.clone()))
-                    };
-                    let sub_pus = plan.sub_pus.as_ref().map(copy);
-                    let blends = std::mem::take(&mut plan.blends);
-                    let _ = slices.send(SliceTask { slice, blends, end, sub_pus });
-                    prepared = slice + 1;
-                }
+                let blends = std::mem::take(&mut plan.blends);
+                let end = deriver.motion().first_block_from(slice + 1).unwrap_or(usize::MAX);
+                // Fails only for a frame that is complete already, or after an error.
+                let _ = slices.send(SliceTask { blends, end });
                 times.prepare += start.elapsed();
             }
             let start = Instant::now();
             plan.parts.append(&mut plan.refined);
             submit(&plan.parts, &plan, saves, true);
             drop(sender);
-
             drop(slices);
-
-            if let Some((predict_input, filter_input)) = complete {
-                predict.prepare(&frame, &predict_input, &layouts)?;
-                filters.prepare(&filter_input)?;
+            if frame.has_motion() {
+                filter_input.add_units(&frame, &plan.sub_pus);
             }
-            if let Some(preparer) = preparer {
-                let preparer = preparer.join().map_err(|_| Error::Stopped)?;
-                let Preparer { predict: builder, filters: mut filter_input, .. } = preparer;
-                let can_wait = context.runs_all_workgroups;
-                let (predicted, filtered) = rayon::join(
-                    || {
-                        let input = builder.finish(&frame, plan.blends, &layouts, can_wait);
-                        predict.prepare(&frame, &input, &layouts)
-                    },
-                    || {
-                        let rows = prepared * SLICE_ROWS..header.mi_rows as usize;
-                        let sub_pus = SubPuRows { first: 0, grids: plan.sub_pus.as_ref() };
-                        filter_input.add_rows(&frame, rows, sub_pus);
-                        filters.prepare(&filter_input)
-                    },
-                );
-                predicted.and(filtered)?;
-            }
+            filters.prepare(&filter_input)?;
+            let predict = predict.join().map_err(|_| Error::Stopped)??;
             let count = layouts.iter().map(|plane| plane.len).sum();
             let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
             times.prepare += start.elapsed();

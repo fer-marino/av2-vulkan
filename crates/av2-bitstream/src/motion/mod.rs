@@ -222,7 +222,7 @@ impl<'a> MotionDeriver<'a> {
         let mut trajectories = Trajectories::default();
         let mi_rows = frame.header.mi_rows as usize;
         motion.slices = vec![Vec::new(); mi_rows.div_ceil(SLICE_ROWS)];
-        if frame.header.inter.is_some() || frame.header.intrabc.is_some() {
+        if frame.has_motion() {
             let blocks = &frame.parsed.blocks;
             motion.blocks = vec![BlockMotion::default(); blocks.len()];
             let mut start = 0;

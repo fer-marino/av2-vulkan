@@ -4,7 +4,6 @@ use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS8};
 use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
-use rayon::prelude::*;
 use std::cell::OnceCell;
 use std::ops::Range;
 
@@ -150,12 +149,11 @@ impl MotionField {
             [Some(_), Some(_)] => Some(self.tip_offsets[0]),
             _ => None,
         };
-        // Several bands for each task, because starting one takes some time as well.
-        let bands = self.mvs[first..last].par_chunks_mut(cols << unit_log2).enumerate();
-        bands.with_min_len(4).for_each_init(SampledField::default, |sampled, (index, mvs)| {
+        let mut sampled = SampledField::default();
+        for (index, mvs) in self.mvs[first..last].chunks_mut(cols << unit_log2).enumerate() {
             let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
             let top = slice * SLICE_ROWS8 + (index << unit_log2);
-            let mut band = Band { header, layout, top, mvs, sampled };
+            let mut band = Band { header, layout, top, mvs, sampled: &mut sampled };
             for projection in projections {
                 band.project_frame(projection);
             }
@@ -164,7 +162,7 @@ impl MotionField {
             } else if let Some(distance) = tip_distance {
                 band.prepare_tip(distance);
             }
-        });
+        }
     }
 }
 

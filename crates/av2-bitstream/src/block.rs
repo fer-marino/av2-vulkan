@@ -424,13 +424,6 @@ impl<T: Copy> Grid<T> {
         self.data[row * self.cols + col]
     }
 
-    /// A copy of some rows, as far as they exist.
-    pub fn rows(&self, rows: Range<usize>) -> Self {
-        let [start, end] = [rows.start, rows.end].map(|row| row.min(self.rows));
-        let data = self.data[start * self.cols..end * self.cols].to_vec();
-        Self { cols: self.cols, rows: end - start, data }
-    }
-
     pub fn row(&self, row: usize) -> &[T] {
         &self.data[row * self.cols..][..self.cols]
     }

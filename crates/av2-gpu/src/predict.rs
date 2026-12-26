@@ -18,7 +18,6 @@ use av2_dsp::{
     intra::{DirectionalSetup, Prediction, Site, DR_INTERP_FILTER},
     tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE},
 };
-use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Mirrors `Block` in shaders/predict.comp.
@@ -198,6 +197,8 @@ struct Writers {
 /// level among these.
 struct Dependencies {
     writers: Writers,
+    /// Whether no two blocks write the same samples.
+    is_disjoint: bool,
     /// Level of each block, from zero on.
     levels: Vec<u32>,
     /// The end of the list of each block in `lists`.
@@ -295,9 +296,10 @@ impl Writers {
 }
 
 impl Dependencies {
-    fn new(writers: Writers) -> Self {
+    fn new(writers: Writers, is_disjoint: bool) -> Self {
         Self {
             writers,
+            is_disjoint,
             levels: Vec::new(),
             ends: Vec::new(),
             lists: Vec::new(),
@@ -336,6 +338,10 @@ impl Dependencies {
             self.writers.find(list, plane, units(at), units(size));
         }
         self.writers.write(self.levels.len() as u32, plane, at, size);
+        if self.is_disjoint {
+            let end = ((at.0 + size.0) / 4, (at.1 + size.1) / 4);
+            self.writers.ends.push((end.0 as u16, end.1 as u16));
+        }
         self.end_list(start);
     }
 
@@ -345,52 +351,6 @@ impl Dependencies {
         let level = self.lists[start..].iter().map(level).max().unwrap_or(0);
         self.levels.push(level);
         self.ends.push(self.lists.len() as u32);
-    }
-
-    /// Adds the blocks of a frame in which no two blocks write the same samples. This
-    /// allows to find the lists on all cores.
-    fn add_all(&mut self, reconstruction: &Reconstruction, pieces: &[Piece], txs: &[TxBlock]) {
-        let txs = || pieces.iter().zip(txs.chunks(Piece::BLOCKS));
-        let mut starts = Vec::with_capacity(pieces.len());
-        let mut index = 0;
-        for (piece, txs) in txs() {
-            starts.push(index);
-            for (tx, _) in txs.iter().zip(&piece.blocks).filter(|(_, block)| block.is_some()) {
-                let (at, size) = ((tx.x.into(), tx.y.into()), tx.size.dims());
-                self.writers.write(index, tx.plane.into(), at, size);
-                let end = ((at.0 + size.0) / 4, (at.1 + size.1) / 4);
-                self.writers.ends.push((end.0 as u16, end.1 as u16));
-                index += 1;
-            }
-        }
-        let writers = &self.writers;
-        let find = |((piece, txs), &first): ((&Piece, &[TxBlock]), &u32)| {
-            let (mut list, mut ends) = (Vec::new(), Vec::new());
-            for (tx, block) in txs.iter().zip(&piece.blocks) {
-                let Some((_, reads)) = block else { continue };
-                let start = ends.last().map_or(0, |&end| end);
-                let to = (&mut list, start, first + ends.len() as u32);
-                let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
-                match reads {
-                    Reads::Nothing => {}
-                    Reads::Plane => writers.find_around(to, plane, &site, false),
-                    Reads::PlaneAndLuma => writers.find_around(to, plane, &site, true),
-                }
-                ends.push(list.len());
-            }
-            (list, ends)
-        };
-        let work: Vec<_> = txs().zip(&starts).collect();
-        let found: Vec<_> = work.into_par_iter().map(find).collect();
-        for (list, ends) in found {
-            let mut start = 0;
-            for end in ends {
-                let first = self.lists.len();
-                self.lists.extend_from_slice(&list[start..end]);
-                self.end_list(first);
-                start = end;
-            }
-        }
     }
 
     /// Number of blocks of each level.
@@ -649,7 +609,7 @@ impl PreparedBlocks {
         let reconstruction = Reconstruction::new(seq, header, parsed);
         let mut pieces: Vec<Piece> = parsed
             .tx_blocks
-            .par_chunks(Piece::BLOCKS)
+            .chunks(Piece::BLOCKS)
             .map(|txs| Piece::new(&reconstruction, layouts, txs))
             .collect();
         let mut transforms = TransformBatch::default();
@@ -700,7 +660,7 @@ impl PredictBuilder {
         let blocks = Blocks {
             blocks: Vec::with_capacity(frame.parsed.tx_blocks.len()),
             bawps: Vec::new(),
-            dependencies: Dependencies::new(Writers::new(layouts, ss)),
+            dependencies: Dependencies::new(Writers::new(layouts, ss), !frame.has_motion()),
         };
         (Self { pieces, raw, blocks, next: 0, blends: Vec::new() }, transforms)
     }
@@ -750,24 +710,15 @@ impl PredictBuilder {
         }
     }
 
-    /// Adds the remaining blocks, which have no steps of inter blocks except `blends`.
+    /// Adds the remaining blocks, which have no steps of inter blocks.
     /// `can_wait` tells whether blocks can wait for each other on the device.
     pub fn finish(
         mut self,
         frame: &CodedFrame,
-        blends: Vec<BlendStep>,
         layouts: &[PlaneLayout],
         can_wait: bool,
     ) -> PredictInput {
-        if self.next == 0 && self.blends.is_empty() && blends.is_empty() {
-            let CodedFrame { sequence: seq, header, parsed, .. } = frame;
-            let reconstruction = Reconstruction::new(seq, header, parsed);
-            let own = self.pieces.iter().flat_map(|piece| piece.blocks.iter().flatten());
-            self.blocks.blocks.extend(own.map(|(block, _)| block));
-            self.blocks.dependencies.add_all(&reconstruction, &self.pieces, &parsed.tx_blocks);
-        } else {
-            self.add(frame, blends, usize::MAX, layouts);
-        }
+        self.add(frame, Vec::new(), usize::MAX, layouts);
         let Self { mut blocks, raw, .. } = self;
         let levels = blocks.dependencies.level_sizes();
         let bawps = std::mem::take(&mut blocks.bawps);

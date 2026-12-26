@@ -107,6 +107,11 @@ impl CodedFrame {
         reference(&self.header, &self.refs, index)
     }
 
+    /// Whether blocks can have motion vectors, also for intra block copy.
+    pub fn has_motion(&self) -> bool {
+        self.header.inter.is_some() || self.header.intrabc.is_some()
+    }
+
     /// Shares the stored motion of a slice with the later frames of the stream, or that there
     /// will be none because of an error. Only the first call has an effect.
     pub fn share_motion(&self, slice: usize, motion: Option<SavedMotion>) {
