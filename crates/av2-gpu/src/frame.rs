@@ -767,9 +767,15 @@ impl Slot {
         }
         team.scope(|scope| {
             let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
-            let uploads = scope.spawn(move || {
+            let transform = scope.spawn(move || {
                 transform.prepare(own_transforms, residuals)?;
+                Ok::<_, Error>(transform)
+            })?;
+            let filters = scope.spawn(move || {
                 filters.prepare(&filter_input)?;
+                Ok::<_, Error>(filters)
+            })?;
+            let uploads = scope.spawn(move || {
                 let blocks = match input {
                     PreparedPredict::Ready(input) => {
                         predict.prepare(own_frame, &input, own_layouts, shared)?;
@@ -777,6 +783,7 @@ impl Slot {
                     }
                     PreparedPredict::NeedsMotion(blocks) => Some(blocks),
                 };
+                let (transform, filters) = (transform.join()??, filters.join()??);
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters, blocks })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;
