@@ -22,6 +22,11 @@ const FRAMES_IN_FLIGHT: usize = 8;
 const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one.
 const MAX_FRAME_THREADS: usize = 48;
+/// More threads, which look for key frames further ahead in the stream. These take much longer
+/// than others, and all later frames wait for them.
+const KEY_FRAME_THREADS: usize = 2;
+/// How many frames after those that have a thread are searched for key frames.
+const FRAMES_SEARCHED: usize = 32;
 /// Frames whose input is uploaded while they wait for their turn on the device.
 const FRAMES_WAITING: usize = 4;
 /// Threads that store refined motion vectors. Mostly they wait for the device.
@@ -73,6 +78,50 @@ impl Drop for Job {
         if let Some(picture) = self.picture.0.picture.get_or_init(|| None) {
             picture.progress.fail();
         }
+    }
+}
+
+/// The jobs that no thread has yet, in the order of the stream.
+#[derive(Default)]
+struct JobQueue {
+    /// The flag tells whether more can come.
+    jobs: Mutex<(VecDeque<Job>, bool)>,
+    changed: Condvar,
+}
+
+impl JobQueue {
+    fn push(&self, job: Job) {
+        lock(&self.jobs).0.push_back(job);
+        // Not every thread takes every job.
+        self.changed.notify_all();
+    }
+
+    /// Waits for the next job, or the next key frame. Returns `None` at the end.
+    fn next(&self, only_key_frames: bool) -> Option<Job> {
+        let is_right = |job: &Job| {
+            !only_key_frames || job.task.as_ref().is_some_and(|task| task.is_key_frame())
+        };
+        let mut guard = lock(&self.jobs);
+        loop {
+            let (jobs, is_complete) = &mut *guard;
+            if let Some(index) = jobs.iter().position(is_right) {
+                return jobs.remove(index);
+            }
+            if *is_complete {
+                return None;
+            }
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Adds jobs to a queue, and tells it when there are no more.
+struct JobSender(Arc<JobQueue>);
+
+impl Drop for JobSender {
+    fn drop(&mut self) {
+        lock(&self.0.jobs).1 = true;
+        self.0.changed.notify_all();
     }
 }
 
@@ -155,7 +204,7 @@ impl<T> Drop for Turn<'_, T> {
 /// What the threads that decode frames share.
 struct Workshop {
     context: Arc<Context>,
-    jobs: Mutex<Receiver<Job>>,
+    jobs: Arc<JobQueue>,
     /// For the input of frames that wait for a slot. There are more of these than slots.
     uploads: Line<TransformPass>,
     slots: Line<Slot>,
@@ -164,11 +213,9 @@ struct Workshop {
 }
 
 impl Workshop {
-    fn run(&self, saver: &Sender<SaveTask>) {
-        loop {
-            // Threads take the tasks in order, see FrameTask::run().
-            let next = lock(&self.jobs).recv();
-            let Ok(mut job) = next else { return };
+    fn run(&self, saver: &Sender<SaveTask>, only_key_frames: bool) {
+        // The threads for all frames take them in order, see FrameTask::run().
+        while let Some(mut job) = self.jobs.next(only_key_frames) {
             match self.decode(&mut job, saver) {
                 Ok(()) => {}
                 Err(error) => *lock(&job.picture.0.error) = Some(error),
@@ -259,13 +306,15 @@ impl Decoder {
         let frame_threads = setting("AV2_FRAME_THREADS");
         let frame_threads = frame_threads.unwrap_or((4 * cores).min(MAX_FRAME_THREADS)).max(1);
         // This also limits how many frames wait for a thread.
-        let (parts, waiting) = sync_channel::<Result<OutputPart>>(frame_threads);
+        let frames = frame_threads + FRAMES_SEARCHED;
+        let (parts, waiting) = sync_channel::<Result<OutputPart>>(frames);
         let (pictures, output) = channel();
-        let (jobs, tasks) = channel();
+        let jobs = Arc::<JobQueue>::default();
+        let sender = JobSender(jobs.clone());
         let times = Arc::<Mutex<_>>::default();
         let workshop = Arc::new(Workshop {
             context: context.clone(),
-            jobs: Mutex::new(tasks),
+            jobs,
             uploads: Line::new(uploads),
             slots: Line::new(slots),
             times: times.clone(),
@@ -284,8 +333,7 @@ impl Decoder {
                     decoded.push(picture.clone());
                     let (task, refs) = (Some(task), refs.to_vec());
                     let number = numbers.next().unwrap_or_default();
-                    // Fails only if the other threads are gone. Then the picture tells so.
-                    let _ = jobs.send(Job { number, task, refs, picture: picture.clone() });
+                    sender.0.push(Job { number, task, refs, picture: picture.clone() });
                     Ok::<_, Error>(picture)
                 })?;
                 Ok((decoded, shown))
@@ -327,9 +375,10 @@ impl Decoder {
         let mut threads =
             vec![spawn("av2 parser", Box::new(parse))?, spawn("av2 output", Box::new(collect))?];
         let savers = Arc::new(Savers::new(SAVE_THREADS)?);
-        for _ in 0..frame_threads {
+        let key_frame_threads = setting("AV2_KEY_FRAME_THREADS").unwrap_or(KEY_FRAME_THREADS);
+        for i in 0..frame_threads + key_frame_threads {
             let (workshop, savers) = (workshop.clone(), savers.clone());
-            let decode = move || workshop.run(savers.sender());
+            let decode = move || workshop.run(savers.sender(), i >= frame_threads);
             threads.push(spawn("av2 frames", Box::new(decode))?);
         }
         Ok(Self { input: Some(input), output, threads, times })

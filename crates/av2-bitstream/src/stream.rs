@@ -183,6 +183,10 @@ impl Drop for FrameTask {
 }
 
 impl FrameTask {
+    pub fn is_key_frame(&self) -> bool {
+        self.header.frame_type == FrameType::Key
+    }
+
     /// Decodes the symbols. Waits for the earlier frames that they depend on, so the tasks
     /// of a stream have to start in order, or the threads could all wait for a task that
     /// has not started.
