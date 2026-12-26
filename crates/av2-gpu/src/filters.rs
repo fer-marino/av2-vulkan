@@ -85,8 +85,6 @@ pub(crate) struct FilterInput {
     frame: FrameInfo,
     units: Vec<u32>,
     side: Vec<i32>,
-    /// What [`FilterInput::add_units`] needs for each plane, unless there is nothing to add.
-    unit_planes: Vec<UnitPlane>,
 }
 
 fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
@@ -100,9 +98,7 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl FilterInput {
-    /// This does not need the motion vectors, but `add_units` must follow.
-    pub fn new(frame: &CodedFrame, planes: &[PlaneLayout]) -> Self {
-        let mut unit_planes = Vec::new();
+    pub fn new(frame: &CodedFrame, sub_pus: &SubPus, planes: &[PlaneLayout]) -> Self {
         let units = planes.iter().map(|plane| plane.width / 4 * (plane.height / 4)).sum();
         let mut units = Vec::with_capacity(units);
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
@@ -194,11 +190,7 @@ impl FilterInput {
             info.unit_stride = (plane.width / 4) as i32;
             match tip {
                 Some(tip) => tip_units(seq, h, tip, plane, (ss_x, ss_y), &mut units),
-                None => {
-                    let plane = UnitPlane::new(frame, i, (ss_x, ss_y), units.len());
-                    units.resize(units.len() + plane.rows * plane.columns.len(), 0);
-                    unit_planes.push(plane);
-                }
+                None => plane_units(frame, sub_pus, i, (ss_x, ss_y), &mut units),
             }
 
             let lr = &h.lr[i];
@@ -254,14 +246,7 @@ impl FilterInput {
             gdf_pix_scale: h.gdf.as_ref().map_or(0, |g| g.pix_scale),
             planes: infos,
         };
-        Self { frame, units, side, unit_planes }
-    }
-
-    /// Adds what depends on the motion vectors.
-    pub fn add_units(&mut self, frame: &CodedFrame, sub_pus: &SubPus) {
-        for (i, plane) in self.unit_planes.iter().enumerate() {
-            plane.add_units(frame, i, sub_pus, &mut self.units);
-        }
+        Self { frame, units, side }
     }
 }
 
@@ -444,104 +429,91 @@ fn write_units_portable(
     }
 }
 
-/// The words for the 4x4 units of a plane. The bits are those of the constants in
+/// Adds the words for the 4x4 units of a plane. The bits are those of the constants in
 /// shaders/filters.glsl, with log2 of the filter size for the left and the top edge minus 2
 /// from bits 3 and 6, and the quantizer index from bit 16.
-struct UnitPlane {
-    subsampling: (u32, u32),
-    /// Position of the first one
-    offset: usize,
-    rows: usize,
-    blocks: Vec<BlockEdges>,
-    /// For `write_units`
-    columns: Vec<[u32; 2]>,
-}
-
-impl UnitPlane {
-    fn new(frame: &CodedFrame, plane: usize, (ss_x, ss_y): (u32, u32), offset: usize) -> Self {
-        let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
-        let blocks: Vec<_> = parsed
-            .blocks
-            .iter()
-            .map(|b| {
-                let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
-                let (row, col, size) = if plane > 0 {
-                    (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
-                } else {
-                    (b.mi_row, b.mi_col, b.size)
-                };
-                let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
-                if b.skip && b.is_inter && b.has_luma {
-                    word |= BlockEdges::SKIP;
-                }
-                if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
-                    word |= BlockEdges::INACTIVE;
-                }
-                // Max_Tx_Size_Rect
-                let size = (size.width().min(64), size.height().min(64));
-                BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
-            })
-            .collect();
-        let across_tiles = !seq.disable_loopfilters_across_tiles;
-        let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
-        let columns: Vec<[u32; 2]> = (0..cols)
-            .map(|col| {
-                let tile_edge = is_tile_start(h, &h.tiles.col_starts, col << ss_x);
-                let filtered = across_tiles || !tile_edge;
-                [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
-            })
-            .collect();
-
-        Self { subsampling: (ss_x, ss_y), offset, rows, blocks, columns }
-    }
-
-    fn add_units(&self, frame: &CodedFrame, plane: usize, sub_pus: &SubPus, units: &mut [u32]) {
-        let Self { subsampling: (ss_x, ss_y), offset, rows, ref blocks, ref columns } = *self;
-        let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
-        let block_map = &parsed.block_map[usize::from(plane > 0)];
-        let tx_map = &parsed.tx_map[plane];
-        let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
-        let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
-        let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
-        let across_tiles = !seq.disable_loopfilters_across_tiles;
-        let cols = columns.len();
-        let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
-            to.transforms.clear();
-            to.transforms.push(tx_map.at(row, 0));
-            to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
-            read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
-            // Most rows have the same blocks as the one above them.
-            if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
-                to.words.clone_from(&above.words);
-                to.sizes.clone_from(&above.sizes);
+fn plane_units(
+    frame: &CodedFrame,
+    sub_pus: &SubPus,
+    plane: usize,
+    (ss_x, ss_y): (u32, u32),
+    units: &mut Vec<u32>,
+) {
+    let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
+    let blocks: Vec<_> = parsed
+        .blocks
+        .iter()
+        .map(|b| {
+            let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
+            let (row, col, size) = if plane > 0 {
+                (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
             } else {
-                to.words.clear();
-                to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
-                to.sizes.clear();
-                to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
+                (b.mi_row, b.mi_col, b.size)
+            };
+            let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
+            if b.skip && b.is_inter && b.has_luma {
+                word |= BlockEdges::SKIP;
             }
-            match sub_pus {
-                Some(sub_pus) => {
-                    read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
-                    for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
-                        *own = if own.is_none() { size } else { *own };
-                    }
-                }
-                None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
-                None => to.sub_pus.resize(cols + 1, SubPu::default()),
+            if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
+                word |= BlockEdges::INACTIVE;
             }
-        };
-        let [mut above, mut own] = <[UnitRow; 2]>::default();
-        read(0, None, &mut above);
-        let units = &mut units[offset..][..rows * cols];
-        for (row, units) in units.chunks_exact_mut(cols).enumerate() {
-            read(row, Some(&above), &mut own);
-            let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
-            let has_top = row > 0 && (across_tiles || !is_start);
-            let top_mask = if has_top { !0 } else { !TOP_EDGE };
-            write_units(units, &own, &above, columns, top_mask);
-            std::mem::swap(&mut above, &mut own);
+            // Max_Tx_Size_Rect
+            let size = (size.width().min(64), size.height().min(64));
+            BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
+        })
+        .collect();
+    let across_tiles = !seq.disable_loopfilters_across_tiles;
+    let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
+    let columns: Vec<[u32; 2]> = (0..cols)
+        .map(|col| {
+            let tile_edge = is_tile_start(h, &h.tiles.col_starts, col << ss_x);
+            let filtered = across_tiles || !tile_edge;
+            [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
+        })
+        .collect();
+
+    let block_map = &parsed.block_map[usize::from(plane > 0)];
+    let tx_map = &parsed.tx_map[plane];
+    let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
+    let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
+    let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
+    let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
+        to.transforms.clear();
+        to.transforms.push(tx_map.at(row, 0));
+        to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
+        read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
+        // Most rows have the same blocks as the one above them.
+        if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
+            to.words.clone_from(&above.words);
+            to.sizes.clone_from(&above.sizes);
+        } else {
+            to.words.clear();
+            to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
+            to.sizes.clear();
+            to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
         }
+        match sub_pus {
+            Some(sub_pus) => {
+                read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
+                for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
+                    *own = if own.is_none() { size } else { *own };
+                }
+            }
+            None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
+            None => to.sub_pus.resize(cols + 1, SubPu::default()),
+        }
+    };
+    let [mut above, mut own] = <[UnitRow; 2]>::default();
+    read(0, None, &mut above);
+    let offset = units.len();
+    units.resize(offset + rows * cols, 0);
+    for (row, units) in units[offset..].chunks_exact_mut(cols).enumerate() {
+        read(row, Some(&above), &mut own);
+        let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
+        let has_top = row > 0 && (across_tiles || !is_start);
+        let top_mask = if has_top { !0 } else { !TOP_EDGE };
+        write_units(units, &own, &above, &columns, top_mask);
+        std::mem::swap(&mut above, &mut own);
     }
 }
 
@@ -665,7 +637,7 @@ impl FilterPass {
 
     /// Uploads everything but the samples, after [`FilterPass::reserve`].
     pub(crate) fn prepare(&mut self, input: &FilterInput) -> Result<()> {
-        let FilterInput { frame, units, side, .. } = input;
+        let FilterInput { frame, units, side } = input;
         let (context, upload) = (&self.context, MemoryUse::Upload);
         self.frame.write(0, &[*frame]);
         let buffer = Buffer::reserve(&mut self.units, context, units.len(), upload)?;
@@ -791,8 +763,7 @@ impl FilterPass {
         let layouts = PlaneLayout::of(planes);
         let mut times = FilterTimes::default();
         let start = Instant::now();
-        let mut input = FilterInput::new(frame, &layouts);
-        input.add_units(frame, sub_pus);
+        let input = FilterInput::new(frame, sub_pus, &layouts);
         times.prepare = start.elapsed();
         let start = Instant::now();
         self.reserve(frame, &layouts, MemoryUse::Upload)?;

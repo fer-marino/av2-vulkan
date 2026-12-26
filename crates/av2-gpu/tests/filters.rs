@@ -1,7 +1,7 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
 use av2_bitstream::{CodedFrame, RestorationType};
-use av2_decoder::{filter, motion, plan::InterPlan, SubPus};
+use av2_decoder::{filter, plan::sub_pus, SubPus};
 use av2_dsp::{plane::Plane, testing::Rng};
 use av2_gpu::{Context, FilterPass};
 use common::{differences, frames, streams, TestFrame};
@@ -29,11 +29,6 @@ fn compare(
     wrong
 }
 
-fn sub_pus(frame: &TestFrame) -> SubPus {
-    let motion = motion(&frame.coded, &frame.refs).unwrap();
-    InterPlan::new(&frame.coded, &motion).sub_pus
-}
-
 #[test]
 fn filters_match_the_cpu_decoder() {
     let context = Context::new().expect("this test needs a Vulkan device");
@@ -42,7 +37,7 @@ fn filters_match_the_cpu_decoder() {
     let mut count = 0;
     for frame in streams().iter().flat_map(frames) {
         let input = &frame.stages[0].1;
-        let found = compare(&mut pass, &frame.coded, &sub_pus(&frame), input);
+        let found = compare(&mut pass, &frame.coded, &sub_pus(&frame.coded), input);
         wrong.extend(found.iter().map(|w| format!("{}: {w}", frame.name)));
         count += 1;
     }
@@ -59,7 +54,7 @@ fn filters_match_on_random_samples() {
     let mut wrong = Vec::new();
     let mut rng = Rng(3);
     for frame in streams().iter().flat_map(frames) {
-        let sub_pus = sub_pus(&frame);
+        let sub_pus = sub_pus(&frame.coded);
         let TestFrame { name, mut coded, stages, .. } = frame;
         let bit_depth = u32::from(coded.sequence.bit_depth);
         let planes = &stages[0].1;

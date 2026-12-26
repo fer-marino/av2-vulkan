@@ -115,12 +115,57 @@ pub struct InterPlan {
     /// The parts with [`part_flags::STORE`]. Later frames wait for their motion vectors.
     pub refined: Vec<Part>,
     pub warps: Vec<WarpPlan>,
-    /// In decoding order. They follow the prediction of all parts.
-    pub blends: Vec<BlendStep>,
-    pub sub_pus: SubPus,
 }
 
 const PART: usize = 16;
+
+/// The sizes of the parts that the deblocking filter needs. They do not depend on motion
+/// vectors.
+pub fn sub_pus(frame: &CodedFrame) -> SubPus {
+    let motion = FrameMotion::default();
+    let header = frame.header.inter.as_ref().filter(|header| header.allow_df_sub_pu)?;
+    let mut predictor = InterPredictor::new(frame, header, &motion, &[]);
+    if predictor.is_tip_output() {
+        return None;
+    }
+    let blocks = &frame.parsed.blocks;
+    for (index, b) in blocks.iter().enumerate() {
+        predictor.start_block(b);
+        if !b.is_inter || b.inter.intrabc.is_some() {
+            continue;
+        }
+        let (planes, shares_chroma) = predictor.planes_of(b);
+        predictor.plan_sub_pus(&predictor.outline(index), planes);
+        if shares_chroma {
+            let (row, col) = (usize::from(b.chroma_mi_row), usize::from(b.chroma_mi_col));
+            for part in predictor.chroma_parts(row, col, b.chroma_mi_size) {
+                let mut unit = predictor.outline(part);
+                unit.simplify();
+                predictor.plan_sub_pus(&unit, CHROMA);
+            }
+        }
+    }
+    predictor.sub_pus
+}
+
+/// The steps of all blocks that follow the prediction of the parts, in decoding order.
+pub fn blends(frame: &CodedFrame, motion: &FrameMotion) -> Vec<BlendStep> {
+    let predictor = frame.header.inter.as_ref();
+    let predictor = predictor.map(|header| InterPredictor::new(frame, header, motion, &[]));
+    let mut steps = Vec::new();
+    for (index, b) in frame.parsed.blocks.iter().enumerate().filter(|(_, b)| b.is_inter) {
+        if b.inter.intrabc.is_some() {
+            steps.extend(BlockCopy::of_block(frame, motion, index).map(|copy| BlendStep {
+                block: index as u32,
+                plane: copy.plane as u8,
+                blend: Blend::Copy(copy),
+            }));
+        } else if let Some(predictor) = &predictor {
+            predictor.add_blends(index, &mut steps);
+        }
+    }
+    steps
+}
 
 impl InterPlan {
     pub fn new(frame: &CodedFrame, motion: &FrameMotion) -> Self {
@@ -128,62 +173,33 @@ impl InterPlan {
         for slice in 0..(frame.header.mi_rows as usize).div_ceil(SLICE_ROWS) {
             plan.add_slice(frame, motion, slice);
         }
-        plan.finish();
         plan
     }
 
     /// Adds the blocks of a slice of the frame, whose motion must be known.
     pub fn add_slice(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
-        let Some(header) = &frame.header.inter else {
-            if frame.header.intrabc.is_some() {
-                motion.blocks_in(slice).for_each(|i| self.add_copies(frame, motion, i));
-            }
-            return;
-        };
-        let mut predictor = InterPredictor::new(frame, header, motion, &[]);
+        let Some(header) = &frame.header.inter else { return };
+        let predictor = InterPredictor::new(frame, header, motion, &[]);
         if predictor.is_tip_output() {
             self.add_tip(&predictor, slice);
         } else {
-            predictor.sub_pus = self.sub_pus.take();
             for index in motion.blocks_in(slice) {
                 let b = &frame.parsed.blocks[index];
-                predictor.start_block(b);
-                if b.inter.intrabc.is_some() {
-                    self.add_copies(frame, motion, index);
-                } else if b.is_inter {
-                    self.add_block(&mut predictor, index);
+                if b.is_inter && b.inter.intrabc.is_none() {
+                    self.add_block(&predictor, index);
                 }
             }
-            self.sub_pus = predictor.sub_pus;
         }
     }
 
-    /// Must follow the last slice.
-    fn finish(&mut self) {
-        // Slices take blocks from several tiles.
-        self.blends.sort_by_key(|step| step.block);
-    }
-
-    fn add_copies(&mut self, frame: &CodedFrame, motion: &FrameMotion, index: usize) {
-        self.blends.extend(BlockCopy::of_block(frame, motion, index).map(|copy| BlendStep {
-            block: index as u32,
-            plane: copy.plane as u8,
-            blend: Blend::Copy(copy),
-        }));
-    }
-
-    fn add_block(&mut self, predictor: &mut InterPredictor, index: usize) {
-        let blocks = &predictor.frame.parsed.blocks;
-        let b = &blocks[index];
-        let shared = b.has_chroma && b.chroma_mi_size != b.size && predictor.has_chroma();
-        let own_chroma = b.has_chroma && !shared && predictor.has_chroma();
-        let planes = if b.has_luma { LUMA } else { 0 } | if own_chroma { CHROMA } else { 0 };
+    fn add_block(&mut self, predictor: &InterPredictor, index: usize) {
+        let b = &predictor.frame.parsed.blocks[index];
+        let (planes, shares_chroma) = predictor.planes_of(b);
         let unit = predictor.unit(index);
         if planes != 0 {
             self.add_unit(predictor, &unit, planes);
-            self.add_blends(predictor, index, planes);
         }
-        if !shared {
+        if !shares_chroma {
             return;
         }
         let (row, col) = (usize::from(b.chroma_mi_row), usize::from(b.chroma_mi_col));
@@ -194,50 +210,7 @@ impl InterPlan {
         }
     }
 
-    fn add_blends(&mut self, predictor: &InterPredictor, index: usize, planes: u32) {
-        let b = &predictor.frame.parsed.blocks[index];
-        let size = (b.size.width(), b.size.height());
-        let rect = |plane: usize| {
-            let (ss_x, ss_y) = predictor.subsampling(plane);
-            Rect {
-                plane,
-                x: (usize::from(b.mi_col) * 4) >> ss_x,
-                y: (usize::from(b.mi_row) * 4) >> ss_y,
-                w: size.0 >> ss_x,
-                h: size.1 >> ss_y,
-            }
-        };
-        let mut add = |plane: usize, blend| {
-            self.blends.push(BlendStep { block: index as u32, plane: plane as u8, blend });
-        };
-        for (plane, flag) in [(0, LUMA), (1, CHROMA), (2, CHROMA)] {
-            if planes & flag == 0 {
-                continue;
-            }
-            let r = rect(plane);
-            if let Some(bawp) = b.inter.bawp.filter(|bawp| plane == 0 || bawp.chroma) {
-                add(
-                    plane,
-                    Blend::Bawp {
-                        luma: predictor.bawp_site(index, &rect(0)),
-                        site: predictor.bawp_site(index, &r),
-                        scale: predictor.bawp_scale(b, bawp),
-                        reference: b.inter.ref_frame[0],
-                    },
-                );
-            }
-            if let Some(mode) = b.inter.interintra_mode {
-                let (site, prediction) = predictor.intra_part(b, &r, mode);
-                let wedge = match b.inter.compound_type {
-                    CompoundType::Wedge { index, sign } => Some((index, sign)),
-                    _ => None,
-                };
-                add(plane, Blend::Intra { site, prediction, mode, wedge, size });
-            }
-        }
-    }
-
-    fn add_unit(&mut self, predictor: &mut InterPredictor, unit: &Unit, planes: u32) {
+    fn add_unit(&mut self, predictor: &InterPredictor, unit: &Unit, planes: u32) {
         let b = &predictor.frame.parsed.blocks[unit.block];
         let (x, y) = (usize::from(b.mi_col) * 4, usize::from(b.mi_row) * 4);
         let (width, height) = (predictor.size.1 * 4, predictor.size.0 * 4);
@@ -282,10 +255,7 @@ impl InterPlan {
                 }));
             }
         }
-        let (mut size, own_motion) = (PART, unit.tip || unit.refine);
-        if unit.tip && !tip_uses_16x16(&predictor.frame.sequence, b.size) {
-            size = 8;
-        }
+        let (size, own_motion) = (predictor.part_size(unit), unit.tip || unit.refine);
         let mvs = predictor.motion.blocks[unit.block].mvs;
         let parts = if part.flags & STORE != 0 { &mut self.refined } else { &mut self.parts };
         for i in (0..unit.size.1).step_by(size) {
@@ -307,7 +277,6 @@ impl InterPlan {
                 parts.push(part);
             }
         }
-        predictor.plan_sub_pus(unit, planes, (size.min(unit.size.0), size.min(unit.size.1)));
     }
 
     /// The parts of a frame that the motion field alone predicts.
@@ -354,6 +323,69 @@ impl InterPredictor<'_> {
         self.frame.sequence.chroma_format != ChromaFormat::Monochrome
     }
 
+    /// Adds the steps of a block that follow its prediction.
+    fn add_blends(&self, index: usize, steps: &mut Vec<BlendStep>) {
+        let b = &self.frame.parsed.blocks[index];
+        let (planes, _) = self.planes_of(b);
+        let size = (b.size.width(), b.size.height());
+        let rect = |plane: usize| {
+            let (ss_x, ss_y) = self.subsampling(plane);
+            Rect {
+                plane,
+                x: (usize::from(b.mi_col) * 4) >> ss_x,
+                y: (usize::from(b.mi_row) * 4) >> ss_y,
+                w: size.0 >> ss_x,
+                h: size.1 >> ss_y,
+            }
+        };
+        let mut add = |plane: usize, blend| {
+            steps.push(BlendStep { block: index as u32, plane: plane as u8, blend });
+        };
+        for (plane, flag) in [(0, LUMA), (1, CHROMA), (2, CHROMA)] {
+            if planes & flag == 0 {
+                continue;
+            }
+            let r = rect(plane);
+            if let Some(bawp) = b.inter.bawp.filter(|bawp| plane == 0 || bawp.chroma) {
+                add(
+                    plane,
+                    Blend::Bawp {
+                        luma: self.bawp_site(index, &rect(0)),
+                        site: self.bawp_site(index, &r),
+                        scale: self.bawp_scale(b, bawp),
+                        reference: b.inter.ref_frame[0],
+                    },
+                );
+            }
+            if let Some(mode) = b.inter.interintra_mode {
+                let (site, prediction) = self.intra_part(b, &r, mode);
+                let wedge = match b.inter.compound_type {
+                    CompoundType::Wedge { index, sign } => Some((index, sign)),
+                    _ => None,
+                };
+                add(plane, Blend::Intra { site, prediction, mode, wedge, size });
+            }
+        }
+    }
+
+    /// The planes that a block predicts as a whole, and whether it shares its chroma.
+    fn planes_of(&self, b: &Block) -> (u32, bool) {
+        let has_chroma = b.has_chroma && self.has_chroma();
+        let shared = has_chroma && b.chroma_mi_size != b.size;
+        let own_chroma = if has_chroma && !shared { CHROMA } else { 0 };
+        (if b.has_luma { LUMA } else { 0 } | own_chroma, shared)
+    }
+
+    /// The largest width and height of the parts of a block.
+    fn part_size(&self, unit: &Unit) -> usize {
+        let b = &self.frame.parsed.blocks[unit.block];
+        if unit.tip && !tip_uses_16x16(&self.frame.sequence, b.size) {
+            8
+        } else {
+            PART
+        }
+    }
+
     fn plan_warp(&self, b: &Block, params: &WarpParams) -> WarpPlan {
         let [rows, cols] = self.warp_limits(b);
         let shear = Shear::new(params).map(|s| [s.alpha, s.beta, s.gamma, s.delta]);
@@ -361,11 +393,13 @@ impl InterPredictor<'_> {
     }
 
     /// Stores the sizes of the parts for which predict_subblock() is called, see
-    /// `predict_part`. The parts of the plan have `size`.
-    fn plan_sub_pus(&mut self, unit: &Unit, planes: u32, size: (usize, usize)) {
+    /// `predict_part`.
+    fn plan_sub_pus(&mut self, unit: &Unit, planes: u32) {
         if !self.header.allow_df_sub_pu || !(unit.flow || unit.tip || unit.refine) {
             return;
         }
+        let size = self.part_size(unit);
+        let size = (size.min(unit.size.0), size.min(unit.size.1));
         let b = &self.frame.parsed.blocks[unit.block];
         let (row, col) = (usize::from(b.mi_row), usize::from(b.mi_col));
         let (rows, cols) = self.size;

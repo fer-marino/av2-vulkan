@@ -85,10 +85,9 @@ impl FrameMotion {
         self.slices.get(slice).into_iter().flatten().cloned().flatten()
     }
 
-    /// The first block in decoding order of this slice and those after it, if there is one.
-    pub fn first_block_from(&self, slice: usize) -> Option<usize> {
-        let ranges = self.slices.iter().skip(slice).flatten();
-        ranges.filter(|range| !range.is_empty()).map(|range| range.start).min()
+    /// Stands for the motion of `blocks` blocks where it does not matter.
+    pub fn placeholder(blocks: usize) -> Self {
+        Self { blocks: vec![BlockMotion::default(); blocks], ..Self::default() }
     }
 
     /// LocalWarpParams of a block, if its motion mode uses them.

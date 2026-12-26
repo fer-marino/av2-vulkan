@@ -304,17 +304,13 @@ impl<'a> InterPredictor<'a> {
         let switchable = header.opfl_refine == OpflRefine::Switchable;
         if m.ref_frame[0] == TIP {
             let [past, future] = header.closest.map(|c| c.map_or(NONE, |c| c as i8));
-            let both = header.num_future_refs > 0 && header.num_past_refs > 0;
             let equal = header.tip.weight == InterBlock::CWP_EQUAL.into();
             let refs = [past, if header.tip.weight == 16 { NONE } else { future }];
+            let (refine, flow) = self.refinement(b);
             return Unit {
                 tip: true,
-                refine: both && seq.enable_refinemv && seq.enable_tip_refinemv,
-                flow: header.opfl_refine != OpflRefine::None
-                    && equal
-                    && seq.enable_tip_refinemv
-                    && !tip_uses_16x16(seq, b.size)
-                    && allows_optflow(header, refs),
+                refine,
+                flow,
                 weight: header.tip.weight,
                 favor_inside: seq.enable_imp_msk_bld && equal && !self.is_scaled(refs),
                 ..Unit::new(index, refs, size)
@@ -324,8 +320,7 @@ impl<'a> InterPredictor<'a> {
         let mut unit = Unit::new(index, m.ref_frame, size);
         let global = matches!(b.y_mode, GLOBALMV | GLOBAL_GLOBALMV) && size.0.min(size.1) >= 8;
         let local = self.motion.warp_params(index);
-        unit.refine = m.use_refinemv;
-        unit.flow = unit.compound && m.use_optflow && allows_optflow(header, m.ref_frame);
+        (unit.refine, unit.flow) = self.refinement(b);
         if !unit.refine && !unit.flow && !header.force_integer_mv {
             for list in 0..1 + usize::from(unit.compound) {
                 let reference = m.ref_frame[list] as usize;
@@ -350,6 +345,32 @@ impl<'a> InterPredictor<'a> {
         unit.allow_center =
             b.y_mode == NEAR_NEARMV || b.y_mode == JOINT_NEWMV && m.use_optflow && switchable;
         unit
+    }
+
+    /// useRefinemv and useOptflowRefinement of an inter block.
+    fn refinement(&self, b: &Block) -> (bool, bool) {
+        let (m, seq, header) = (&b.inter, &self.frame.sequence, self.header);
+        if m.ref_frame[0] != TIP {
+            let compound = (0..TIP).contains(&m.ref_frame[1]);
+            let flow = compound && m.use_optflow && allows_optflow(header, m.ref_frame);
+            return (m.use_refinemv, flow);
+        }
+        let both = header.num_future_refs > 0 && header.num_past_refs > 0;
+        let flow = header.opfl_refine != OpflRefine::None
+            && header.tip.weight == InterBlock::CWP_EQUAL.into()
+            && seq.enable_tip_refinemv
+            && !tip_uses_16x16(seq, b.size)
+            && allows_optflow(header, header.closest.map(|c| c.map_or(NONE, |c| c as i8)));
+        (both && seq.enable_refinemv && seq.enable_tip_refinemv, flow)
+    }
+
+    /// Only what does not depend on motion vectors.
+    fn outline(&self, index: usize) -> Unit {
+        let b = &self.frame.parsed.blocks[index];
+        let refs = b.inter.ref_frame;
+        let (refine, flow) = self.refinement(b);
+        let size = (b.size.width(), b.size.height());
+        Unit { tip: refs[0] == TIP, refine, flow, ..Unit::new(index, refs, size) }
     }
 
     fn is_scaled(&self, refs: [i8; 2]) -> bool {

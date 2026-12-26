@@ -3,15 +3,17 @@ use crate::{
     context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     filters::{FilterInput, FilterPass},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
-    predict::{PredictBuilder, PredictInput, PredictPass, PreparedBlocks},
+    predict::{PredictInput, PredictPass, PreparedBlocks},
     trace::Trace,
     transform::{TransformBatch, TransformPass},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use ash::vk;
-use av2_bitstream::{ChromaFormat, CodedFrame, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME};
+use av2_bitstream::{
+    ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME,
+};
 use av2_decoder::{
-    plan::{Blend, BlendStep, InterPlan, Part},
+    plan::{self, InterPlan, Part},
     recon::Reconstruction,
     Stage,
 };
@@ -113,10 +115,10 @@ pub(crate) struct PreparedFrame {
 }
 
 enum PreparedPredict {
-    /// For a frame without motion vectors
-    Complete(PredictInput),
-    /// For any other
-    Started(Box<PredictBuilder>),
+    /// Lacks at most what [`PredictPass::set_bawps`] adds.
+    Ready(PredictInput),
+    /// The vectors of intra block copy decide which blocks wait for each other.
+    NeedsMotion(PreparedBlocks),
 }
 
 impl PreparedFrame {
@@ -125,15 +127,15 @@ impl PreparedFrame {
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
-        let blocks = PreparedBlocks::new(&frame, &layouts);
-        let mut filters = FilterInput::new(&frame, &layouts);
-        let (builder, transforms) = PredictBuilder::new(&frame, blocks, &layouts);
-        let predict = if !frame.has_motion() {
-            filters.add_units(&frame, &None);
-            let can_wait = context.runs_all_workgroups;
-            PreparedPredict::Complete(builder.finish(&frame, &layouts, can_wait))
+        let filters = FilterInput::new(&frame, &plan::sub_pus(&frame), &layouts);
+        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts);
+        let predict = if parsed.blocks.iter().any(|b| b.inter.intrabc.is_some()) {
+            PreparedPredict::NeedsMotion(blocks)
         } else {
-            PreparedPredict::Started(builder.into())
+            let unknown = FrameMotion::placeholder(parsed.blocks.len());
+            let blends = plan::blends(&frame, &unknown);
+            let can_wait = context.runs_all_workgroups;
+            PreparedPredict::Ready(PredictInput::new(&frame, blocks, &blends, &layouts, can_wait))
         };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, layouts, transforms, predict, filters, times }
@@ -200,13 +202,6 @@ struct InterTask {
     saves: Vec<Save>,
     /// Whether this is everything that is left.
     is_last: bool,
-}
-
-/// What a slice of a frame adds to the input for [`PredictPass`].
-struct SliceTask {
-    blends: Vec<BlendStep>,
-    /// All blocks before this one are in this slice or an earlier one.
-    end: usize,
 }
 
 /// Hands the inter prediction of a frame to the device.
@@ -403,8 +398,8 @@ impl Slot {
             frame,
             layouts,
             transforms,
-            predict: input,
-            filters: mut filter_input,
+            predict: predict_input,
+            filters: filter_input,
             times,
         } = prepared;
         let CodedFrame { sequence: seq, header, .. } = &*frame;
@@ -440,12 +435,11 @@ impl Slot {
             times,
         });
         let times = &mut pending.times;
-        transform.prepare(&transforms)?;
         times.prepare += start.elapsed();
 
         // Another thread hands the inter prediction to the device, because it has to wait for
-        // the references. The rest does not need them. A third thread prepares the input of
-        // the later steps while this one derives the next motion vectors.
+        // the references. The rest does not need them. A third thread uploads the input of
+        // the later steps while this one derives the motion vectors.
         let (sender, tasks) = channel();
         let saved = pending.saved.clone();
         let submitter = Submitter {
@@ -467,21 +461,18 @@ impl Slot {
         };
         std::thread::scope(|scope| {
             let submitter = scope.spawn(|| submitter.run(tasks));
-            let (slices, slice_tasks) = channel();
-            let can_wait = context.runs_all_workgroups;
-            let (own_frame, own_layouts) = (&*frame, &*layouts);
-            let predict = scope.spawn(move || {
-                let input = match input {
-                    PreparedPredict::Complete(input) => input,
-                    PreparedPredict::Started(mut builder) => {
-                        for SliceTask { blends, end } in slice_tasks {
-                            builder.add(own_frame, blends, end, own_layouts);
-                        }
-                        builder.finish(own_frame, own_layouts, can_wait)
+            let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
+            let uploads = scope.spawn(move || {
+                transform.prepare(own_transforms)?;
+                filters.prepare(&filter_input)?;
+                let blocks = match predict_input {
+                    PreparedPredict::Ready(input) => {
+                        predict.prepare(own_frame, &input, own_layouts)?;
+                        None
                     }
+                    PreparedPredict::NeedsMotion(blocks) => Some(blocks),
                 };
-                predict.prepare(own_frame, &input, own_layouts)?;
-                Ok::<_, Error>(predict)
+                Ok::<_, Error>((transform, filters, predict, blocks))
             });
             let mut deriver = MotionDeriver::new(&frame);
             let mut plan = InterPlan::default();
@@ -491,8 +482,6 @@ impl Slot {
                 let _ = sender.send(InterTask { input, saves, is_last });
             };
             let mut saves = Vec::new();
-            // A bit for each reference that the steps after the inter prediction use
-            let mut used = 0;
             for slice in 0.. {
                 if deriver.is_complete() {
                     break;
@@ -510,33 +499,27 @@ impl Slot {
                 }
                 times.save += derived.elapsed();
                 let start = Instant::now();
-                let known = plan.blends.len();
                 plan.add_slice(&frame, deriver.motion(), slice);
-                for step in &plan.blends[known..] {
-                    if let Blend::Bawp { reference, .. } = step.blend {
-                        used |= u32::try_from(reference).map_or(0, |i| 1 << i);
-                    }
-                }
                 if submissions == Submissions::Slices && !plan.refined.is_empty() {
                     submit(&plan.refined, &plan, std::mem::take(&mut saves), false);
                     plan.refined.clear();
                 }
-                let blends = std::mem::take(&mut plan.blends);
-                let end = deriver.motion().first_block_from(slice + 1).unwrap_or(usize::MAX);
-                // Fails only for a frame that is complete already, or after an error.
-                let _ = slices.send(SliceTask { blends, end });
                 times.prepare += start.elapsed();
             }
             let start = Instant::now();
             plan.parts.append(&mut plan.refined);
             submit(&plan.parts, &plan, saves, true);
             drop(sender);
-            drop(slices);
-            if frame.has_motion() {
-                filter_input.add_units(&frame, &plan.sub_pus);
+            let uploads = uploads.join().map_err(|_| Error::Stopped)??;
+            let (transform, filters, predict, blocks) = uploads;
+            if let Some(blocks) = blocks {
+                let blends = plan::blends(&frame, deriver.motion());
+                let can_wait = context.runs_all_workgroups;
+                let input = PredictInput::new(&frame, blocks, &blends, &layouts, can_wait);
+                predict.prepare(&frame, &input, &layouts)?;
+            } else if predict.needs_bawps() {
+                predict.set_bawps(&plan::blends(&frame, deriver.motion()));
             }
-            filters.prepare(&filter_input)?;
-            let predict = predict.join().map_err(|_| Error::Stopped)??;
             let count = layouts.iter().map(|plane| plane.len).sum();
             let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
             times.prepare += start.elapsed();
@@ -545,7 +528,7 @@ impl Slot {
             let start = Instant::now();
             let submitted = submitter.join().map_err(|_| Error::Stopped)??;
             let Submitter { references, submission, points, queue, .. } = submitted;
-            references.fetch(used, &reference)?;
+            references.fetch(predict.used_references(), &reference)?;
             times.references += start.elapsed();
             reference_table.write(0, &Reference::table(header, references));
 

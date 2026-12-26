@@ -53,6 +53,12 @@ struct Bawp {
 }
 
 impl Bawp {
+    /// The parameters of a [`Blend::Bawp`].
+    fn of(blend: &Blend) -> Option<Self> {
+        let Blend::Bawp { luma, site, scale, reference } = blend else { return None };
+        Some(Self::new(luma, site, *scale, Some(*reference)))
+    }
+
     /// `reference` is `None` for the frame itself.
     fn new(luma: &BawpSite, site: &BawpSite, scale: Option<i32>, reference: Option<i8>) -> Self {
         let pair = |(a, b): (usize, usize)| [a as i32, b as i32];
@@ -493,10 +499,10 @@ impl Blocks {
                 }
                 self.push(plane, at, (w, h), block);
             }
-            Blend::Bawp { luma, site, scale, reference } => {
+            Blend::Bawp { site, .. } => {
                 let BawpSite { at: (x, y), size: (w, h), have_above, have_left, .. } = site;
                 let index = self.bawps.len() as u32;
-                self.bawps.push(Bawp::new(&luma, &site, scale, Some(reference)));
+                self.bawps.extend(Bawp::of(&step.blend));
                 let neighbors = Site {
                     x,
                     y,
@@ -599,12 +605,12 @@ impl Piece {
 /// depend on motion vectors.
 pub(crate) struct PreparedBlocks {
     pieces: Vec<Piece>,
-    transforms: TransformBatch,
     raw: Vec<i32>,
 }
 
 impl PreparedBlocks {
-    pub fn new(frame: &CodedFrame, layouts: &[PlaneLayout]) -> Self {
+    /// Returns also the residuals that need an inverse transform.
+    pub fn new(frame: &CodedFrame, layouts: &[PlaneLayout]) -> (Self, TransformBatch) {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let reconstruction = Reconstruction::new(seq, header, parsed);
         let mut pieces: Vec<Piece> = parsed
@@ -621,7 +627,7 @@ impl PreparedBlocks {
             raw.append(&mut piece.raw);
             transforms.append(std::mem::take(&mut piece.transforms));
         }
-        Self { pieces, transforms, raw }
+        (Self { pieces, raw }, transforms)
     }
 }
 
@@ -637,60 +643,31 @@ pub(crate) struct PredictInput {
     levels: Vec<usize>,
 }
 
-/// Makes the input for a frame while its motion vectors become known.
-pub(crate) struct PredictBuilder {
-    pieces: Vec<Piece>,
-    raw: Vec<i32>,
-    blocks: Blocks,
-    /// The next transform block
-    next: usize,
-    /// Steps that were not added yet, in decoding order.
-    blends: Vec<BlendStep>,
-}
-
-impl PredictBuilder {
-    /// Returns also the residuals that need an inverse transform.
+impl PredictInput {
+    /// `blends` are the steps of all inter blocks in decoding order. The references in
+    /// [`Blend::Bawp`] may be missing until [`PredictPass::set_bawps`]. `can_wait` tells
+    /// whether blocks can wait for each other on the device.
     pub fn new(
         frame: &CodedFrame,
         prepared: PreparedBlocks,
+        blends: &[BlendStep],
         layouts: &[PlaneLayout],
-    ) -> (Self, TransformBatch) {
-        let PreparedBlocks { pieces, transforms, raw } = prepared;
-        let ss = frame.sequence.chroma_format.subsampling();
-        let blocks = Blocks {
-            blocks: Vec::with_capacity(frame.parsed.tx_blocks.len()),
+        can_wait: bool,
+    ) -> Self {
+        let PreparedBlocks { pieces, raw } = prepared;
+        let CodedFrame { sequence: seq, header, parsed, .. } = frame;
+        let ss = seq.chroma_format.subsampling();
+        let mut blocks = Blocks {
+            blocks: Vec::with_capacity(parsed.tx_blocks.len()),
             bawps: Vec::new(),
             dependencies: Dependencies::new(Writers::new(layouts, ss), !frame.has_motion()),
         };
-        (Self { pieces, raw, blocks, next: 0, blends: Vec::new() }, transforms)
-    }
-
-    /// Adds steps of inter blocks. They must be complete for the blocks before `end`.
-    pub fn add(
-        &mut self,
-        frame: &CodedFrame,
-        blends: Vec<BlendStep>,
-        end: usize,
-        layouts: &[PlaneLayout],
-    ) {
-        self.blends.extend(blends);
-        // Slices take blocks from several tiles.
-        self.blends.sort_by_key(|step| step.block);
-        let count = self.blends.partition_point(|step| (step.block as usize) < end);
-        let later = self.blends.split_off(count);
-        let mut blends = std::mem::replace(&mut self.blends, later).into_iter().peekable();
-        let CodedFrame { sequence: seq, header, parsed, .. } = frame;
+        let mut blends = blends.iter().peekable();
         let reconstruction = Reconstruction::new(seq, header, parsed);
-        let blocks = &mut self.blocks;
-        for tx in &parsed.tx_blocks[self.next..] {
-            if tx.block as usize >= end {
-                break;
-            }
-            let prepared = &self.pieces[self.next / Piece::BLOCKS].blocks;
-            let prepared = &prepared[self.next % Piece::BLOCKS];
-            self.next += 1;
+        let prepared = pieces.iter().flat_map(|piece| &piece.blocks);
+        for (tx, prepared) in parsed.tx_blocks.iter().zip(prepared) {
             while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
-                blocks.push_blend(&step, &layouts[usize::from(step.plane)]);
+                blocks.push_blend(step, &layouts[usize::from(step.plane)]);
             }
             let Some((block, reads)) = prepared else { continue };
             let (site, plane) = (reconstruction.site(tx), usize::from(tx.plane));
@@ -706,20 +683,9 @@ impl PredictBuilder {
             blocks.blocks.push(*block);
         }
         for step in blends {
-            blocks.push_blend(&step, &layouts[usize::from(step.plane)]);
+            blocks.push_blend(step, &layouts[usize::from(step.plane)]);
         }
-    }
 
-    /// Adds the remaining blocks, which have no steps of inter blocks.
-    /// `can_wait` tells whether blocks can wait for each other on the device.
-    pub fn finish(
-        mut self,
-        frame: &CodedFrame,
-        layouts: &[PlaneLayout],
-        can_wait: bool,
-    ) -> PredictInput {
-        self.add(frame, Vec::new(), usize::MAX, layouts);
-        let Self { mut blocks, raw, .. } = self;
         let levels = blocks.dependencies.level_sizes();
         let bawps = std::mem::take(&mut blocks.bawps);
         let order = blocks.order(&levels);
@@ -728,7 +694,7 @@ impl PredictBuilder {
         } else {
             (order.iter().map(|&i| blocks.blocks[i as usize]).collect(), Vec::new(), 0)
         };
-        PredictInput { blocks, waits, run_count, bawps, raw, levels }
+        Self { blocks, waits, run_count, bawps, raw, levels }
     }
 }
 
@@ -747,6 +713,8 @@ pub(crate) struct PredictPass {
     /// Number of blocks of each level.
     levels: Vec<usize>,
     run_count: usize,
+    bawp_count: usize,
+    used: u32,
     push: [i32; PUSH_WORDS],
 }
 
@@ -771,6 +739,8 @@ impl PredictPass {
             color_maps: None,
             levels: Vec::new(),
             run_count: 0,
+            bawp_count: 0,
+            used: 0,
             push: [0; PUSH_WORDS],
         })
     }
@@ -785,6 +755,9 @@ impl PredictPass {
         let CodedFrame { sequence: seq, parsed, .. } = frame;
         let PredictInput { blocks, waits, run_count, bawps, raw, levels } = input;
         self.run_count = *run_count;
+        self.bawp_count = bawps.len();
+        let references = bawps.iter().filter_map(|bawp| u32::try_from(bawp.reference_index).ok());
+        self.used = references.fold(0, |used, i| used | 1 << i);
         self.levels.clone_from(levels);
         let ss = seq.chroma_format.subsampling();
         let context = &self.context;
@@ -810,6 +783,23 @@ impl PredictPass {
             values.copy_from_slice(&plane.words());
         }
         Ok(())
+    }
+
+    /// Whether [`PredictPass::set_bawps`] must follow before the device starts.
+    pub fn needs_bawps(&self) -> bool {
+        self.bawp_count > 0
+    }
+
+    /// A bit for each reference frame that the shader reads
+    pub fn used_references(&self) -> u32 {
+        self.used
+    }
+
+    /// Uploads the parameters of all [`Blend::Bawp`] again.
+    pub fn set_bawps(&mut self, blends: &[BlendStep]) {
+        let bawps: Vec<_> = blends.iter().filter_map(|step| Bawp::of(&step.blend)).collect();
+        assert_eq!(bawps.len(), self.bawp_count, "these are other steps than before");
+        self.bawps.as_mut().expect("prepare() comes first").write(0, &bawps);
     }
 
     /// Length of the longest chain of blocks that depend on each other.
