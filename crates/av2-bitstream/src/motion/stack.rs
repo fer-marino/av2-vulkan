@@ -450,12 +450,11 @@ impl BlockDeriver<'_, '_> {
     fn scan_temporal(&self, target: &Target, stack: &mut Stack) {
         let size = target.area.size;
         let (h4, w4) = (size.h4() as i32, size.w4() as i32);
-        let step = |n: i32| if n >= 16 { 4 } else { 2 };
+        let step = temporal_step;
         let (rows, cols) = (h4.min(16), w4.min(16));
         let start = stack.count;
-        let last = (rows - step(h4), cols - step(w4));
-        if last.0 >= 0 && last.1 >= 0 {
-            self.add_temporal(target, stack, last);
+        if let Some((down, across)) = last_temporal_offset(size) {
+            self.add_temporal(target, stack, (down as i32, across as i32));
         }
         if (rows >= 3 * step(h4) || cols >= 3 * step(w4)) && stack.count == start {
             self.add_temporal(target, stack, (rows >> 1, cols >> 1));
@@ -678,6 +677,25 @@ impl BlockDeriver<'_, '_> {
             stack.add_warp(DEFAULT_WARP_PARAMS);
         }
     }
+}
+
+/// The distance of temporal candidates for a width or height in 4x4 units.
+fn temporal_step(size4: i32) -> i32 {
+    if size4 >= 16 {
+        4
+    } else {
+        2
+    }
+}
+
+/// How far below and right of the start of a block the first temporal candidate is, in 4x4
+/// units. Small blocks have none.
+pub(super) fn last_temporal_offset(size: BlockSize) -> Option<(usize, usize)> {
+    let offset = |size4: usize| {
+        let size4 = size4 as i32;
+        usize::try_from(size4.min(16) - temporal_step(size4)).ok()
+    };
+    Some((offset(size.h4())?, offset(size.w4())?))
 }
 
 /// Moves the end of a motion vector along a trajectory from one reference to another.

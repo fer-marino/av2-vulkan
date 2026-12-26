@@ -494,20 +494,12 @@ impl Trajectories<'_> {
         unit.get_or_init(|| self.project(unit_row, unit_col))
     }
 
-    /// Projects those that a block at a position in 4x4 units, with its size there, is likely
-    /// to use.
-    pub fn prepare(&self, (row, col): (usize, usize), (h4, w4): (usize, usize)) {
-        if self.references == 0 {
-            return;
-        }
-        let Layout { unit_log2, rows, cols, .. } = self.layout;
-        let units = |at: usize, size4: usize, end: usize| {
-            at >> (unit_log2 + 1)..=((at + size4 - 1) / 2).min(end - 1) >> unit_log2
-        };
-        for unit_row in units(row, h4, rows) {
-            for unit_col in units(col, w4, cols) {
-                self.unit(unit_row, unit_col);
-            }
+    /// Projects those that [`Trajectories::mv`] uses for a position.
+    pub fn prepare(&self, field: &MotionField, row8: usize, col8: usize) {
+        let is_inside = col8 < self.layout.cols;
+        if self.references > 0 && is_inside && field.at(row8, col8).is_some() {
+            let unit_log2 = self.layout.unit_log2;
+            self.unit(row8 >> unit_log2, col8 >> unit_log2);
         }
     }
 

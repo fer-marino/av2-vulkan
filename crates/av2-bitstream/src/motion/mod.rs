@@ -265,8 +265,11 @@ impl<'a> MotionDeriver<'a> {
             if stop() {
                 return;
             }
-            let at = (block.mi_row.into(), block.mi_col.into());
-            self.trajectories.prepare(at, (block.size.h4(), block.size.w4()));
+            // The first temporal candidate. Few blocks need others.
+            let Some((down, across)) = stack::last_temporal_offset(block.size) else { continue };
+            let row = usize::from(block.mi_row) + down;
+            let col = usize::from(block.mi_col) + across;
+            self.trajectories.prepare(&self.motion.field, row / 2, col / 2);
         }
     }
 }
