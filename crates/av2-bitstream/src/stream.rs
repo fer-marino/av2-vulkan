@@ -129,15 +129,12 @@ impl CodedFrame {
     /// that matter. Returns how long that took.
     pub fn derive_slice<'a>(&'a self, deriver: &mut MotionDeriver<'a>) -> Result<Duration> {
         let waited = Cell::new(Duration::ZERO);
-        let source = |i: usize, slice: usize| self.reference(i)?.motion.0.get(slice);
-        let is_ready = |i, slice| source(i, slice).is_none_or(|motion| motion.get().is_some());
-        let saved = |i, slice| {
+        deriver.derive_slice(|i, slice| {
             let start = Instant::now();
-            let motion = source(i, slice)?.wait().as_ref();
+            let motion = self.reference(i)?.motion.0.get(slice)?.wait().as_ref();
             waited.set(waited.get() + start.elapsed());
             Some(SavedRows { motion: motion?, first: slice * SLICE_ROWS / 2 })
-        };
-        deriver.derive_slice(is_ready, saved)?;
+        })?;
         Ok(waited.get())
     }
 }

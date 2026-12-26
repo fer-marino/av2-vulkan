@@ -115,71 +115,46 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
             tip_offsets = [distance, to(past), to(future)];
         }
     }
-    let layout = Layout::new(header.proj_step, unit_log2, rows, cols);
-    let unit_count = rows.div_ceil(1 << unit_log2) * layout.unit_cols();
-    let mut likely = vec![false; unit_count];
-    if references > 0 {
-        mark_likely(frame, &layout, &mut likely);
-    }
-    let units = vec![OnceCell::new(); unit_count];
-    let trajectories = Trajectories { projections, references, layout, units, likely };
+    let trajectories = Trajectories {
+        projections,
+        references,
+        layout: Layout::new(header.proj_step, unit_log2, rows, cols),
+        units: vec![OnceCell::new(); rows.div_ceil(1 << unit_log2) * cols.div_ceil(1 << unit_log2)],
+    };
     let [offset, past, future] = tip_offsets;
     let tip_scales = [past, future].map(|to| scale_factor(to, offset));
     let mvs = vec![FieldMv::NOTHING; rows * cols];
     (MotionField { mvs, cols, tip_offsets, tip_scales }, trajectories)
 }
 
-/// Marks the units with blocks that may use trajectories. About half of them do.
-fn mark_likely(frame: &CodedFrame, layout: &Layout, likely: &mut [bool]) {
-    let cols = layout.unit_cols();
-    let units = |mi: u16, size4: usize, count: usize| {
-        let (first, shift) = (usize::from(mi), layout.unit_log2 + 1);
-        first >> shift..((first + size4 - 1) >> shift).min(count - 1) + 1
-    };
-    let has_reference = |refs: [i8; 2]| (0..REFS_PER_FRAME as i8).contains(&refs[0]);
-    let blocks = frame.parsed.blocks.iter().filter(|b| b.is_inter);
-    for block in blocks.filter(|b| has_reference(b.inter.ref_frame)) {
-        for row in units(block.mi_row, block.size.h4(), likely.len() / cols) {
-            likely[row * cols..][units(block.mi_col, block.size.w4(), cols)].fill(true);
-        }
-    }
-}
-
 impl MotionField {
-    /// Computes the next slices. `saved` returns the rows of a slice of the stored motion of
-    /// a reference.
-    pub(super) fn add_slices<'s>(
+    /// Computes the next slice. `saved` has its rows of the stored motion of each reference.
+    pub(super) fn add_slice<'s>(
         &mut self,
         header: &InterHeader,
         trajectories: &mut Trajectories<'s>,
-        slices: Range<usize>,
-        saved: impl Fn(usize, usize) -> Option<SavedRows<'s>>,
+        slice: usize,
+        saved: impl Fn(usize) -> Option<SavedRows<'s>>,
     ) {
         if self.mvs.is_empty() {
             return;
         }
         for projection in &mut trajectories.projections {
-            let source = projection.source;
-            projection.saved.extend(slices.clone().map(|slice| saved(source, slice)));
+            projection.saved.push(saved(projection.source));
         }
-        let Trajectories { projections, layout: frame_layout, units, likely, .. } = trajectories;
-        let (projections, frame_layout) = (&*projections, *frame_layout);
-        let Layout { unit_log2, rows, cols, .. } = frame_layout;
-        let [first, last] = [slices.start, slices.end].map(|slice| (slice * SLICE_ROWS8).min(rows));
-
+        let projections = &trajectories.projections;
+        let Layout { unit_log2, cols, .. } = trajectories.layout;
+        let first = slice * SLICE_ROWS8 * cols;
+        let last = self.mvs.len().min(first + SLICE_ROWS8 * cols);
         let tip_distance = match header.closest {
             [Some(_), Some(_)] => Some(self.tip_offsets[0]),
             _ => None,
         };
-        let unit_cols = frame_layout.unit_cols();
-        let mvs = self.mvs[first * cols..last * cols].par_chunks_mut(cols << unit_log2);
-        let first_unit = (first >> unit_log2) * unit_cols;
-        let units = units[first_unit..].par_chunks_mut(unit_cols);
-        let units = units.zip(likely[first_unit..].par_chunks(unit_cols));
-        let bands = mvs.zip(units).enumerate();
-        bands.for_each_init(SampledField::default, |sampled, (index, (mvs, (units, likely)))| {
+        // Several bands for each task, because starting one takes some time as well.
+        let bands = self.mvs[first..last].par_chunks_mut(cols << unit_log2).enumerate();
+        bands.with_min_len(4).for_each_init(SampledField::default, |sampled, (index, mvs)| {
             let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
-            let top = first + (index << unit_log2);
+            let top = slice * SLICE_ROWS8 + (index << unit_log2);
             let mut band = Band { header, layout, top, mvs, sampled };
             for projection in projections {
                 band.project_frame(projection);
@@ -188,11 +163,6 @@ impl MotionField {
                 band.fill_gaps();
             } else if let Some(distance) = tip_distance {
                 band.prepare_tip(distance);
-            }
-            // Deriving the motion vectors happens block by block, so it is worth doing this
-            // here even though it is not always necessary.
-            for (col, unit) in units.iter_mut().enumerate().filter(|(col, _)| likely[*col]) {
-                *unit = project_unit(projections, frame_layout, top >> unit_log2, col).into();
             }
         });
     }
@@ -412,10 +382,6 @@ impl Layout {
         Self { step, step_log2: step.ilog2(), unit_log2, rows, cols }
     }
 
-    fn unit_cols(&self) -> usize {
-        self.cols.div_ceil(1 << self.unit_log2)
-    }
-
     /// get_sampled_position(), if it is inside.
     #[inline(always)]
     fn sampled_position(&self, from: Position, mv: Mv) -> Option<Position> {
@@ -460,16 +426,9 @@ pub(super) struct Trajectories<'s> {
     layout: Layout,
     /// TrajMv of each unit, for the positions that are a multiple of the step.
     units: Vec<OnceCell<Vec<PerReference>>>,
-    /// The units that are known from the start, because their blocks may use them.
-    likely: Vec<bool>,
 }
 
 impl Trajectories<'_> {
-    /// The references whose motion the field needs.
-    pub fn sources(&self) -> impl Iterator<Item = usize> + '_ {
-        self.projections.iter().map(|projection| projection.source)
-    }
-
     /// get_motion_field_mv(): a motion vector to a reference at `distance`.
     pub fn mv(
         &self,
@@ -493,9 +452,8 @@ impl Trajectories<'_> {
         }
         let Layout { step_log2, unit_log2, rows, cols, .. } = self.layout;
         let (unit_row, unit_col) = (row8 >> unit_log2, col8 >> unit_log2);
-        let unit = &self.units[unit_row * self.layout.unit_cols() + unit_col];
-        let unit =
-            unit.get_or_init(|| project_unit(&self.projections, self.layout, unit_row, unit_col));
+        let unit = &self.units[unit_row * cols.div_ceil(1 << unit_log2) + unit_col];
+        let unit = unit.get_or_init(|| self.project(unit_row, unit_col));
         let in_unit = |at: usize| (at & ((1 << unit_log2) - 1)) >> step_log2;
         let first = in_unit(row8) << (unit_log2 - step_log2) | in_unit(col8);
         let get = |down: usize, across: usize| {
@@ -519,38 +477,33 @@ impl Trajectories<'_> {
         ];
         Some(average(near.into_iter().flatten()))
     }
-}
 
-/// The projection process of section 7.9.3 for the trajectories that start in one
-/// unit.
-fn project_unit(
-    projections: &[PreparedProjection],
-    layout: Layout,
-    unit_row: usize,
-    unit_col: usize,
-) -> Vec<PerReference> {
-    let Layout { step, step_log2, unit_log2, rows, cols } = layout;
-    let (top, left) = (unit_row << unit_log2, unit_col << unit_log2);
-    let size = 1 << unit_log2;
-    let layout = Layout { rows: size.min(rows - top), ..layout };
-    let close = layout.close_cols(left as i32);
-    let first = close.start.max(0) as usize;
-    let last = cols.min(close.end as usize);
-    let mut unit = UnitTrajectories {
-        layout,
-        left: left as i32,
-        first: first as i32,
-        window: (last - first).div_ceil(step),
-        offsets: vec![None; (size * size) >> (2 * step_log2)],
-        trajectories: vec![[NOTHING; REFS_PER_FRAME]; (size * size) >> (2 * step_log2)],
-        starts: Vec::new(),
-    };
-    let sampled_rows = layout.rows.div_ceil(step);
-    unit.starts.resize(sampled_rows * unit.window, [NOTHING; REFS_PER_FRAME]);
-    for projection in projections {
-        unit.project_frame(projection, top, first..last);
+    /// The projection process of section 7.9.3 for the trajectories that start in one
+    /// unit.
+    fn project(&self, unit_row: usize, unit_col: usize) -> Vec<PerReference> {
+        let Layout { step, step_log2, unit_log2, rows, cols } = self.layout;
+        let (top, left) = (unit_row << unit_log2, unit_col << unit_log2);
+        let size = 1 << unit_log2;
+        let layout = Layout { rows: size.min(rows - top), ..self.layout };
+        let close = layout.close_cols(left as i32);
+        let first = close.start.max(0) as usize;
+        let last = cols.min(close.end as usize);
+        let mut unit = UnitTrajectories {
+            layout,
+            left: left as i32,
+            first: first as i32,
+            window: (last - first).div_ceil(step),
+            offsets: vec![None; (size * size) >> (2 * step_log2)],
+            trajectories: vec![[NOTHING; REFS_PER_FRAME]; (size * size) >> (2 * step_log2)],
+            starts: Vec::new(),
+        };
+        let sampled_rows = layout.rows.div_ceil(step);
+        unit.starts.resize(sampled_rows * unit.window, [NOTHING; REFS_PER_FRAME]);
+        for projection in &self.projections {
+            unit.project_frame(projection, top, first..last);
+        }
+        unit.trajectories
     }
-    unit.trajectories
 }
 
 /// The trajectories that start in one unit. All positions count rows from the top of the
