@@ -1,19 +1,21 @@
 //! Decoding of whole frames.
 use crate::{
     context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
-    filters::{FilterInput, FilterPass},
+    filters::{FilterInput, FilterPass, SubPuRows},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
-    predict::{PredictInput, PredictPass, PreparedBlocks},
+    predict::{PredictBuilder, PredictPass, PreparedBlocks},
     trace::Trace,
     transform::TransformPass,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use ash::vk;
-use av2_bitstream::{ChromaFormat, CodedFrame, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME};
+use av2_bitstream::{
+    ChromaFormat, CodedFrame, Grid, MotionDeriver, UnrefinedMotion, REFS_PER_FRAME, SLICE_ROWS,
+};
 use av2_decoder::{
-    plan::{Blend, InterPlan, Part},
+    plan::{Blend, BlendStep, InterPlan, Part},
     recon::Reconstruction,
-    Stage,
+    Stage, SubPu,
 };
 use av2_dsp::plane::Plane;
 use std::{
@@ -107,6 +109,7 @@ pub(crate) struct PreparedFrame {
     frame: Arc<CodedFrame>,
     layouts: Vec<PlaneLayout>,
     blocks: PreparedBlocks,
+    filters: FilterInput,
     times: FrameTimes,
 }
 
@@ -117,8 +120,9 @@ impl PreparedFrame {
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let blocks = PreparedBlocks::new(&frame, &layouts);
+        let filters = FilterInput::new(&frame, &layouts);
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
-        Self { frame, layouts, blocks, times }
+        Self { frame, layouts, blocks, filters, times }
     }
 }
 
@@ -184,7 +188,23 @@ struct InterTask {
     is_last: bool,
 }
 
-/// Hands the inter prediction of a frame to the device.
+/// The input for the other shaders that a slice of a frame adds.
+struct SliceTask {
+    slice: usize,
+    blends: Vec<BlendStep>,
+    /// All blocks before this one are in this slice or an earlier one.
+    end: usize,
+    /// The parts of blocks in the rows of the slice and [`SubPuRows::BEFORE`]
+    sub_pus: Option<[Grid<SubPu>; 2]>,
+}
+
+enum Task {
+    Inter(InterTask),
+    Slice(SliceTask),
+}
+
+/// Hands the inter prediction of a frame to the device, and prepares the input for the other
+/// shaders as far as possible.
 struct Submitter<'a, F> {
     context: &'a Arc<Context>,
     frame: &'a Arc<CodedFrame>,
@@ -202,14 +222,29 @@ struct Submitter<'a, F> {
     points: Vec<Point>,
     /// That of the last part, if there is one
     queue: Option<usize>,
+    predict_input: PredictBuilder,
+    filter_input: FilterInput,
 }
 
 impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
-    fn run(mut self, tasks: Receiver<InterTask>) -> Result<Self> {
+    fn run(mut self, tasks: Receiver<Task>) -> Result<Self> {
         for task in tasks {
-            self.submit(task)?;
+            match task {
+                Task::Inter(task) => self.submit(task)?,
+                Task::Slice(task) => self.prepare(task),
+            }
         }
         Ok(self)
+    }
+
+    fn prepare(&mut self, task: SliceTask) {
+        let SliceTask { slice, blends, end, sub_pus } = task;
+        let first = slice * SLICE_ROWS;
+        let sub_pus =
+            SubPuRows { first: first.saturating_sub(SubPuRows::BEFORE), grids: sub_pus.as_ref() };
+        let rows = first..(first + SLICE_ROWS).min(self.frame.header.mi_rows as usize);
+        self.filter_input.add_rows(self.frame, rows, sub_pus);
+        self.predict_input.add(self.frame, blends, end, self.layouts);
     }
 
     fn submit(&mut self, task: InterTask) -> Result<()> {
@@ -363,7 +398,7 @@ impl Slot {
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
-        let PreparedFrame { frame, layouts, blocks, times } = prepared;
+        let PreparedFrame { frame, layouts, blocks, filters: filter_input, times } = prepared;
         let CodedFrame { sequence: seq, header, .. } = &*frame;
         self.submission.reset()?;
         let Self {
@@ -397,11 +432,13 @@ impl Slot {
             times,
         });
         let times = &mut pending.times;
+        let (predict_input, transforms) = PredictBuilder::new(&frame, blocks, &layouts);
+        transform.prepare(&transforms)?;
         times.prepare += start.elapsed();
 
         // Another thread hands the inter prediction to the device, because it has to wait for
         // the references. The rest does not need them.
-        let (sender, tasks) = channel::<InterTask>();
+        let (sender, tasks) = channel();
         let saved = pending.saved.clone();
         let submitter = Submitter {
             context,
@@ -418,6 +455,8 @@ impl Slot {
             submission,
             points: Vec::new(),
             queue: None,
+            predict_input,
+            filter_input,
         };
         std::thread::scope(|scope| {
             let submitter = scope.spawn(|| submitter.run(tasks));
@@ -426,9 +465,14 @@ impl Slot {
             // Unless the thread has stopped after an error, which it returns at the end.
             let submit = |parts: &[Part], plan: &InterPlan, saves, is_last| {
                 let input = InterInput::new(seq, header, parts, &plan.warps);
-                let _ = sender.send(InterTask { input, saves, is_last });
+                let _ = sender.send(Task::Inter(InterTask { input, saves, is_last }));
             };
             let mut saves = Vec::new();
+            let has_motion = header.inter.is_some() || header.intrabc.is_some();
+            // The number of slices that the other thread prepares
+            let mut prepared = 0;
+            // A bit for each reference that the steps after the inter prediction use
+            let mut used = 0;
             for slice in 0.. {
                 if deriver.is_complete() {
                     break;
@@ -446,46 +490,64 @@ impl Slot {
                 }
                 times.save += derived.elapsed();
                 let start = Instant::now();
+                let known = plan.blends.len();
                 plan.add_slice(&frame, deriver.motion(), slice);
+                for step in &plan.blends[known..] {
+                    if let Blend::Bawp { reference, .. } = step.blend {
+                        used |= u32::try_from(reference).map_or(0, |i| 1 << i);
+                    }
+                }
                 if submissions == Submissions::Slices && !plan.refined.is_empty() {
                     submit(&plan.refined, &plan, std::mem::take(&mut saves), false);
                     plan.refined.clear();
                 }
+                // A frame without motion vectors is faster in one go.
+                let end = deriver.motion().first_block_from(slice + 1);
+                if let Some(end) = end.filter(|_| has_motion) {
+                    let first = (slice * SLICE_ROWS).saturating_sub(SubPuRows::BEFORE);
+                    let rows = first..(slice + 1) * SLICE_ROWS;
+                    let copy = |grids: &[Grid<SubPu>; 2]| {
+                        grids.each_ref().map(|grid| grid.rows(rows.clone()))
+                    };
+                    let sub_pus = plan.sub_pus.as_ref().map(copy);
+                    let blends = std::mem::take(&mut plan.blends);
+                    let _ = sender.send(Task::Slice(SliceTask { slice, blends, end, sub_pus }));
+                    prepared = slice + 1;
+                }
                 times.prepare += start.elapsed();
             }
             let start = Instant::now();
-            plan.finish();
             plan.parts.append(&mut plan.refined);
             submit(&plan.parts, &plan, saves, true);
             drop(sender);
 
+            let waiting = Instant::now();
+            let submitted = submitter.join().map_err(|_| Error::Stopped)??;
+            let waited = waiting.elapsed();
+            times.references += waited;
+            let Submitter { references, submission, points, queue, .. } = submitted;
+            let Submitter { predict_input, mut filter_input, .. } = submitted;
             let can_wait = context.runs_all_workgroups;
-            let (predict_input, filter_input) = rayon::join(
-                || PredictInput::new(&frame, blocks, &plan.blends, &layouts, can_wait),
-                || FilterInput::new(&frame, &plan.sub_pus, &layouts),
-            );
-            let batch = &predict_input.transforms;
-            let (transforms, others) = rayon::join(
-                || transform.prepare(batch),
+            let (predicted, filtered) = rayon::join(
                 || {
-                    filters.prepare(&filter_input)?;
-                    predict.prepare(&frame, &predict_input, &layouts)
+                    let input = predict_input.finish(&frame, plan.blends, &layouts, can_wait);
+                    predict.prepare(&frame, &input, &layouts)
+                },
+                || {
+                    let rows = prepared * SLICE_ROWS..header.mi_rows as usize;
+                    let sub_pus = SubPuRows { first: 0, grids: plan.sub_pus.as_ref() };
+                    filter_input.add_rows(&frame, rows, sub_pus);
+                    filters.prepare(&filter_input)
                 },
             );
-            transforms.and(others)?;
+            predicted.and(filtered)?;
             let count = layouts.iter().map(|plane| plane.len).sum();
             let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
-            times.prepare += start.elapsed();
+            times.prepare += start.elapsed() - waited;
             times.levels = predict.level_count();
 
             let start = Instant::now();
-            let submitted = submitter.join().map_err(|_| Error::Stopped)??;
-            let Submitter { references, submission, points, queue, .. } = submitted;
-            let used = plan.blends.iter().filter_map(|step| match step.blend {
-                Blend::Bawp { reference, .. } => u32::try_from(reference).ok(),
-                _ => None,
-            });
-            references.fetch(used.fold(0, |all, i| all | 1 << i), &reference)?;
+            references.fetch(used, &reference)?;
             times.references += start.elapsed();
             reference_table.write(0, &Reference::table(header, references));
 
@@ -503,7 +565,7 @@ impl Slot {
                 }
                 // The device may have waited for this submission.
                 context.write_timestamp(commands, 2);
-                transform.record(commands, batch, seq.bit_depth.into(), residuals);
+                transform.record(commands, &transforms, seq.bit_depth.into(), residuals);
                 barrier(device, commands, SHADER_ACCESS, SHADER_ACCESS);
                 context.write_timestamp(commands, 3);
                 predict.record(commands, samples, residuals, reference_table.raw);

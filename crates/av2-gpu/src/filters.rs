@@ -10,6 +10,7 @@ use av2_decoder::{filters::gdf_tables, Stage, SubPu, SubPus};
 use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
 use rayon::prelude::*;
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -86,6 +87,20 @@ pub(crate) struct FilterInput {
     frame: FrameInfo,
     units: Vec<u32>,
     side: Vec<i32>,
+    /// What [`FilterInput::add_rows`] needs for each plane, unless there is nothing to add.
+    unit_planes: Vec<UnitPlane>,
+}
+
+/// The parts of blocks from the row `first` on, in 4x4 luma units.
+#[derive(Clone, Copy)]
+pub(crate) struct SubPuRows<'a> {
+    pub first: usize,
+    pub grids: Option<&'a [Grid<SubPu>; 2]>,
+}
+
+impl SubPuRows<'_> {
+    /// Rows that the ones after them need, which is one row of 4x4 chroma units.
+    pub const BEFORE: usize = 2;
 }
 
 fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
@@ -99,7 +114,9 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl FilterInput {
-    pub fn new(frame: &CodedFrame, sub_pus: &SubPus, planes: &[PlaneLayout]) -> Self {
+    /// This does not need the motion vectors, but `add_rows` must follow for all rows.
+    pub fn new(frame: &CodedFrame, planes: &[PlaneLayout]) -> Self {
+        let mut unit_planes = Vec::new();
         let units = planes.iter().map(|plane| plane.width / 4 * (plane.height / 4)).sum();
         let mut units = Vec::with_capacity(units);
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
@@ -191,7 +208,11 @@ impl FilterInput {
             info.unit_stride = (plane.width / 4) as i32;
             match tip {
                 Some(tip) => tip_units(seq, h, tip, plane, (ss_x, ss_y), &mut units),
-                None => plane_units(frame, sub_pus, i, (ss_x, ss_y), &mut units),
+                None => {
+                    let plane = UnitPlane::new(frame, i, (ss_x, ss_y), units.len());
+                    units.resize(units.len() + plane.rows * plane.columns.len(), 0);
+                    unit_planes.push(plane);
+                }
             }
 
             let lr = &h.lr[i];
@@ -247,7 +268,15 @@ impl FilterInput {
             gdf_pix_scale: h.gdf.as_ref().map_or(0, |g| g.pix_scale),
             planes: infos,
         };
-        Self { frame, units, side }
+        Self { frame, units, side, unit_planes }
+    }
+
+    /// Adds some rows of 4x4 luma units. Their start and end must be multiples of 64, or the end
+    /// of the frame. `sub_pus` must also contain [`SubPuRows::BEFORE`] rows before them.
+    pub fn add_rows(&mut self, frame: &CodedFrame, rows: Range<usize>, sub_pus: SubPuRows) {
+        for (i, plane) in self.unit_planes.iter().enumerate() {
+            plane.add_rows(frame, i, rows.clone(), sub_pus, &mut self.units);
+        }
     }
 }
 
@@ -256,7 +285,7 @@ fn tip_output(h: &FrameHeader) -> Option<&TipParams> {
     h.inter.as_ref().map(|inter| &inter.tip).filter(|tip| tip.mode == TipFrameMode::AsOutput)
 }
 
-/// Like [`plane_units`] for the deblocking filter for TIP process, section 7.16.
+/// Like [`UnitPlane`] for the deblocking filter for TIP process, section 7.16.
 fn tip_units(
     seq: &SequenceHeader,
     h: &FrameHeader,
@@ -430,98 +459,123 @@ fn write_units_portable(
     }
 }
 
-/// Appends one word for each 4x4 unit of a plane. The bits are those of the constants
-/// in shaders/filters.glsl, with log2 of the filter size for the left and the top edge
-/// minus 2 from bits 3 and 6, and the quantizer index from bit 16.
-fn plane_units(
-    frame: &CodedFrame,
-    sub_pus: &SubPus,
-    plane: usize,
-    (ss_x, ss_y): (u32, u32),
-    units: &mut Vec<u32>,
-) {
-    let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
-    let block_map = &parsed.block_map[usize::from(plane > 0)];
-    let tx_map = &parsed.tx_map[plane];
-    let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
-    let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
-    let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
-    let blocks: Vec<_> = parsed
-        .blocks
-        .iter()
-        .map(|b| {
-            let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
-            let (row, col, size) = if plane > 0 {
-                (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
-            } else {
-                (b.mi_row, b.mi_col, b.size)
-            };
-            let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
-            if b.skip && b.is_inter && b.has_luma {
-                word |= BlockEdges::SKIP;
-            }
-            if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
-                word |= BlockEdges::INACTIVE;
-            }
-            // Max_Tx_Size_Rect
-            let size = (size.width().min(64), size.height().min(64));
-            BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
-        })
-        .collect();
-    let across_tiles = !seq.disable_loopfilters_across_tiles;
-    let is_start =
-        |starts: &[u32], at: usize| starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at);
-    let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
-    // For `write_units`
-    let columns: Vec<[u32; 2]> = (0..cols)
-        .map(|col| {
-            let tile_edge = is_start(&h.tiles.col_starts, col << ss_x);
-            let filtered = across_tiles || !tile_edge;
-            [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
-        })
-        .collect();
+/// The words for the 4x4 units of a plane. The bits are those of the constants in
+/// shaders/filters.glsl, with log2 of the filter size for the left and the top edge minus 2
+/// from bits 3 and 6, and the quantizer index from bit 16.
+struct UnitPlane {
+    subsampling: (u32, u32),
+    /// Position of the first one
+    offset: usize,
+    rows: usize,
+    blocks: Vec<BlockEdges>,
+    /// For `write_units`
+    columns: Vec<[u32; 2]>,
+}
 
-    let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
-        to.transforms.clear();
-        to.transforms.push(tx_map.at(row, 0));
-        to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
-        read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
-        // Most rows have the same blocks as the one above them.
-        if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
-            to.words.clone_from(&above.words);
-            to.sizes.clone_from(&above.sizes);
-        } else {
-            to.words.clear();
-            to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
-            to.sizes.clear();
-            to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
-        }
-        match sub_pus {
-            Some(sub_pus) => {
-                read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
-                for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
-                    *own = if own.is_none() { size } else { *own };
+impl UnitPlane {
+    fn new(frame: &CodedFrame, plane: usize, (ss_x, ss_y): (u32, u32), offset: usize) -> Self {
+        let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
+        let blocks: Vec<_> = parsed
+            .blocks
+            .iter()
+            .map(|b| {
+                let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
+                let (row, col, size) = if plane > 0 {
+                    (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
+                } else {
+                    (b.mi_row, b.mi_col, b.size)
+                };
+                let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
+                if b.skip && b.is_inter && b.has_luma {
+                    word |= BlockEdges::SKIP;
                 }
+                if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
+                    word |= BlockEdges::INACTIVE;
+                }
+                // Max_Tx_Size_Rect
+                let size = (size.width().min(64), size.height().min(64));
+                BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
+            })
+            .collect();
+        let across_tiles = !seq.disable_loopfilters_across_tiles;
+        let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
+        let columns: Vec<[u32; 2]> = (0..cols)
+            .map(|col| {
+                let tile_edge = is_tile_start(h, &h.tiles.col_starts, col << ss_x);
+                let filtered = across_tiles || !tile_edge;
+                [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
+            })
+            .collect();
+
+        Self { subsampling: (ss_x, ss_y), offset, rows, blocks, columns }
+    }
+
+    fn add_rows(
+        &self,
+        frame: &CodedFrame,
+        plane: usize,
+        luma_rows: Range<usize>,
+        sub_pus: SubPuRows,
+        units: &mut [u32],
+    ) {
+        let Self { subsampling: (ss_x, ss_y), offset, rows, ref blocks, ref columns } = *self;
+        let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
+        let block_map = &parsed.block_map[usize::from(plane > 0)];
+        let tx_map = &parsed.tx_map[plane];
+        let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
+        let SubPuRows { first, grids } = sub_pus;
+        let sub_pus = grids.filter(|_| filters_sub_pus);
+        let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
+        let across_tiles = !seq.disable_loopfilters_across_tiles;
+        let cols = columns.len();
+        let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
+            to.transforms.clear();
+            to.transforms.push(tx_map.at(row, 0));
+            to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
+            read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
+            // Most rows have the same blocks as the one above them.
+            if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
+                to.words.clone_from(&above.words);
+                to.sizes.clone_from(&above.sizes);
+            } else {
+                to.words.clear();
+                to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
+                to.sizes.clear();
+                to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
             }
-            None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
-            None => to.sub_pus.resize(cols + 1, SubPu::default()),
-        }
-    };
-    let start = units.len();
-    units.resize(start + rows * cols, 0);
-    // Several bands for each task, because starting one takes some time as well.
-    let bands = units[start..].par_chunks_mut(cols * 32).enumerate().with_min_len(4);
-    bands.for_each_init(<[UnitRow; 2]>::default, |[above, own], (band, units)| {
-        read((band * 32).saturating_sub(1), None, above);
-        for (i, units) in units.chunks_exact_mut(cols).enumerate() {
-            let row = band * 32 + i;
-            read(row, Some(above), own);
-            let has_top = row > 0 && (across_tiles || !is_start(&h.tiles.row_starts, row << ss_y));
-            let top_mask = if has_top { !0 } else { !TOP_EDGE };
-            write_units(units, own, above, &columns, top_mask);
-            std::mem::swap(above, own);
-        }
-    });
+            match sub_pus {
+                Some(sub_pus) => {
+                    read_units(sub_pus.row((row << ss_y) - first), ss_x, cols, &mut to.sub_pus);
+                    for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
+                        *own = if own.is_none() { size } else { *own };
+                    }
+                }
+                None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
+                None => to.sub_pus.resize(cols + 1, SubPu::default()),
+            }
+        };
+        let [start, end] = [luma_rows.start, luma_rows.end].map(|row| (row >> ss_y).min(rows));
+        // Several bands for each task, because starting one takes some time as well.
+        let units = &mut units[offset..][start * cols..end * cols];
+        let bands = units.par_chunks_mut(cols * 32).enumerate().with_min_len(4);
+        bands.for_each_init(<[UnitRow; 2]>::default, |[above, own], (band, units)| {
+            let first = start + band * 32;
+            read(first.saturating_sub(1), None, above);
+            for (i, units) in units.chunks_exact_mut(cols).enumerate() {
+                let row = first + i;
+                read(row, Some(above), own);
+                let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
+                let has_top = row > 0 && (across_tiles || !is_start);
+                let top_mask = if has_top { !0 } else { !TOP_EDGE };
+                write_units(units, own, above, columns, top_mask);
+                std::mem::swap(above, own);
+            }
+        });
+    }
+}
+
+fn is_tile_start(h: &FrameHeader, starts: &[u32], at: usize) -> bool {
+    starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at)
 }
 
 const LEFT_EDGE: u32 = 1;
@@ -640,7 +694,7 @@ impl FilterPass {
 
     /// Uploads everything but the samples, after [`FilterPass::reserve`].
     pub(crate) fn prepare(&mut self, input: &FilterInput) -> Result<()> {
-        let FilterInput { frame, units, side } = input;
+        let FilterInput { frame, units, side, .. } = input;
         let (context, upload) = (&self.context, MemoryUse::Upload);
         self.frame.write(0, &[*frame]);
         let buffer = Buffer::reserve(&mut self.units, context, units.len(), upload)?;
@@ -766,7 +820,9 @@ impl FilterPass {
         let layouts = PlaneLayout::of(planes);
         let mut times = FilterTimes::default();
         let start = Instant::now();
-        let input = FilterInput::new(frame, sub_pus, &layouts);
+        let mut input = FilterInput::new(frame, &layouts);
+        let sub_pus = SubPuRows { first: 0, grids: sub_pus.as_ref() };
+        input.add_rows(frame, 0..frame.header.mi_rows as usize, sub_pus);
         times.prepare = start.elapsed();
         let start = Instant::now();
         self.reserve(frame, &layouts, MemoryUse::Upload)?;

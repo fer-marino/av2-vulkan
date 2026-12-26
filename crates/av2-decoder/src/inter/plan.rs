@@ -159,7 +159,7 @@ impl InterPlan {
     }
 
     /// Must follow the last slice.
-    pub fn finish(&mut self) {
+    fn finish(&mut self) {
         // Slices take blocks from several tiles.
         self.blends.sort_by_key(|step| step.block);
     }
