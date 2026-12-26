@@ -204,7 +204,7 @@ pub(crate) struct SaveTask {
     context: Arc<Context>,
     frame: Arc<CodedFrame>,
     slice: usize,
-    motion: UnrefinedMotion,
+    motion: Receiver<UnrefinedMotion>,
     /// The submission that writes `refined`.
     submission: Point,
     refined: RefinedMotion,
@@ -217,13 +217,14 @@ pub(crate) struct SaveTask {
 impl SaveTask {
     fn run(self) {
         let Self { context, frame, slice, motion, submission, refined, time, trace } = self;
-        let positions = motion.positions();
-        let first = positions.start;
         let complete = context.wait(submission);
         let start = Instant::now();
-        let refined = complete.and_then(|()| refined.read(positions));
-        let saved = refined.map(|refined| {
-            motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from)))
+        let saved = complete.and_then(|()| {
+            let motion = motion.recv().map_err(|_| Error::Stopped)?;
+            let positions = motion.positions();
+            let first = positions.start;
+            let refined = refined.read(positions)?;
+            Ok(motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from))))
         });
         *time.lock().unwrap_or_else(|e| e.into_inner()) += start.elapsed();
         // After an error of the device, submitting the next frame fails too.
@@ -238,17 +239,24 @@ impl SaveTask {
 /// The motion vectors of a slice, for [`SaveTask`].
 struct Save {
     slice: usize,
-    motion: UnrefinedMotion,
+    /// The thread that derived them sends this at the latest while the device refines them.
+    motion: Receiver<UnrefinedMotion>,
     derived: Instant,
 }
 
 /// The inter prediction of a slice of a frame.
 struct InterTask {
     slice: usize,
-    /// The parts whose refined motion vectors later frames wait for, and what to do with these
-    refined: (InterInput, Vec<Save>),
+    kind: TaskKind,
+    part: InterPart,
+}
+
+enum TaskKind {
+    /// The parts whose refined motion vectors later frames wait for. This task comes first, if
+    /// there are any.
+    Refined,
     /// All others. A slice without refined parts can still have something to save.
-    rest: (InterInput, Vec<Save>),
+    Rest,
 }
 
 /// At most this many threads derive the motion vectors of a frame. Only one at a time can
@@ -300,26 +308,37 @@ impl MotionWorker<'_, '_> {
             times.wait += waited;
             times.motion += (derived - start).saturating_sub(waited);
 
-            let motion = UnrefinedMotion::new(frame, deriver.motion(), slice);
-            let mut saves = Vec::new();
-            if motion.is_complete() {
-                frame.share_motion(slice, Some(motion.finish(frame, |_| [[0; 2]; 2])));
-            } else {
-                saves.push(Save { slice, motion, derived });
+            // What later frames wait for goes to the device before everything else.
+            let send = |kind, planned: &[_], warps: &[_], save: Option<Save>| {
+                let input = InterInput::new(seq, header, planned, warps);
+                let part = (input, save.into_iter().collect());
+                // Unless the thread has stopped after an error, which it returns at the end.
+                let _ = tasks.send(InterTask { slice, kind, part });
+            };
+            let (sender, receiver) = channel();
+            let mut save = Some(Save { slice, motion: receiver, derived });
+            let mut plan = InterPlan::default();
+            plan.add_refined(frame, deriver.motion(), slice);
+            if submissions == Submissions::Split && !plan.refined.is_empty() {
+                send(TaskKind::Refined, &plan.refined, &plan.warps, save.take());
+                plan = InterPlan::default();
             }
-            times.save += derived.elapsed();
+            let planned = Instant::now();
+            times.prepare += planned - derived;
+
+            let motion = UnrefinedMotion::new(frame, deriver.motion(), slice);
+            if save.is_some() && motion.is_complete() {
+                frame.share_motion(slice, Some(motion.finish(frame, |_| [[0; 2]; 2])));
+                save = None;
+            } else {
+                let _ = sender.send(motion);
+            }
+            times.save += planned.elapsed();
 
             let start = Instant::now();
-            let mut plan = InterPlan::default();
-            plan.add_slice(frame, deriver.motion(), slice);
-            if submissions == Submissions::Frame {
-                plan.parts.append(&mut plan.refined);
-            }
-            let input = |parts| InterInput::new(seq, header, parts, &plan.warps);
-            let (refined, rest) = (input(&plan.refined), input(&plan.parts));
-            let (early, late) = if refined.is_empty() { (vec![], saves) } else { (saves, vec![]) };
-            // Unless the thread has stopped after an error, which it returns at the end.
-            let _ = tasks.send(InterTask { slice, refined: (refined, early), rest: (rest, late) });
+            plan.add_rest(frame, deriver.motion(), slice);
+            plan.parts.append(&mut plan.refined);
+            send(TaskKind::Rest, &plan.parts, &plan.warps, save);
             times.prepare += start.elapsed();
         }
         Ok(times)
@@ -388,10 +407,11 @@ impl Submitter<'_, '_> {
             }
             if !new.is_empty() {
                 for task in new {
-                    if !task.refined.0.is_empty() {
-                        refined.insert(task.slice, task.refined);
-                    }
-                    rest.insert(task.slice, task.rest);
+                    let parts = match task.kind {
+                        TaskKind::Refined => &mut refined,
+                        TaskKind::Rest => &mut rest,
+                    };
+                    parts.insert(task.slice, task.part);
                 }
                 continue;
             }

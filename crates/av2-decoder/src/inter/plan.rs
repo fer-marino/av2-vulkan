@@ -184,28 +184,51 @@ impl InterPlan {
 
     /// Adds the blocks of a slice of the frame, whose motion must be known.
     pub fn add_slice(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
+        self.add_refined(frame, motion, slice);
+        self.add_rest(frame, motion, slice);
+    }
+
+    /// Adds only the parts of a slice whose refined motion vectors later frames need.
+    pub fn add_refined(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
+        self.add_blocks(frame, motion, slice, true);
+    }
+
+    /// Adds the parts of a slice that [`InterPlan::add_refined`] leaves out.
+    pub fn add_rest(&mut self, frame: &CodedFrame, motion: &FrameMotion, slice: usize) {
+        self.add_blocks(frame, motion, slice, false);
+    }
+
+    fn add_blocks(
+        &mut self,
+        frame: &CodedFrame,
+        motion: &FrameMotion,
+        slice: usize,
+        is_refined: bool,
+    ) {
         let Some(header) = &frame.header.inter else { return };
         let predictor = InterPredictor::new(frame, header, motion, &[]);
         if predictor.is_tip_output() {
-            self.add_tip(&predictor, slice);
+            if is_refined {
+                self.add_tip(&predictor, slice);
+            }
         } else {
             for index in motion.blocks_in(slice) {
                 let b = &frame.parsed.blocks[index];
                 if b.is_inter && b.inter.intrabc.is_none() {
-                    self.add_block(&predictor, index);
+                    self.add_block(&predictor, index, is_refined);
                 }
             }
         }
     }
 
-    fn add_block(&mut self, predictor: &InterPredictor, index: usize) {
+    fn add_block(&mut self, predictor: &InterPredictor, index: usize, is_refined: bool) {
         let b = &predictor.frame.parsed.blocks[index];
         let (planes, shares_chroma) = predictor.planes_of(b);
-        let unit = predictor.unit(index);
-        if planes != 0 {
-            self.add_unit(predictor, &unit, planes);
+        let stores = planes & LUMA != 0 && stores_refined_mvs(predictor.frame, b);
+        if planes != 0 && stores == is_refined {
+            self.add_unit(predictor, &predictor.unit(index), planes);
         }
-        if !shares_chroma {
+        if !shares_chroma || is_refined {
             return;
         }
         let (row, col) = (usize::from(b.chroma_mi_row), usize::from(b.chroma_mi_col));

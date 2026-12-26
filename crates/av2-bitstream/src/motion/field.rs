@@ -139,10 +139,6 @@ impl MotionField {
         saved: impl Fn(usize) -> Option<SavedRows<'s>>,
     ) {
         let Some(own) = self.slices.get(slice) else { return };
-        for projection in &trajectories.projections {
-            projection.saved[slice].get_or_init(|| saved(projection.source));
-        }
-        let projections = &trajectories.projections;
         let Layout { unit_log2, rows, cols, .. } = trajectories.layout;
         let slice_rows = SLICE_ROWS8.min(rows - slice * SLICE_ROWS8);
         let mut slice_mvs = vec![FieldMv::NOTHING; slice_rows * cols];
@@ -151,19 +147,25 @@ impl MotionField {
             _ => None,
         };
         let mut sampled = SampledField::default();
-        for (index, mvs) in slice_mvs.chunks_mut(cols << unit_log2).enumerate() {
-            let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
-            let top = slice * SLICE_ROWS8 + (index << unit_log2);
-            let mut band = Band { header, layout, top, mvs, sampled: &mut sampled };
-            for projection in projections {
-                band.project_frame(projection);
+        let mut for_bands = |run: &mut dyn FnMut(Band)| {
+            for (index, mvs) in slice_mvs.chunks_mut(cols << unit_log2).enumerate() {
+                let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
+                let top = slice * SLICE_ROWS8 + (index << unit_log2);
+                run(Band { header, layout, top, mvs, sampled: &mut sampled });
             }
+        };
+        // `saved` can wait for a while, so do what is possible before that.
+        for projection in &trajectories.projections {
+            projection.saved[slice].get_or_init(|| saved(projection.source));
+            for_bands(&mut |mut band| band.project_frame(projection));
+        }
+        for_bands(&mut |mut band| {
             if header.tip.mode == TipFrameMode::Disabled {
                 band.fill_gaps();
             } else if let Some(distance) = tip_distance {
                 band.prepare_tip(distance);
             }
-        }
+        });
         own.get_or_init(|| slice_mvs);
     }
 }
