@@ -232,8 +232,8 @@ impl TransformPass {
         self.times
     }
 
-    /// Uploads a batch for `target` and creates the pipelines it needs.
-    pub(crate) fn prepare(&mut self, batch: &TransformBatch, target: vk::Buffer) -> Result<()> {
+    /// Uploads a batch and creates the pipelines it needs. No submission may use the last one.
+    pub(crate) fn prepare(&mut self, batch: &TransformBatch) -> Result<()> {
         for &key in batch.parts.iter().flat_map(BTreeMap::keys) {
             self.add_shader(key)?;
         }
@@ -252,9 +252,16 @@ impl TransformPass {
             at += group.len();
         }
         coefs.write(0, &batch.coefs);
-        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
         self.times.upload = start.elapsed();
         Ok(())
+    }
+
+    /// Sets where the prepared batch adds or stores its residuals.
+    pub(crate) fn set_target(&self, target: vk::Buffer) {
+        let (Some(blocks), Some(coefs)) = (&self.blocks, &self.coefs) else {
+            panic!("prepare() comes first");
+        };
+        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
     }
 
     /// Records the transforms of a part of the prepared batch.
@@ -301,7 +308,8 @@ impl TransformPass {
         let start = Instant::now();
         samples.write(0, plane);
         let uploaded = start.elapsed();
-        self.prepare(batch, target)?;
+        self.prepare(batch)?;
+        self.set_target(target);
         let mut times = self.times;
         times.allocate += allocated;
         times.upload += uploaded;

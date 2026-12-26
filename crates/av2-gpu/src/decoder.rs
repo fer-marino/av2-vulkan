@@ -1,6 +1,7 @@
 use crate::{
     frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions},
     trace::Trace,
+    transform::TransformPass,
     Context, Error, FrameTimes, GrainPass, Picture, Result,
 };
 use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
@@ -21,6 +22,8 @@ const FRAMES_IN_FLIGHT: usize = 8;
 const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one.
 const MAX_FRAME_THREADS: usize = 48;
+/// Frames whose input is uploaded while they wait for their turn on the device.
+const FRAMES_WAITING: usize = 4;
 /// Threads that store refined motion vectors. Mostly they wait for the device.
 const SAVE_THREADS: usize = 8;
 
@@ -85,47 +88,66 @@ pub struct Waits {
     pub device: Duration,
 }
 
-struct Slots {
+/// Things that jobs use in the order of the stream, because they wait for earlier frames while
+/// they have one.
+struct Line<T> {
+    queue: Mutex<Queue<T>>,
+    changed: Condvar,
+}
+
+struct Queue<T> {
     /// Those that no thread uses, the one with the oldest frame first.
-    free: VecDeque<Slot>,
+    free: VecDeque<T>,
     /// The number of the job that gets the next one.
     next: u64,
 }
 
-/// The right of a job to take a slot. Frames take them in the order of the stream, because
-/// they wait for earlier frames while they have one. A job that ends early passes.
-struct Turn<'a> {
-    workshop: &'a Workshop,
+impl<T> Line<T> {
+    fn new(free: VecDeque<T>) -> Self {
+        Self { queue: Mutex::new(Queue { free, next: 0 }), changed: Condvar::new() }
+    }
+
+    fn put(&self, item: T) {
+        lock(&self.queue).free.push_back(item);
+        self.changed.notify_all();
+    }
+}
+
+/// The right of a job to take something from a line. A job that ends early passes.
+struct Turn<'a, T> {
+    line: &'a Line<T>,
     number: u64,
     is_over: bool,
 }
 
-impl<'a> Turn<'a> {
-    fn wait(&self, needs_slot: bool) -> MutexGuard<'a, Slots> {
-        let slots = lock(&self.workshop.slots);
-        let must_wait =
-            |slots: &mut Slots| slots.next != self.number || needs_slot && slots.free.is_empty();
-        let slots = self.workshop.slots_changed.wait_while(slots, must_wait);
-        slots.unwrap_or_else(|e| e.into_inner())
+impl<'a, T> Turn<'a, T> {
+    fn new(line: &'a Line<T>, job: &Job) -> Self {
+        Self { line, number: job.number, is_over: false }
     }
 
-    /// Waits until the device is done with an old frame.
-    fn take_slot(mut self) -> Slot {
-        let mut slots = self.wait(true);
+    fn wait(&self, needs_item: bool) -> MutexGuard<'a, Queue<T>> {
+        let must_wait =
+            |queue: &mut Queue<T>| queue.next != self.number || needs_item && queue.free.is_empty();
+        let queue = self.line.changed.wait_while(lock(&self.line.queue), must_wait);
+        queue.unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(mut self) -> T {
+        let mut queue = self.wait(true);
         self.is_over = true;
-        slots.next += 1;
-        let slot = slots.free.pop_front().expect("there is one");
-        drop(slots);
-        self.workshop.slots_changed.notify_all();
-        slot
+        queue.next += 1;
+        let item = queue.free.pop_front().expect("there is one");
+        drop(queue);
+        self.line.changed.notify_all();
+        item
     }
 }
 
-impl Drop for Turn<'_> {
+impl<T> Drop for Turn<'_, T> {
     fn drop(&mut self) {
         if !self.is_over {
             self.wait(false).next += 1;
-            self.workshop.slots_changed.notify_all();
+            self.line.changed.notify_all();
         }
     }
 }
@@ -134,8 +156,9 @@ impl Drop for Turn<'_> {
 struct Workshop {
     context: Arc<Context>,
     jobs: Mutex<Receiver<Job>>,
-    slots: Mutex<Slots>,
-    slots_changed: Condvar,
+    /// For the input of frames that wait for a slot. There are more of these than slots.
+    uploads: Line<TransformPass>,
+    slots: Line<Slot>,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
     trace: Option<Arc<Trace>>,
 }
@@ -154,16 +177,24 @@ impl Workshop {
     }
 
     fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<()> {
-        let turn = Turn { workshop: self, number: job.number, is_over: false };
+        let upload_turn = Turn::new(&self.uploads, job);
+        let slot_turn = Turn::new(&self.slots, job);
         let task = job.task.take().ok_or(Error::Stopped)?;
         let start = Instant::now();
         let frame = task.run()?;
         let symbols = Instant::now();
         let order = frame.header.order_hint;
         let frame = PreparedFrame::new(&self.context, frame.into(), Submissions::Split);
+        let mut transform = upload_turn.take();
+        if let Err(error) = frame.upload(&mut transform) {
+            self.uploads.put(transform);
+            return Err(error);
+        }
         let prepared = Instant::now();
-        let mut slot = turn.take_slot();
+        // Waits until the device is done with an old frame.
+        let mut slot = slot_turn.take();
         let finished = slot.finish();
+        self.uploads.put(slot.replace_transform(transform));
         let free = Instant::now();
         let reference = |i: usize| job.refs.get(i)?.as_ref()?.wait().cloned();
         let announce = |picture: &Arc<Picture>| {
@@ -189,8 +220,7 @@ impl Workshop {
                 trace.add_frame(order, steps, [own.wait, own.references]);
             }
         }
-        lock(&self.slots).free.push_back(slot);
-        self.slots_changed.notify_all();
+        self.slots.put(slot);
         finished?;
         decoded.map(drop)
     }
@@ -220,6 +250,8 @@ impl Decoder {
         let setting = |name| std::env::var(name).ok().and_then(|value| value.parse().ok());
         let in_flight = setting("AV2_FRAMES").unwrap_or(FRAMES_IN_FLIGHT).max(1);
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
+        let uploads = (0..FRAMES_WAITING).map(|_| TransformPass::for_residuals(context));
+        let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -234,8 +266,8 @@ impl Decoder {
         let workshop = Arc::new(Workshop {
             context: context.clone(),
             jobs: Mutex::new(tasks),
-            slots: Mutex::new(Slots { free: slots, next: 0 }),
-            slots_changed: Condvar::new(),
+            uploads: Line::new(uploads),
+            slots: Line::new(slots),
             times: times.clone(),
             trace: Trace::new().map(Arc::new),
         });

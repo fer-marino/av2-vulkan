@@ -157,6 +157,11 @@ impl PreparedFrame {
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
     }
+
+    /// Uploads the largest part of the input. [`Slot::replace_transform`] takes the pass.
+    pub fn upload(&self, transform: &mut TransformPass) -> Result<()> {
+        transform.prepare(&self.transforms)
+    }
 }
 
 /// The steps of the inter blocks in a band.
@@ -588,7 +593,13 @@ impl Slot {
         })
     }
 
-    /// Uploads and submits a frame. `reference` waits until the slot of a reference, given by
+    /// Sets the pass with the transform blocks of the next frame, and returns the last one. The
+    /// slot must not have a pending frame.
+    pub fn replace_transform(&mut self, transform: TransformPass) -> TransformPass {
+        std::mem::replace(&mut self.transform, transform)
+    }
+
+    /// Submits a frame after [`Slot::replace_transform`]. `reference` waits until the slot of a reference, given by
     /// its index in `ref_frame_idx`, has started. `announce` gets the picture as soon as
     /// other frames can refer to it; if this fails later, the caller must tell its progress.
     /// Waits also for the submission of rows of the references and for motion vectors of
@@ -735,9 +746,9 @@ impl Slot {
             workers[slice % threads].slices.push(turn);
         }
         team.scope(|scope| {
-            let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
+            let (own_frame, own_layouts) = (&*frame, &*layouts);
             let uploads = scope.spawn(move || {
-                transform.prepare(own_transforms, residuals)?;
+                transform.set_target(residuals);
                 filters.prepare(&filter_input)?;
                 let blocks = match input {
                     PreparedPredict::Ready(input) => {
@@ -892,6 +903,7 @@ impl FramePass {
             self.times = times;
         }
         frame.times.wait += start.elapsed();
+        frame.upload(&mut slot.transform)?;
         let reference = |i: usize| Some(refs.get(i)?.as_ref()?.picture.clone());
         let saver = self.savers.sender();
         slot.start(frame, reference, |_| (), last, saver, &None)
