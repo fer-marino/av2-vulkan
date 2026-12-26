@@ -24,7 +24,7 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     sync::{
-        mpsc::{channel, Receiver, Sender, TryRecvError},
+        mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
     },
     thread::JoinHandle,
@@ -198,37 +198,35 @@ pub(crate) enum Submissions {
 pub(crate) struct SaveTask {
     context: Arc<Context>,
     frame: Arc<CodedFrame>,
-    /// In the order of the slices
-    saves: Vec<Save>,
+    slice: usize,
+    motion: UnrefinedMotion,
     /// The submission that writes `refined`.
     submission: Point,
     refined: RefinedMotion,
     /// The sum for the frame
     time: Arc<Mutex<Duration>>,
-    /// Where to add when the steps ended, and when the submission did
-    trace: Option<(Arc<Trace>, Instant)>,
+    /// Where to add when the steps ended, and those so far
+    trace: Option<(Arc<Trace>, [Instant; 2])>,
 }
 
 impl SaveTask {
     fn run(self) {
-        let Self { context, frame, saves, submission, refined, time, trace } = self;
+        let Self { context, frame, slice, motion, submission, refined, time, trace } = self;
+        let positions = motion.positions();
+        let first = positions.start;
         let complete = context.wait(submission);
         let start = Instant::now();
-        for Save { slice, motion, derived } in saves {
-            let positions = motion.positions();
-            let first = positions.start;
-            let refined = complete.as_ref().ok().and_then(|()| refined.read(positions).ok());
-            let saved = refined.map(|refined| {
-                motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from)))
-            });
-            // After an error of the device, submitting the next frame fails too.
-            frame.share_motion(slice, saved);
-            if let Some((trace, submitted)) = &trace {
-                let steps = [derived, *submitted, start, Instant::now()];
-                trace.add_slice(frame.header.order_hint, slice, steps);
-            }
-        }
+        let refined = complete.and_then(|()| refined.read(positions));
+        let saved = refined.map(|refined| {
+            motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from)))
+        });
         *time.lock().unwrap_or_else(|e| e.into_inner()) += start.elapsed();
+        // After an error of the device, submitting the next frame fails too.
+        frame.share_motion(slice, saved.ok());
+        if let Some((trace, [derived, submitted])) = trace {
+            let steps = [derived, submitted, start, Instant::now()];
+            trace.add_slice(frame.header.order_hint, slice, steps);
+        }
     }
 }
 
@@ -252,9 +250,6 @@ struct InterTask {
 /// work on the blocks; the others do what comes before and after that for other slices.
 const MOTION_THREADS: usize = 3;
 
-/// About as long as deriving the blocks of a slice takes.
-const SPIN_TIME: Duration = Duration::from_micros(100);
-
 /// Derives the motion vectors of a frame and plans the inter prediction.
 struct MotionWorker<'d, 'a> {
     frame: &'a Arc<CodedFrame>,
@@ -271,19 +266,6 @@ struct SliceTurn<'d, 'a> {
     /// Receives nothing after an error in an earlier slice.
     own: Receiver<BlockDeriver<'d, 'a>>,
     next: Sender<BlockDeriver<'d, 'a>>,
-}
-
-/// Waits for a value that probably arrives sooner than the system can wake a thread up.
-fn receive_soon<T>(receiver: &Receiver<T>) -> Result<T> {
-    let start = Instant::now();
-    while start.elapsed() < SPIN_TIME {
-        match receiver.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(TryRecvError::Disconnected) => return Err(Error::Stopped),
-            Err(TryRecvError::Empty) => std::hint::spin_loop(),
-        }
-    }
-    receiver.recv().map_err(|_| Error::Stopped)
 }
 
 impl MotionWorker<'_, '_> {
@@ -303,7 +285,7 @@ impl MotionWorker<'_, '_> {
             let turn = Instant::now();
             let mut blocks = match blocks {
                 Some(blocks) => blocks,
-                None => receive_soon(&own)?,
+                None => own.recv().map_err(|_| Error::Stopped)?,
             };
             waited += turn.elapsed();
             blocks.derive(slice)?;
@@ -390,55 +372,42 @@ impl Submitter<'_, '_> {
         // What is left of each slice
         let mut refined: BTreeMap<usize, InterPart> = BTreeMap::new();
         let mut rest: BTreeMap<usize, InterPart> = BTreeMap::new();
-        let mut new = None;
         let mut band = 0;
         while band < self.bands.count() {
-            for InterTask { slice, refined: own, rest: others } in
-                new.take().into_iter().chain(tasks.try_iter())
-            {
-                if !own.0.is_empty() {
-                    refined.insert(slice, own);
+            let slices = self.bands.slices(band);
+            let is_known = slices.clone().all(|slice| rest.contains_key(&slice));
+            let mut new: Vec<_> = tasks.try_iter().collect();
+            if new.is_empty() && refined.is_empty() && !is_known {
+                // The channel ends early after an error, which the other threads return.
+                new.push(tasks.recv().map_err(|_| Error::Stopped)?);
+            }
+            if !new.is_empty() {
+                for task in new {
+                    if !task.refined.0.is_empty() {
+                        refined.insert(task.slice, task.refined);
+                    }
+                    rest.insert(task.slice, task.rest);
                 }
-                rest.insert(slice, others);
+                continue;
             }
 
             // Later frames wait for the refined motion vectors. One submission for several
             // slices is faster.
-            let is_submitted =
-                |(input, _): &InterPart| self.references.are_submitted(&input.needed);
-            let (mut ready, mut waiting) = (Vec::new(), None);
-            let mut end = 0;
-            for &slice in refined.keys() {
-                let group = self.bands.group(slice);
-                if slice < end || !group.clone().all(|slice| rest.contains_key(&slice)) {
-                    continue;
-                }
-                end = group.end;
-                match refined.range(group.clone()).find(|(_, part)| !is_submitted(part)) {
-                    Some((_, (input, _))) => waiting = waiting.or(Some(input)),
-                    None => ready.push(group),
-                }
-            }
+            let is_ready = |_: &usize, (input, _): &mut InterPart| {
+                self.references.are_submitted(&input.needed)
+            };
+            let ready: Vec<_> = refined.extract_if(.., is_ready).map(|(_, part)| part).collect();
             if !ready.is_empty() {
-                let is_ready = |slice: &usize, _: &mut InterPart| {
-                    ready.iter().any(|group| group.contains(slice))
-                };
-                let parts = refined.extract_if(.., is_ready).map(|(_, part)| part).collect();
-                self.submit_refined(parts)?;
+                self.submit_refined(ready)?;
                 continue;
             }
-            let slices = self.bands.slices(band);
-            let is_known = slices.clone().all(|slice| rest.contains_key(&slice));
-            if !is_known || refined.range(slices.clone()).next().is_some() {
-                if let Some(input) = waiting {
+            if let Some((_, (input, _))) = refined.first_key_value() {
+                if !is_known || refined.keys().any(|slice| slices.contains(slice)) {
                     let start = Instant::now();
                     self.references.wait(&input.needed)?;
                     self.waited += start.elapsed();
-                } else {
-                    // The channel ends early after an error, which the other threads return.
-                    new = Some(tasks.recv().map_err(|_| Error::Stopped)?);
+                    continue;
                 }
-                continue;
             }
             if let Some(uploads) = uploads.take() {
                 passes = Some(uploads.join()??);
@@ -541,16 +510,16 @@ impl Submitter<'_, '_> {
     /// Lets other threads store motion vectors when the device has refined them.
     fn save(&self, parts: Vec<InterPart>, submission: Point) {
         let submitted = Instant::now();
-        let saves: Vec<_> = parts.into_iter().flat_map(|(_, saves)| saves).collect();
-        if !saves.is_empty() {
+        for Save { slice, motion, derived } in parts.into_iter().flat_map(|(_, saves)| saves) {
             let task = SaveTask {
                 context: self.context.clone(),
                 frame: self.frame.clone(),
-                saves,
+                slice,
+                motion,
                 submission,
                 refined: self.refined.clone(),
                 time: self.saved.clone(),
-                trace: self.trace.clone().map(|trace| (trace, submitted)),
+                trace: self.trace.clone().map(|trace| (trace, [derived, submitted])),
             };
             // If the thread has stopped, the end of the frame tells the others so.
             let _ = self.saver.send(task);
@@ -767,15 +736,9 @@ impl Slot {
         }
         team.scope(|scope| {
             let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
-            let transform = scope.spawn(move || {
-                transform.prepare(own_transforms, residuals)?;
-                Ok::<_, Error>(transform)
-            })?;
-            let filters = scope.spawn(move || {
-                filters.prepare(&filter_input)?;
-                Ok::<_, Error>(filters)
-            })?;
             let uploads = scope.spawn(move || {
+                transform.prepare(own_transforms, residuals)?;
+                filters.prepare(&filter_input)?;
                 let blocks = match input {
                     PreparedPredict::Ready(input) => {
                         predict.prepare(own_frame, &input, own_layouts, shared)?;
@@ -783,7 +746,6 @@ impl Slot {
                     }
                     PreparedPredict::NeedsMotion(blocks) => Some(blocks),
                 };
-                let (transform, filters) = (transform.join()??, filters.join()??);
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters, blocks })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;

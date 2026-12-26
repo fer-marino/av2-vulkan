@@ -176,7 +176,7 @@ pub fn blends(
 impl InterPlan {
     pub fn new(frame: &CodedFrame, motion: &FrameMotion) -> Self {
         let mut plan = Self::default();
-        for slice in 0..(frame.header.mi_rows as usize).div_ceil(slice_rows(&frame.header)) {
+        for slice in 0..(frame.header.mi_rows as usize).div_ceil(SLICE_ROWS) {
             plan.add_slice(frame, motion, slice);
         }
         plan
@@ -290,8 +290,7 @@ impl InterPlan {
         let (rows, cols) = predictor.size;
         let chroma = if predictor.has_chroma() { CHROMA } else { 0 };
         let size = predictor.tip_part_size();
-        let slice_rows = slice_rows(&predictor.frame.header);
-        let slice = slice * slice_rows..rows.min((slice + 1) * slice_rows);
+        let slice = slice * SLICE_ROWS..rows.min((slice + 1) * SLICE_ROWS);
         for row in slice.step_by(size / 4) {
             for col in (0..cols).step_by(size / 4) {
                 let unit = predictor.tip_unit(size);

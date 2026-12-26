@@ -47,17 +47,14 @@ impl RefFrame {
     }
 }
 
-/// Rows of the stored motion with the first one in 8x8 units. `None` if the frame has errors.
-type SharedRows = Option<(usize, Arc<SavedMotion>)>;
-
-/// The stored motion of a frame for each part of [`SHARED_ROWS`], which can become known on
-/// another thread.
+/// The stored motion of each slice of a frame, which can become known on another thread. `None` if the
+/// frame has errors.
 #[derive(Debug)]
-pub(crate) struct SharedMotion(pub Vec<OnceLock<SharedRows>>);
+pub(crate) struct SharedMotion(pub Vec<OnceLock<Option<SavedMotion>>>);
 
 impl SharedMotion {
     pub fn new(h: &FrameHeader) -> Self {
-        Self(vec![OnceLock::new(); (h.mi_rows as usize).div_ceil(crate::motion::SHARED_ROWS)])
+        Self(vec![OnceLock::new(); (h.mi_rows as usize).div_ceil(crate::SLICE_ROWS)])
     }
 }
 
