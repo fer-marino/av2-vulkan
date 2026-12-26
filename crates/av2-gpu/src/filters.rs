@@ -831,6 +831,7 @@ impl FilterPass {
             }
         }
         write_timestamp(0);
+        crate::probe::mark("deblock");
 
         let result = result_index(h, last);
         if result >= 1 {
@@ -842,6 +843,7 @@ impl FilterPass {
             }
         }
         write_timestamp(1);
+        crate::probe::mark("cdef");
 
         if result >= 1 && last >= Stage::Ccso {
             for plane in (0..layouts.len()).filter(|&plane| h.ccso[plane].is_some()) {
@@ -850,6 +852,7 @@ impl FilterPass {
             }
         }
         write_timestamp(2);
+        crate::probe::mark("ccso");
 
         if result == 2 {
             copy(b, c, RESTORATION_MARGIN);
@@ -864,6 +867,7 @@ impl FilterPass {
             }
         }
         write_timestamp(3);
+        crate::probe::mark("restore");
     }
 
     /// Filters the reconstructed `planes` in place up to and including the stage

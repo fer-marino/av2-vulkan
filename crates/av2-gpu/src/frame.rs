@@ -482,6 +482,7 @@ impl Submitter<'_, '_> {
             // They write different samples.
             inter.iter().for_each(|pass| pass.record(commands, samples));
             barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
+            probe::mark("refined");
         })?;
         self.points.push(point);
         self.log_submit("R", &parts, point, [begin, ready], &waits);
@@ -530,11 +531,14 @@ impl Submitter<'_, '_> {
                 wait(SHADER_ACCESS);
             }
             write_timestamp(1);
+            probe::mark("inter");
             transform.record(commands, transforms, band, seq.bit_depth.into());
             wait(SHADER_ACCESS);
+            probe::mark("transform");
             write_timestamp(2);
             predict.record(commands, band);
             wait(SHADER_ACCESS);
+            probe::mark("predict");
             write_timestamp(3);
             filters.record(commands, header, last, (bands, band), is_whole.then_some(4));
             wait(HOST_READ);
