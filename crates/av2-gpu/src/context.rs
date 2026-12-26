@@ -795,6 +795,7 @@ impl<T: Copy> Buffer<T> {
         if size > u64::from(context.limits.max_storage_buffer_range) {
             return Err(Error::Limit("maxStorageBufferRange"));
         }
+        let begin = crate::probe::now();
         let device = &context.device;
         let info = vk::BufferCreateInfo::default()
             .size(size)
@@ -833,6 +834,10 @@ impl<T: Copy> Buffer<T> {
         buffer.data = memory.data.cast();
         buffer.coherent = properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
         unsafe { device.bind_buffer_memory(raw, memory.raw, memory.offset)? };
+        crate::probe::log(format_args!(
+            "A {size} {memory_use:?} {begin:.3} {:.3}",
+            crate::probe::now()
+        ));
         Ok(buffer)
     }
 
@@ -907,6 +912,7 @@ impl<T: Copy> Buffer<T> {
 
 impl<T: Copy> Drop for Buffer<T> {
     fn drop(&mut self) {
+        let begin = crate::probe::now();
         unsafe {
             self.context.device.destroy_buffer(self.raw, None);
             match self.part.take() {
@@ -914,5 +920,7 @@ impl<T: Copy> Drop for Buffer<T> {
                 None => self.context.device.free_memory(self.memory, None),
             }
         }
+        let size = self.capacity * size_of::<T>();
+        crate::probe::log(format_args!("A {size} free {begin:.3} {:.3}", crate::probe::now()));
     }
 }
