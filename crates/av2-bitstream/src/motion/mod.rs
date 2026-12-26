@@ -180,6 +180,8 @@ struct Deriver<'a> {
     motion: FrameMotion,
     trajectories: Trajectories<'a>,
     next_slice: usize,
+    /// The first slice that is not in the motion field yet
+    next_projection: usize,
     mi_rows: usize,
     mi_cols: usize,
     /// Superblock size in 4x4 units.
@@ -205,7 +207,8 @@ pub fn derive_motion<'s>(
 ) -> Result<FrameMotion> {
     let mut deriver = MotionDeriver::new(frame);
     while !deriver.is_complete() {
-        deriver.derive_slice(|i, _| Some(SavedRows { motion: saved(i)?, first: 0 }))?;
+        let rows = |i, _| Some(SavedRows { motion: saved(i)?, first: 0 });
+        deriver.derive_slice(|_, _| true, rows)?;
     }
     Ok(deriver.finish())
 }
@@ -241,6 +244,7 @@ impl<'a> MotionDeriver<'a> {
             motion,
             trajectories,
             next_slice: 0,
+            next_projection: 0,
             mi_rows,
             mi_cols: frame.header.mi_cols as usize,
             sb4: 1 << frame.header.superblock_size.mi_log2(),
@@ -270,16 +274,25 @@ impl<'a> MotionDeriver<'a> {
     }
 
     /// Derives the next slice. `saved` returns the rows of a slice of the stored motion of a
-    /// reference of the frame. It is only called for the references that matter.
+    /// reference of the frame, and `is_ready` whether they are there already. Both are only
+    /// called for the references that matter.
     pub fn derive_slice(
         &mut self,
+        is_ready: impl Fn(usize, usize) -> bool,
         saved: impl Fn(usize, usize) -> Option<SavedRows<'a>>,
     ) -> Result<()> {
         let deriver = &mut self.0;
         let (frame, slice) = (deriver.frame, deriver.next_slice);
         deriver.next_slice += 1;
         let Deriver { header, motion, trajectories, .. } = deriver;
-        motion.field.add_slice(header, trajectories, slice, |i| saved(i, slice));
+        if slice == deriver.next_projection {
+            // Several slices at once are faster, because all threads can help.
+            let ready = |&slice: &usize| trajectories.sources().all(|i| is_ready(i, slice));
+            let more = (slice + 1..motion.slices.len()).take_while(ready).count();
+            deriver.next_projection += 1 + more;
+            let slices = slice..deriver.next_projection;
+            motion.field.add_slices(header, trajectories, slices, saved);
+        }
         for run in motion.slices[slice].clone() {
             let mut superblock = None;
             for index in run {
