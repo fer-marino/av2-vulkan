@@ -39,6 +39,7 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
+        crate::probe::finish();
         let lines = self.lines.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = std::fs::write(&self.path, &*lines) {
             eprintln!("cannot write the trace: {error}");
