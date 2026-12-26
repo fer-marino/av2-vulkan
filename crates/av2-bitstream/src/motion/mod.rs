@@ -57,12 +57,18 @@ pub struct FrameMotion {
     slices: Vec<Vec<Range<usize>>>,
 }
 
-/// Number of rows of a slice in 4x4 units. The motion of a slice depends only on the same
-/// rows of the stored motion of earlier frames, so that several frames can be derived at
-/// the same time. This is the size of the largest superblock.
-pub const SLICE_ROWS: usize = 64;
+/// Number of rows in 4x4 units for which frames share their motion. The motion depends only
+/// on the same rows of the stored motion of earlier frames, so that several frames can be
+/// derived at the same time.
+pub(crate) const SHARED_ROWS: usize = 32;
 /// The same in 8x8 units.
-const SLICE_ROWS8: usize = SLICE_ROWS / 2;
+const SHARED_ROWS8: usize = SHARED_ROWS / 2;
+
+/// Number of rows of a slice of a frame in 4x4 units: a multiple of [`SHARED_ROWS`] that has
+/// whole superblocks, because the motion is derived in their order.
+pub fn slice_rows(header: &FrameHeader) -> usize {
+    SHARED_ROWS.max(1 << header.superblock_size.mi_log2())
+}
 
 /// Rows of [`SavedMotion`].
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +85,7 @@ impl<'a> SavedRows<'a> {
 }
 
 impl FrameMotion {
-    /// Number of slices of [`SLICE_ROWS`].
+    /// Number of slices of [`slice_rows`].
     pub fn slice_count(&self) -> usize {
         self.slices.len()
     }
@@ -186,7 +192,7 @@ pub fn derive_motion<'s>(
     let deriver = MotionDeriver::new(frame);
     let mut blocks = BlockDeriver::new(&deriver);
     for slice in 0..deriver.motion.slice_count() {
-        deriver.project(slice, |i| Some(SavedRows { motion: saved(i)?, first: 0 }));
+        deriver.project(slice, |i, _| Some(SavedRows { motion: saved(i)?, first: 0 }));
         blocks.derive(slice)?;
     }
     Ok(deriver.motion)
@@ -208,14 +214,15 @@ impl<'a> MotionDeriver<'a> {
         let mut motion = FrameMotion::default();
         let mut trajectories = Trajectories::default();
         let mi_rows = frame.header.mi_rows as usize;
-        motion.slices = vec![Vec::new(); mi_rows.div_ceil(SLICE_ROWS)];
+        let slice_rows = slice_rows(&frame.header);
+        motion.slices = vec![Vec::new(); mi_rows.div_ceil(slice_rows)];
         if frame.has_motion() {
             let blocks = &frame.parsed.blocks;
             motion.blocks = vec![OnceLock::new(); blocks.len()];
             let may_warp = |b: &&Block| b.is_inter && b.inter.motion_mode >= motion_mode::LOCALWARP;
             motion.warps = vec![OnceLock::new(); blocks.iter().filter(may_warp).count()];
             let mut start = 0;
-            let slice_of = |block: &Block| usize::from(block.mi_row) / SLICE_ROWS;
+            let slice_of = |block: &Block| usize::from(block.mi_row) / slice_rows;
             for run in blocks.chunk_by(|a, b| slice_of(a) == slice_of(b)) {
                 motion.slices[slice_of(&run[0])].push(start..start + run.len());
                 start += run.len();
@@ -233,9 +240,10 @@ impl<'a> MotionDeriver<'a> {
     }
 
     /// Computes the motion field of a slice, which must happen before its blocks are derived.
-    /// `saved` returns the rows of the slice of the stored motion of a reference of the
-    /// frame. It is only called for the references that matter.
-    pub fn project(&self, slice: usize, saved: impl Fn(usize) -> Option<SavedRows<'a>>) {
+    /// `saved` returns the stored motion of a reference of the frame, with at least the rows
+    /// that belong to a part of [`SHARED_ROWS`]. It is only called for the references that
+    /// matter.
+    pub fn project(&self, slice: usize, saved: impl Fn(usize, usize) -> Option<SavedRows<'a>>) {
         self.motion.field.add_slice(self.header, &self.trajectories, slice, saved);
     }
 
@@ -679,7 +687,7 @@ pub fn save_motion(
 ) -> SavedMotion {
     let cols = frame.header.mi_cols as usize / 2;
     let mut saved = Grid::new(0, cols, NO_MOTION);
-    for slice in 0..(frame.header.mi_rows as usize).div_ceil(SLICE_ROWS) {
+    for slice in 0..(frame.header.mi_rows as usize).div_ceil(slice_rows(&frame.header)) {
         let rows = UnrefinedMotion::new(frame, motion, slice)
             .finish(frame, |index| refined(index / cols * 2, index % cols * 2));
         saved.append(rows);
@@ -704,8 +712,9 @@ impl UnrefinedMotion {
     /// The slice must be derived.
     pub fn new(frame: &CodedFrame, motion: &FrameMotion, slice: usize) -> Self {
         let cols = frame.header.mi_cols as usize / 2;
-        let end = (frame.header.mi_rows as usize / 2).min((slice + 1) * SLICE_ROWS8);
-        let top = slice * SLICE_ROWS8;
+        let rows8 = slice_rows(&frame.header) / 2;
+        let end = (frame.header.mi_rows as usize / 2).min((slice + 1) * rows8);
+        let top = slice * rows8;
         let mut new = Self {
             motion: Grid::new(end - top, cols, NO_MOTION),
             first: top * cols,
@@ -726,7 +735,7 @@ impl UnrefinedMotion {
         slice: usize,
     ) {
         let Self { motion: saved, refined, .. } = self;
-        let (top, rows, cols) = (slice * SLICE_ROWS, saved.rows * 2, saved.cols * 2);
+        let (top, rows, cols) = (slice * slice_rows(&frame.header), saved.rows * 2, saved.cols * 2);
         let closest = header.closest.map(|c| c.map_or(NONE, |c| c as i8));
         let tip_refs = [closest[0], if header.tip.weight == 16 { NONE } else { closest[1] }];
         if header.tip.mode == TipFrameMode::AsOutput {
