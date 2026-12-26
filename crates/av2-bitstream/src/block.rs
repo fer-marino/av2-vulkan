@@ -478,7 +478,7 @@ pub(crate) struct FramePool {
 
 impl FramePool {
     /// Enough for the frames between the parser and the reconstruction.
-    const MAX_FRAMES: usize = 24;
+    const MAX_FRAMES: usize = 40;
 
     pub fn take(&self, seq: &SequenceHeader, h: &FrameHeader) -> ParsedFrame {
         let mut frame = self.frames().pop().unwrap_or_default();
