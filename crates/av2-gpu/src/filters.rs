@@ -10,6 +10,7 @@ use av2_bitstream::*;
 use av2_decoder::{filters::gdf_tables, Stage, SubPu, SubPus};
 use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -306,7 +307,7 @@ impl BlockEdges {
 
 /// A row of units of one plane. The first entry repeats the first unit, so that it has no
 /// left edge.
-#[derive(Default)]
+#[derive(Clone)]
 struct UnitRow {
     transforms: Vec<TxInfo>,
     /// The part of a block, or the whole block.
@@ -317,14 +318,28 @@ struct UnitRow {
     sizes: Vec<SubPu>,
 }
 
-/// Reads one value for each unit from a row with one for each 4x4 luma unit.
-fn read_units<T: Copy>(row: &[T], ss_x: u32, cols: usize, to: &mut Vec<T>) {
-    to.clear();
-    to.push(row[0]);
-    if ss_x == 0 {
-        to.extend_from_slice(&row[..cols]);
-    } else {
-        to.extend(row.as_chunks::<2>().0.iter().take(cols).map(|pair| pair[0]));
+impl UnitRow {
+    fn new(cols: usize) -> Self {
+        Self {
+            transforms: vec![TxInfo::default(); cols + 1],
+            sub_pus: vec![SubPu::default(); cols + 1],
+            blocks: vec![0; cols + 1],
+            words: vec![0; cols + 1],
+            sizes: vec![SubPu::default(); cols + 1],
+        }
+    }
+
+    fn repeat_first(&mut self) {
+        self.transforms[0] = self.transforms[1];
+        self.sub_pus[0] = self.sub_pus[1];
+        self.blocks[0] = self.blocks[1];
+    }
+
+    /// Copies what [`write_units`] needs of the row above.
+    fn copy_from(&mut self, other: &Self, range: Range<usize>) {
+        self.transforms[range.clone()].copy_from_slice(&other.transforms[range.clone()]);
+        self.sub_pus[range.clone()].copy_from_slice(&other.sub_pus[range.clone()]);
+        self.blocks[range.clone()].copy_from_slice(&other.blocks[range]);
     }
 }
 
@@ -363,27 +378,34 @@ impl UnitPair {
     }
 }
 
-/// Writes the words of a row of units. `columns` has the bits that depend on the column, and
-/// those that stay, like `top_mask`.
+/// Writes the words of some units of a row, from the column `first` on. `columns` has the bits
+/// that depend on the column, and those that stay, like `top_mask`.
 fn write_units(
     units: &mut [u32],
     own: &UnitRow,
     above: &UnitRow,
     columns: &[[u32; 2]],
+    first: usize,
     top_mask: u32,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2")]
-        fn with_avx2(units: &mut [u32], own: &UnitRow, above: &UnitRow, c: &[[u32; 2]], top: u32) {
-            write_units_portable(units, own, above, c, top);
+        fn with_avx2(
+            units: &mut [u32],
+            [own, above]: [&UnitRow; 2],
+            columns: &[[u32; 2]],
+            first: usize,
+            top_mask: u32,
+        ) {
+            write_units_portable(units, own, above, columns, first, top_mask);
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has the feature.
-            return unsafe { with_avx2(units, own, above, columns, top_mask) };
+            return unsafe { with_avx2(units, [own, above], columns, first, top_mask) };
         }
     }
-    write_units_portable(units, own, above, columns, top_mask);
+    write_units_portable(units, own, above, columns, first, top_mask);
 }
 
 #[inline(always)]
@@ -392,16 +414,17 @@ fn write_units_portable(
     own: &UnitRow,
     above: &UnitRow,
     columns: &[[u32; 2]],
+    first: usize,
     top_mask: u32,
 ) {
     // Slices of the same length, so that the loop needs no checks.
     let (cols, n) = (units.len(), units.len() + 1);
     let UnitRow { transforms, sub_pus, blocks, words, .. } = own;
-    let (transforms, sub_pus) = (&transforms[..n], &sub_pus[..n]);
-    let (blocks, words) = (&blocks[..n], &words[..n]);
-    let above_transforms = &above.transforms[..n];
-    let (above_sub_pus, above_blocks) = (&above.sub_pus[..n], &above.blocks[..n]);
-    let (units, columns) = (&mut units[..cols], &columns[..cols]);
+    let (transforms, sub_pus) = (&transforms[first..][..n], &sub_pus[first..][..n]);
+    let (blocks, words) = (&blocks[first..][..n], &words[first..][..n]);
+    let above_transforms = &above.transforms[first..][..n];
+    let (above_sub_pus, above_blocks) = (&above.sub_pus[first..][..n], &above.blocks[first..][..n]);
+    let (units, columns) = (&mut units[..cols], &columns[first..][..cols]);
     for at in 1..n {
         let word = words[at];
         let skip = word & BlockEdges::SKIP != 0;
@@ -478,45 +501,76 @@ fn plane_units(
     let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
     let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
     let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
-    let read = |row: usize, above: Option<&UnitRow>, to: &mut UnitRow| {
-        to.transforms.clear();
-        to.transforms.push(tx_map.at(row, 0));
-        to.transforms.extend_from_slice(&tx_map.row(row)[..cols]);
-        read_units(block_map.row(row << ss_y), ss_x, cols, &mut to.blocks);
-        // Most rows have the same blocks as the one above them.
-        if let Some(above) = above.filter(|above| above.blocks == to.blocks) {
-            to.words.clone_from(&above.words);
-            to.sizes.clone_from(&above.sizes);
-        } else {
-            to.words.clear();
-            to.words.extend(to.blocks.iter().map(|&b| blocks[b as usize].word));
-            to.sizes.clear();
-            to.sizes.extend(to.blocks.iter().map(|&b| blocks[b as usize].size));
+    // Reads some columns. Entry 0 of each vector repeats that of column 0.
+    let read = |row: usize, cols: Range<usize>, to: &mut UnitRow| {
+        let to_cols = cols.start + 1..cols.end + 1;
+        to.transforms[to_cols.clone()].copy_from_slice(&tx_map.row(row)[cols.clone()]);
+        let (block_row, words) = (block_map.row(row << ss_y), &mut to.words[to_cols.clone()]);
+        let (own_blocks, sizes) = (&mut to.blocks[to_cols.clone()], &mut to.sizes[to_cols.clone()]);
+        for (i, col) in cols.clone().enumerate() {
+            let index = block_row[col << ss_x];
+            let block = &blocks[index as usize];
+            (own_blocks[i], words[i], sizes[i]) = (index, block.word, block.size);
         }
-        match sub_pus {
-            Some(sub_pus) => {
-                read_units(sub_pus.row(row << ss_y), ss_x, cols, &mut to.sub_pus);
-                for (own, &size) in to.sub_pus.iter_mut().zip(&to.sizes) {
-                    *own = if own.is_none() { size } else { *own };
+        if filters_sub_pus {
+            let own = &mut to.sub_pus[to_cols];
+            own.copy_from_slice(sizes);
+            if let Some(sub_pus) = sub_pus {
+                let sub_pus = sub_pus.row(row << ss_y);
+                for (own, col) in own.iter_mut().zip(cols.clone()) {
+                    let part = sub_pus[col << ss_x];
+                    *own = if part.is_none() { *own } else { part };
                 }
             }
-            None if filters_sub_pus => to.sub_pus.clone_from(&to.sizes),
-            None => to.sub_pus.resize(cols + 1, SubPu::default()),
+        }
+        if cols.start == 0 {
+            to.repeat_first();
         }
     };
-    let [mut above, mut own] = <[UnitRow; 2]>::default();
-    read(0, None, &mut above);
+    // Whether some columns are the same as in the row above, also in the column before them.
+    let is_repeated = |row: usize, cols: Range<usize>| {
+        let cols = cols.start.saturating_sub(1)..cols.end;
+        let luma_cols = cols.start << ss_x..cols.end << ss_x;
+        let [luma_row, luma_above] = [row << ss_y, (row - 1) << ss_y];
+        tx_map.row(row)[cols.clone()] == tx_map.row(row - 1)[cols]
+            && block_map.row(luma_row)[luma_cols.clone()]
+                == block_map.row(luma_above)[luma_cols.clone()]
+            && sub_pus.is_none_or(|sub_pus| {
+                sub_pus.row(luma_row)[luma_cols.clone()] == sub_pus.row(luma_above)[luma_cols]
+            })
+    };
+    let mut own = UnitRow::new(cols);
+    read(0, 0..cols, &mut own);
+    let mut above = own.clone();
     let offset = units.len();
     units.resize(offset + rows * cols, 0);
-    for (row, units) in units[offset..].chunks_exact_mut(cols).enumerate() {
-        read(row, Some(&above), &mut own);
+    let units = &mut units[offset..];
+    for row in 0..rows {
+        let (earlier, units) = units.split_at_mut(row * cols);
         let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
         let has_top = row > 0 && (across_tiles || !is_start);
         let top_mask = if has_top { !0 } else { !TOP_EDGE };
-        write_units(units, &own, &above, &columns, top_mask);
-        std::mem::swap(&mut above, &mut own);
+        for start in (0..cols).step_by(UNITS_AT_ONCE) {
+            let part = start..cols.min(start + UNITS_AT_ONCE);
+            let units = &mut units[part.clone()];
+            if row > 0 && is_repeated(row, part.clone()) {
+                // Then there are no edges between the rows.
+                let earlier = &earlier[(row - 1) * cols..][part];
+                units.iter_mut().zip(earlier).for_each(|(unit, &above)| *unit = above & !TOP_BITS);
+                continue;
+            }
+            if row > 0 {
+                above.copy_from(&own, part.start + 1..part.end + 1);
+                read(row, part.clone(), &mut own);
+            }
+            write_units(units, &own, &above, &columns, part.start, top_mask);
+        }
     }
 }
+
+/// Units in a row that are handled together: most have the same blocks and transforms as those
+/// above them.
+const UNITS_AT_ONCE: usize = 16;
 
 fn is_tile_start(h: &FrameHeader, starts: &[u32], at: usize) -> bool {
     starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at)
@@ -524,6 +578,8 @@ fn is_tile_start(h: &FrameHeader, starts: &[u32], at: usize) -> bool {
 
 const LEFT_EDGE: u32 = 1;
 const TOP_EDGE: u32 = 2;
+/// Everything about the top edge
+const TOP_BITS: u32 = TOP_EDGE | 7 << 6 | 1 << 12;
 
 // Indices of the shaders in the program.
 const DEBLOCKING: usize = 0;
