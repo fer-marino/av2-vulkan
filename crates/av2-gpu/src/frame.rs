@@ -3,9 +3,9 @@ use crate::{
     context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
     filters::{FilterInput, FilterPass, SubPuRows},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
-    predict::{PredictBuilder, PredictPass, PreparedBlocks},
+    predict::{PredictBuilder, PredictInput, PredictPass, PreparedBlocks},
     trace::Trace,
-    transform::TransformPass,
+    transform::{TransformBatch, TransformPass},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use ash::vk;
@@ -108,21 +108,38 @@ pub struct DecodedFrame {
 pub(crate) struct PreparedFrame {
     frame: Arc<CodedFrame>,
     layouts: Vec<PlaneLayout>,
-    blocks: PreparedBlocks,
+    transforms: TransformBatch,
+    predict: PreparedPredict,
     filters: FilterInput,
     times: FrameTimes,
 }
 
+enum PreparedPredict {
+    /// For a frame without motion vectors
+    Complete(PredictInput),
+    /// For any other
+    Started(Box<PredictBuilder>),
+}
+
 impl PreparedFrame {
-    pub fn new(frame: Arc<CodedFrame>) -> Self {
+    pub fn new(context: &Context, frame: Arc<CodedFrame>) -> Self {
         let start = Instant::now();
         let CodedFrame { sequence: seq, header, parsed, .. } = &*frame;
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let blocks = PreparedBlocks::new(&frame, &layouts);
-        let filters = FilterInput::new(&frame, &layouts);
+        let mut filters = FilterInput::new(&frame, &layouts);
+        let (builder, transforms) = PredictBuilder::new(&frame, blocks, &layouts);
+        let predict = if header.inter.is_none() && header.intrabc.is_none() {
+            let sub_pus = SubPuRows { first: 0, grids: None };
+            filters.add_rows(&frame, 0..header.mi_rows as usize, sub_pus);
+            let can_wait = context.runs_all_workgroups;
+            PreparedPredict::Complete(builder.finish(&frame, Vec::new(), &layouts, can_wait))
+        } else {
+            PreparedPredict::Started(builder.into())
+        };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
-        Self { frame, layouts, blocks, filters, times }
+        Self { frame, layouts, transforms, predict, filters, times }
     }
 }
 
@@ -198,13 +215,29 @@ struct SliceTask {
     sub_pus: Option<[Grid<SubPu>; 2]>,
 }
 
-enum Task {
-    Inter(InterTask),
-    Slice(SliceTask),
+/// Prepares the input for the shaders after the inter prediction.
+struct Preparer<'a> {
+    frame: &'a CodedFrame,
+    layouts: &'a [PlaneLayout],
+    predict: PredictBuilder,
+    filters: FilterInput,
 }
 
-/// Hands the inter prediction of a frame to the device, and prepares the input for the other
-/// shaders as far as possible.
+impl Preparer<'_> {
+    fn run(mut self, tasks: Receiver<SliceTask>) -> Self {
+        for SliceTask { slice, blends, end, sub_pus } in tasks {
+            let start = slice * SLICE_ROWS;
+            let first = start.saturating_sub(SubPuRows::BEFORE);
+            let sub_pus = SubPuRows { first, grids: sub_pus.as_ref() };
+            let rows = start..(start + SLICE_ROWS).min(self.frame.header.mi_rows as usize);
+            self.filters.add_rows(self.frame, rows, sub_pus);
+            self.predict.add(self.frame, blends, end, self.layouts);
+        }
+        self
+    }
+}
+
+/// Hands the inter prediction of a frame to the device.
 struct Submitter<'a, F> {
     context: &'a Arc<Context>,
     frame: &'a Arc<CodedFrame>,
@@ -222,40 +255,35 @@ struct Submitter<'a, F> {
     points: Vec<Point>,
     /// That of the last part, if there is one
     queue: Option<usize>,
-    predict_input: PredictBuilder,
-    filter_input: FilterInput,
+    /// The number of passes in use
+    passes: usize,
 }
 
 impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
-    fn run(mut self, tasks: Receiver<Task>) -> Result<Self> {
-        for task in tasks {
-            match task {
-                Task::Inter(task) => self.submit(task)?,
-                Task::Slice(task) => self.prepare(task),
-            }
+    fn run(mut self, tasks: Receiver<InterTask>) -> Result<Self> {
+        while let Ok(first) = tasks.recv() {
+            self.references.fetch(first.input.used, self.reference)?;
+            // More parts may have arrived while this waited. One submission is faster.
+            let (last, parts): (Vec<_>, _) =
+                std::iter::once(first).chain(tasks.try_iter()).partition(|task| task.is_last);
+            self.submit(parts, false)?;
+            self.submit(last, true)?;
         }
         Ok(self)
     }
 
-    fn prepare(&mut self, task: SliceTask) {
-        let SliceTask { slice, blends, end, sub_pus } = task;
-        let first = slice * SLICE_ROWS;
-        let sub_pus =
-            SubPuRows { first: first.saturating_sub(SubPuRows::BEFORE), grids: sub_pus.as_ref() };
-        let rows = first..(first + SLICE_ROWS).min(self.frame.header.mi_rows as usize);
-        self.filter_input.add_rows(self.frame, rows, sub_pus);
-        self.predict_input.add(self.frame, blends, end, self.layouts);
-    }
-
-    fn submit(&mut self, task: InterTask) -> Result<()> {
-        let InterTask { input, saves, is_last } = task;
+    fn submit(&mut self, tasks: Vec<InterTask>, is_last: bool) -> Result<()> {
         let (context, frame, samples) = (self.context, self.frame, self.samples);
-        let mut point = Point::default();
-        if !input.is_empty() {
+        let first = self.passes;
+        for InterTask { input, .. } in tasks.iter().filter(|task| !task.input.is_empty()) {
             self.references.fetch(input.used, self.reference)?;
-            let index = self.points.len();
-            let pass = inter_pass(context, self.inter, index, self.refined)?;
-            pass.prepare(&frame.sequence, &frame.header, &input, self.references, self.layouts)?;
+            let pass = inter_pass(context, self.inter, self.passes, self.refined)?;
+            pass.prepare(&frame.sequence, &frame.header, input, self.references, self.layouts)?;
+            self.passes += 1;
+        }
+        let mut point = Point::default();
+        let passes = &self.inter[first..self.passes];
+        if !passes.is_empty() {
             let queue = if is_last {
                 context.choose_queue(self.references.ready())
             } else {
@@ -263,10 +291,11 @@ impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
             };
             let after = self.references.ready().chain(self.points.iter().copied());
             point = self.submission.submit(queue, after, |commands| {
-                if index == 0 {
+                if first == 0 {
                     context.write_timestamp(commands, 0);
                 }
-                pass.record(commands, samples);
+                // They write different samples.
+                passes.iter().for_each(|pass| pass.record(commands, samples));
                 barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
                 if is_last {
                     context.write_timestamp(commands, 1);
@@ -276,7 +305,7 @@ impl<F: Fn(usize) -> Result<Arc<Picture>>> Submitter<'_, F> {
             self.queue = is_last.then_some(queue);
         }
         let submitted = Instant::now();
-        for Save { slice, motion, derived } in saves {
+        for Save { slice, motion, derived } in tasks.into_iter().flat_map(|task| task.saves) {
             let task = SaveTask {
                 context: context.clone(),
                 frame: frame.clone(),
@@ -398,7 +427,14 @@ impl Slot {
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
-        let PreparedFrame { frame, layouts, blocks, filters: filter_input, times } = prepared;
+        let PreparedFrame {
+            frame,
+            layouts,
+            transforms,
+            predict: input,
+            filters: filter_input,
+            times,
+        } = prepared;
         let CodedFrame { sequence: seq, header, .. } = &*frame;
         self.submission.reset()?;
         let Self {
@@ -432,12 +468,12 @@ impl Slot {
             times,
         });
         let times = &mut pending.times;
-        let (predict_input, transforms) = PredictBuilder::new(&frame, blocks, &layouts);
         transform.prepare(&transforms)?;
         times.prepare += start.elapsed();
 
         // Another thread hands the inter prediction to the device, because it has to wait for
-        // the references. The rest does not need them.
+        // the references. The rest does not need them. A third thread prepares the input of
+        // the later steps while this one derives the next motion vectors.
         let (sender, tasks) = channel();
         let saved = pending.saved.clone();
         let submitter = Submitter {
@@ -455,21 +491,29 @@ impl Slot {
             submission,
             points: Vec::new(),
             queue: None,
-            predict_input,
-            filter_input,
+            passes: 0,
         };
         std::thread::scope(|scope| {
             let submitter = scope.spawn(|| submitter.run(tasks));
+            let (slices, slice_tasks) = channel();
+            let (complete, preparer) = match input {
+                PreparedPredict::Complete(input) => (Some((input, filter_input)), None),
+                PreparedPredict::Started(predict) => {
+                    let (frame, layouts) = (&*frame, &*layouts);
+                    let predict = *predict;
+                    let preparer = Preparer { frame, layouts, predict, filters: filter_input };
+                    (None, Some(scope.spawn(|| preparer.run(slice_tasks))))
+                }
+            };
             let mut deriver = MotionDeriver::new(&frame);
             let mut plan = InterPlan::default();
             // Unless the thread has stopped after an error, which it returns at the end.
             let submit = |parts: &[Part], plan: &InterPlan, saves, is_last| {
                 let input = InterInput::new(seq, header, parts, &plan.warps);
-                let _ = sender.send(Task::Inter(InterTask { input, saves, is_last }));
+                let _ = sender.send(InterTask { input, saves, is_last });
             };
             let mut saves = Vec::new();
-            let has_motion = header.inter.is_some() || header.intrabc.is_some();
-            // The number of slices that the other thread prepares
+            // The number of slices that the third thread prepares
             let mut prepared = 0;
             // A bit for each reference that the steps after the inter prediction use
             let mut used = 0;
@@ -501,9 +545,8 @@ impl Slot {
                     submit(&plan.refined, &plan, std::mem::take(&mut saves), false);
                     plan.refined.clear();
                 }
-                // A frame without motion vectors is faster in one go.
                 let end = deriver.motion().first_block_from(slice + 1);
-                if let Some(end) = end.filter(|_| has_motion) {
+                if let Some(end) = end {
                     let first = (slice * SLICE_ROWS).saturating_sub(SubPuRows::BEFORE);
                     let rows = first..(slice + 1) * SLICE_ROWS;
                     let copy = |grids: &[Grid<SubPu>; 2]| {
@@ -511,7 +554,7 @@ impl Slot {
                     };
                     let sub_pus = plan.sub_pus.as_ref().map(copy);
                     let blends = std::mem::take(&mut plan.blends);
-                    let _ = sender.send(Task::Slice(SliceTask { slice, blends, end, sub_pus }));
+                    let _ = slices.send(SliceTask { slice, blends, end, sub_pus });
                     prepared = slice + 1;
                 }
                 times.prepare += start.elapsed();
@@ -521,32 +564,38 @@ impl Slot {
             submit(&plan.parts, &plan, saves, true);
             drop(sender);
 
-            let waiting = Instant::now();
-            let submitted = submitter.join().map_err(|_| Error::Stopped)??;
-            let waited = waiting.elapsed();
-            times.references += waited;
-            let Submitter { references, submission, points, queue, .. } = submitted;
-            let Submitter { predict_input, mut filter_input, .. } = submitted;
-            let can_wait = context.runs_all_workgroups;
-            let (predicted, filtered) = rayon::join(
-                || {
-                    let input = predict_input.finish(&frame, plan.blends, &layouts, can_wait);
-                    predict.prepare(&frame, &input, &layouts)
-                },
-                || {
-                    let rows = prepared * SLICE_ROWS..header.mi_rows as usize;
-                    let sub_pus = SubPuRows { first: 0, grids: plan.sub_pus.as_ref() };
-                    filter_input.add_rows(&frame, rows, sub_pus);
-                    filters.prepare(&filter_input)
-                },
-            );
-            predicted.and(filtered)?;
+            drop(slices);
+
+            if let Some((predict_input, filter_input)) = complete {
+                predict.prepare(&frame, &predict_input, &layouts)?;
+                filters.prepare(&filter_input)?;
+            }
+            if let Some(preparer) = preparer {
+                let preparer = preparer.join().map_err(|_| Error::Stopped)?;
+                let Preparer { predict: builder, filters: mut filter_input, .. } = preparer;
+                let can_wait = context.runs_all_workgroups;
+                let (predicted, filtered) = rayon::join(
+                    || {
+                        let input = builder.finish(&frame, plan.blends, &layouts, can_wait);
+                        predict.prepare(&frame, &input, &layouts)
+                    },
+                    || {
+                        let rows = prepared * SLICE_ROWS..header.mi_rows as usize;
+                        let sub_pus = SubPuRows { first: 0, grids: plan.sub_pus.as_ref() };
+                        filter_input.add_rows(&frame, rows, sub_pus);
+                        filters.prepare(&filter_input)
+                    },
+                );
+                predicted.and(filtered)?;
+            }
             let count = layouts.iter().map(|plane| plane.len).sum();
             let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
-            times.prepare += start.elapsed() - waited;
+            times.prepare += start.elapsed();
             times.levels = predict.level_count();
 
             let start = Instant::now();
+            let submitted = submitter.join().map_err(|_| Error::Stopped)??;
+            let Submitter { references, submission, points, queue, .. } = submitted;
             references.fetch(used, &reference)?;
             times.references += start.elapsed();
             reference_table.write(0, &Reference::table(header, references));
@@ -695,7 +744,8 @@ impl FramePass {
         refs: &[Option<DecodedFrame>],
         last: Stage,
     ) -> Result<DecodedFrame> {
-        let mut frame = PreparedFrame::new(frame.clone());
+        let context = self.slots[self.next].context.clone();
+        let mut frame = PreparedFrame::new(&context, frame.clone());
         let start = Instant::now();
         let index = self.next;
         self.next = (index + 1) % self.slots.len();

@@ -128,6 +128,7 @@ impl Drop for Turn<'_> {
 
 /// What the threads that decode frames share.
 struct Workshop {
+    context: Arc<Context>,
     jobs: Mutex<Receiver<Job>>,
     slots: Mutex<Slots>,
     slots_changed: Condvar,
@@ -155,7 +156,7 @@ impl Workshop {
         let frame = task.run()?;
         let symbols = Instant::now();
         let order = frame.header.order_hint;
-        let frame = PreparedFrame::new(frame.into());
+        let frame = PreparedFrame::new(&self.context, frame.into());
         let prepared = Instant::now();
         let mut slot = turn.take_slot();
         let finished = slot.finish();
@@ -227,6 +228,7 @@ impl Decoder {
         let (jobs, tasks) = channel();
         let times = Arc::<Mutex<_>>::default();
         let workshop = Arc::new(Workshop {
+            context: context.clone(),
             jobs: Mutex::new(tasks),
             slots: Mutex::new(Slots { free: slots, next: 0 }),
             slots_changed: Condvar::new(),
