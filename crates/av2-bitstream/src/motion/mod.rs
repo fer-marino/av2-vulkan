@@ -740,8 +740,9 @@ impl UnrefinedMotion {
             let at = (row / 2, col / 2);
             let size = (b.size.h4().div_ceil(2), b.size.w4().div_ceil(2));
             if !b.is_inter {
-                // Several small blocks can share an entry; the last one counts.
-                if b.has_luma && b.size.w4().min(b.size.h4()) == 1 {
+                // Several blocks can share an entry if some are small; the last one counts.
+                let is_small = b.size.w4().min(b.size.h4()) == 1;
+                if b.has_luma && (is_small || (b.mi_row | b.mi_col) & 1 > 0) {
                     saved.fill(at, size, NO_MOTION);
                 }
                 continue;

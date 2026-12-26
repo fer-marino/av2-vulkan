@@ -191,7 +191,10 @@ int edgeSample(int side, int i, int line, int lineAbove) {
 // positions before `low` are not used.
 int downsample(ivec2 center, ivec2 low) {
     int kind = lumaFilter % 3;
-    if (ssX == 0) return 8 * sampleAt(0, center.x, center.y);
+    if (ssX == 0) {
+        ivec2 at = max(center, low);
+        return 8 * sampleAt(0, at.x, at.y);
+    }
     int sum = 0;
     for (int dy = ssY == 0 ? 0 : -1; dy <= ssY; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
