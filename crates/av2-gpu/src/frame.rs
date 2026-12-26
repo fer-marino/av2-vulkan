@@ -5,13 +5,14 @@ use crate::{
     filters::{final_rows, result_index, FilterInput, FilterPass},
     inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
+    probe,
     team::{Handle, Team},
     trace::Trace,
     transform::{TransformBatch, TransformPass},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use av2_bitstream::{
-    derive_copies, BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver,
+    derive_copies, BlockDeriver, ChromaFormat, CodedFrame, FrameIds, FrameMotion, MotionDeriver,
     UnrefinedMotion, REFS_PER_FRAME,
 };
 use av2_decoder::{
@@ -207,6 +208,12 @@ impl SaveTask {
         *time.lock().unwrap_or_else(|e| e.into_inner()) += start.elapsed();
         // After an error of the device, submitting the next frame fails too.
         frame.share_motion(slice, saved.ok());
+        let (id, points) = (FrameIds::from(&frame).own, probe::points(&[submission]));
+        probe::log(format_args!(
+            "M {id} {slice} {:.3} {points} {:.3}",
+            probe::now(),
+            probe::ms(start)
+        ));
         if let Some((trace, [derived, submitted])) = trace {
             let steps = [derived, submitted, start, Instant::now()];
             trace.add_slice(frame.header.order_hint, slice, steps);
@@ -269,6 +276,7 @@ impl MotionWorker<'_, '_> {
         for SliceTurn { slice, own, next } in slices {
             let start = Instant::now();
             let mut waited = frame.project_motion(deriver, slice);
+            let (projected, motion_wait) = (probe::now(), waited);
             let mut blocks = None;
             deriver.prepare(slice, || {
                 blocks = own.try_recv().ok();
@@ -279,11 +287,25 @@ impl MotionWorker<'_, '_> {
                 Some(blocks) => blocks,
                 None => own.recv().map_err(|_| Error::Stopped)?,
             };
-            waited += turn.elapsed();
+            let turn_wait = turn.elapsed();
+            waited += turn_wait;
             blocks.derive(slice)?;
             // There is none after the last slice.
             let _ = next.send(blocks);
             let derived = Instant::now();
+            if probe::is_on() {
+                let ids = FrameIds::from(frame);
+                let refs: Vec<_> = ids.refs.iter().flatten().map(u64::to_string).collect();
+                probe::log(format_args!(
+                    "D {} {slice} {:.3} {projected:.3} {:.3} {:.3} {:.3} -{}",
+                    ids.own,
+                    probe::ms(start),
+                    probe::ms(turn) + turn_wait.as_secs_f64() * 1e3,
+                    probe::ms(derived),
+                    motion_wait.as_secs_f64() * 1e3,
+                    refs.join(",")
+                ));
+            }
             times.wait += waited;
             times.motion += (derived - start).saturating_sub(waited);
 
@@ -301,6 +323,11 @@ impl MotionWorker<'_, '_> {
             if submissions == Submissions::Split && !plan.refined.is_empty() {
                 send(TaskKind::Refined, &plan.refined, &plan.warps, save.take());
                 plan.clear();
+                probe::log(format_args!(
+                    "P {} {slice} {:.3}",
+                    FrameIds::from(frame).own,
+                    probe::now()
+                ));
             }
             let planned = Instant::now();
             times.prepare += planned - derived;
@@ -308,6 +335,11 @@ impl MotionWorker<'_, '_> {
             let motion = UnrefinedMotion::new(frame, deriver.motion(), slice);
             if save.is_some() && motion.is_complete() {
                 frame.share_motion(slice, Some(motion.finish(frame, |_| [[0; 2]; 2])));
+                probe::log(format_args!(
+                    "M {} {slice} {:.3} -",
+                    FrameIds::from(frame).own,
+                    probe::now()
+                ));
                 save = None;
             } else {
                 let _ = sender.send(motion);
@@ -318,6 +350,7 @@ impl MotionWorker<'_, '_> {
             plan.add_rest(frame, deriver.motion(), slice);
             plan.parts.append(&mut plan.refined);
             send(TaskKind::Rest, &plan.parts, &plan.warps, save);
+            probe::log(format_args!("Q {} {slice} {:.3}", FrameIds::from(frame).own, probe::now()));
             times.prepare += start.elapsed();
         }
         Ok(times)
@@ -438,10 +471,12 @@ impl Submitter<'_, '_> {
     }
 
     fn submit_refined(&mut self, parts: Vec<InterPart>) -> Result<()> {
+        let begin = probe::now();
         let passes = self.prepare(&parts)?;
         let mut needed = NeededRows::default();
         parts.iter().for_each(|(input, _)| needed.merge(&input.needed));
         let after = self.references.wait(&needed)?;
+        let (ready, waits) = (probe::now(), probe::points(&after));
         let (context, inter, samples) = (self.context, &self.inter[passes], self.shared[0]);
         let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
             // They write different samples.
@@ -449,6 +484,7 @@ impl Submitter<'_, '_> {
             barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
         })?;
         self.points.push(point);
+        self.log_submit("R", &parts, point, [begin, ready], &waits);
         self.save(parts, point);
         Ok(())
     }
@@ -460,6 +496,7 @@ impl Submitter<'_, '_> {
         passes: &mut UploadedPasses,
         parts: Vec<InterPart>,
     ) -> Result<()> {
+        let begin = probe::now();
         let (context, frame, bands) = (self.context, self.frame, self.bands);
         let CodedFrame { sequence: seq, header, .. } = &**frame;
         let UploadedPasses { transform, predict, filters } = passes;
@@ -476,6 +513,7 @@ impl Submitter<'_, '_> {
         self.waited += start.elapsed();
         let queue = *self.queue.get_or_insert_with(|| context.choose_queue(after.iter().copied()));
         after.extend(&self.points);
+        let (ready, waits) = (probe::now(), probe::points(&after));
         let inter = &self.inter[inter];
         let (samples, transforms, last) = (self.shared[0], self.transforms, self.last);
         let is_whole = bands.count() == 1;
@@ -502,8 +540,33 @@ impl Submitter<'_, '_> {
             wait(HOST_READ);
         })?;
         self.picture.progress.push(point);
+        self.log_submit(&format!("B{band}"), &parts, point, [begin, ready], &waits);
         self.save(parts, point);
         Ok(())
+    }
+
+    fn log_submit(
+        &self,
+        kind: &str,
+        parts: &[InterPart],
+        point: Point,
+        times: [f64; 2],
+        waits: &str,
+    ) {
+        let slices: Vec<_> = match kind.strip_prefix('B') {
+            Some(band) => self.bands.slices(band.parse().unwrap()).map(|s| s.to_string()).collect(),
+            None => {
+                parts.iter().flat_map(|(_, saves)| saves).map(|s| s.slice.to_string()).collect()
+            }
+        };
+        let (id, [begin, ready]) = (FrameIds::from(self.frame).own, times);
+        probe::log(format_args!(
+            "S {} {} {id} {kind} {begin:.3} {ready:.3} {:.3} {waits} -{} 0",
+            point.queue,
+            point.number,
+            probe::now(),
+            slices.join(",")
+        ));
     }
 
     /// Lets other threads store motion vectors when the device has refined them.
@@ -640,6 +703,13 @@ impl Slot {
             times,
         } = prepared;
         let CodedFrame { sequence: seq, header, .. } = &*frame;
+        probe::log(format_args!(
+            "J {} {} {:.3} {}",
+            FrameIds::from(&frame).own,
+            header.order_hint,
+            probe::now(),
+            bands.count()
+        ));
         self.submission.reset()?;
         let Self {
             context,
@@ -745,6 +815,7 @@ impl Slot {
                 transform.set_target(residuals);
                 filters.prepare(&filter_input)?;
                 predict.prepare(own_frame, &input, own_layouts, shared)?;
+                probe::log(format_args!("U {} {:.3}", FrameIds::from(own_frame).own, probe::now()));
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;

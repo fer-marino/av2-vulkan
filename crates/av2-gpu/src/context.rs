@@ -301,6 +301,21 @@ impl Context {
     /// The queue for short commands whose result the host waits for.
     pub(crate) const URGENT_QUEUE: usize = 0;
 
+    pub(crate) fn queue_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    /// The last complete submission of the queue, if this one completes within 20 ms.
+    pub(crate) fn wait_some(&self, point: Point) -> Result<Option<u64>> {
+        let timeline = self.queues[point.queue].timeline;
+        let (semaphores, values) = ([timeline], [point.number]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        if unsafe { self.device.wait_semaphores(&info, 20_000_000) }.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(unsafe { self.device.get_semaphore_counter_value(timeline)? }))
+    }
+
     /// Waits until this submission and all before it on its queue are complete.
     pub(crate) fn wait(&self, point: Point) -> Result<()> {
         let (semaphores, values) = ([self.queues[point.queue].timeline], [point.number]);
@@ -477,8 +492,8 @@ impl Queue {
 /// The end of a submission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Point {
-    queue: usize,
-    number: u64,
+    pub queue: usize,
+    pub number: u64,
 }
 
 /// Command buffers whose memory is used again when they are complete.

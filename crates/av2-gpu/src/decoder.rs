@@ -321,6 +321,7 @@ impl Decoder {
             trace: Trace::new().map(Arc::new),
         });
 
+        crate::probe::watch(&context);
         let parse = move || {
             let mut parser = StreamParser::default();
             let mut store = FrameStore::<PendingPicture>::default();

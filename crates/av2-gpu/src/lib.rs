@@ -13,6 +13,7 @@ mod frame;
 mod grain;
 mod inter;
 mod predict;
+mod probe;
 mod program;
 mod team;
 mod trace;
