@@ -232,7 +232,9 @@ impl Workshop {
         let symbols = Instant::now();
         let order = frame.header.order_hint;
         let frame = PreparedFrame::new(&self.context, frame.into(), Submissions::Split);
+        let built = Instant::now();
         let mut transform = upload_turn.take();
+        let turn = Instant::now();
         if let Err(error) = frame.upload(&mut transform) {
             self.uploads.put(transform);
             return Err(error);
@@ -243,6 +245,8 @@ impl Workshop {
         let finished = slot.finish();
         self.uploads.put(slot.replace_transform(transform));
         let free = Instant::now();
+        let times = [start, symbols, built, turn, prepared, free].map(crate::probe::ms);
+        crate::probe::log(format_args!("K {} {order} {times:.3?}", job.number));
         let reference = |i: usize| job.refs.get(i)?.as_ref()?.wait().cloned();
         let announce = |picture: &Arc<Picture>| {
             let _ = job.picture.0.picture.set(Some(picture.clone()));
@@ -297,7 +301,8 @@ impl Decoder {
         let setting = |name| std::env::var(name).ok().and_then(|value| value.parse().ok());
         let in_flight = setting("AV2_FRAMES").unwrap_or(FRAMES_IN_FLIGHT).max(1);
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        let uploads = (0..FRAMES_WAITING).map(|_| TransformPass::for_residuals(context));
+        let waiting = setting("AV2_WAITING").unwrap_or(FRAMES_WAITING).max(1);
+        let uploads = (0..waiting).map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
         let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
