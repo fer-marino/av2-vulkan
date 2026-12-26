@@ -1,6 +1,7 @@
 use crate::{program::Pipelines, Result};
 use ash::{ext, vk};
 use std::{
+    collections::HashMap,
     ffi::c_void,
     ops::Range,
     sync::{
@@ -92,6 +93,7 @@ pub struct Context {
     queues: Vec<Queue>,
     queue_family: u32,
     pipelines: Mutex<Pipelines>,
+    blocks: Mutex<Blocks>,
     timestamp_bits: u32,
 }
 
@@ -174,6 +176,7 @@ impl Context {
             queues: Vec::new(),
             queue_family: family,
             pipelines: Mutex::default(),
+            blocks: Mutex::default(),
             timestamp_bits: families[family as usize].timestamp_valid_bits,
         };
         // From here on, dropping the context cleans up.
@@ -307,6 +310,130 @@ impl Context {
     }
 }
 
+impl Context {
+    fn blocks(&self) -> MutexGuard<'_, Blocks> {
+        self.blocks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Allocates memory of the best type that has room, and maps it if the host uses it. The
+    /// result also has the properties of that type.
+    fn allocate(
+        &self,
+        size: u64,
+        type_bits: u32,
+        memory_use: MemoryUse,
+    ) -> Result<(Memory, vk::MemoryPropertyFlags)> {
+        let types = self.memory.memory_types_as_slice();
+        let mut result = Err(Error::NoMemoryType);
+        for &flags in memory_use.preferences() {
+            let Some(index) = types
+                .iter()
+                .enumerate()
+                .position(|(i, t)| type_bits & 1 << i != 0 && t.property_flags.contains(flags))
+            else {
+                continue;
+            };
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let info = vk::MemoryAllocateInfo::default()
+                .push_next(&mut flags)
+                .allocation_size(size)
+                .memory_type_index(index as u32);
+            let allocated = unsafe { self.device.allocate_memory(&info, None) };
+            // Mappable device memory can be a small heap, so try the next type when it is full.
+            let full = allocated == Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            result = allocated.map(|raw| (raw, types[index].property_flags)).map_err(Error::from);
+            if !full {
+                break;
+            }
+        }
+        let (raw, properties) = result?;
+        let mut memory = Memory { raw, offset: 0, data: std::ptr::null_mut() };
+        if memory_use != MemoryUse::Device {
+            let (all, flags) = (vk::WHOLE_SIZE, vk::MemoryMapFlags::empty());
+            match unsafe { self.device.map_memory(raw, 0, all, flags) } {
+                Ok(data) => memory.data = data.cast(),
+                Err(error) => {
+                    unsafe { self.device.free_memory(raw, None) };
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok((memory, properties))
+    }
+
+    /// Memory for a small buffer, which is a part of a block.
+    fn allocate_part(
+        &self,
+        size: u64,
+        type_bits: u32,
+        memory_use: MemoryUse,
+    ) -> Result<(Memory, vk::MemoryPropertyFlags)> {
+        let mut blocks = self.blocks();
+        let Blocks { all, free, rest } = &mut *blocks;
+        let key = (memory_use, type_bits);
+        if let Some(part) = free.get_mut(&(key, size)).and_then(Vec::pop) {
+            return Ok(part);
+        }
+        let room = |rest: &&mut BlockRest| rest.at.next_multiple_of(size) + size <= BLOCK_SIZE;
+        let rest = match rest.get_mut(&key).filter(room) {
+            Some(rest) => rest,
+            None => {
+                let (memory, properties) = self.allocate(BLOCK_SIZE, type_bits, memory_use)?;
+                all.push(memory.raw);
+                rest.insert(key, BlockRest { memory, properties, at: 0 });
+                rest.get_mut(&key).expect("inserted above")
+            }
+        };
+        let offset = rest.at.next_multiple_of(size);
+        rest.at = offset + size;
+        let mut memory = rest.memory;
+        memory.offset = offset;
+        if !memory.data.is_null() {
+            memory.data = unsafe { memory.data.add(offset as usize) };
+        }
+        Ok((memory, rest.properties))
+    }
+}
+
+/// Buffers up to this size are parts of a block, because the driver takes about a
+/// millisecond for an allocation, and longer when several threads allocate.
+const MAX_PART_SIZE: u64 = 1 << 22;
+/// Sizes of parts are powers of two from this on.
+const MIN_PART_SIZE: u64 = 1 << 12;
+const BLOCK_SIZE: u64 = 1 << 25;
+
+/// Memory of a [`Buffer`].
+#[derive(Clone, Copy)]
+struct Memory {
+    raw: vk::DeviceMemory,
+    offset: u64,
+    /// The mapped memory from `offset` on, or null
+    data: *mut u8,
+}
+
+// Only the buffer that has the memory uses it.
+unsafe impl Send for Memory {}
+
+/// The use of memory and the types that are possible.
+type MemoryKey = (MemoryUse, u32);
+
+/// Large allocations that small buffers share.
+#[derive(Default)]
+struct Blocks {
+    all: Vec<vk::DeviceMemory>,
+    /// Parts of blocks that no buffer uses, by their size
+    free: HashMap<(MemoryKey, u64), Vec<(Memory, vk::MemoryPropertyFlags)>>,
+    /// The blocks that were not used up to their end
+    rest: HashMap<MemoryKey, BlockRest>,
+}
+
+struct BlockRest {
+    memory: Memory,
+    properties: vk::MemoryPropertyFlags,
+    at: u64,
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         unsafe {
@@ -314,6 +441,9 @@ impl Drop for Context {
                 self.device.destroy_semaphore(queue.timeline, None);
             }
             self.pipelines().destroy(&self.device);
+            for &memory in &self.blocks().all {
+                self.device.free_memory(memory, None);
+            }
             self.device.destroy_device(None);
             if let Some((debug, messenger)) = &self.debug {
                 debug.destroy_debug_utils_messenger(*messenger, None);
@@ -597,7 +727,7 @@ pub(crate) fn barrier(device: &ash::Device, commands: Commands, from: Access, to
 }
 
 /// What a [`Buffer`] is for, which decides its memory type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryUse {
     /// Written by the host and used by shaders. Device memory where that is
     /// mappable. The host must not read it: such memory is usually uncached.
@@ -630,7 +760,10 @@ impl MemoryUse {
 pub struct Buffer<T: Copy> {
     context: Arc<Context>,
     pub(crate) raw: vk::Buffer,
+    /// Null if there was an error
     memory: vk::DeviceMemory,
+    /// For [`Blocks::free`], if the memory is a part of a block
+    part: Option<((MemoryKey, u64), (Memory, vk::MemoryPropertyFlags))>,
     memory_use: MemoryUse,
     coherent: bool,
     data: *mut T,
@@ -663,46 +796,28 @@ impl<T: Copy> Buffer<T> {
             context: context.clone(),
             raw,
             memory: vk::DeviceMemory::null(),
+            part: None,
             memory_use,
             coherent: true,
             data: std::ptr::null_mut(),
             capacity,
         };
         let needs = unsafe { device.get_buffer_memory_requirements(raw) };
-        let types = context.memory.memory_types_as_slice();
-        let mut result = Err(Error::NoMemoryType);
-        for &flags in memory_use.preferences() {
-            let Some(index) = types.iter().enumerate().position(|(i, t)| {
-                needs.memory_type_bits & 1 << i != 0 && t.property_flags.contains(flags)
-            }) else {
-                continue;
-            };
-            let mut flags = vk::MemoryAllocateFlagsInfo::default()
-                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let info = vk::MemoryAllocateInfo::default()
-                .push_next(&mut flags)
-                .allocation_size(needs.size)
-                .memory_type_index(index as u32);
-            let allocated = unsafe { device.allocate_memory(&info, None) };
-            // Mappable device memory can be a small heap, so try the next type when it is full.
-            let full = allocated == Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-            result = allocated.map_err(Error::from);
-            if !full {
-                let actual = types[index].property_flags;
-                buffer.coherent = actual.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-                break;
-            }
-        }
-        unsafe {
-            buffer.memory = result?;
-            device.bind_buffer_memory(raw, buffer.memory, 0)?;
-            if memory_use == MemoryUse::Device {
-                return Ok(buffer);
-            }
-            buffer.data = device
-                .map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-                .cast();
-        }
+        let part_size = needs.size.max(needs.alignment).max(MIN_PART_SIZE).next_power_of_two();
+        // Making writes visible to the host is only possible for whole allocations.
+        let is_part = part_size <= MAX_PART_SIZE && memory_use != MemoryUse::Readback;
+        let types = needs.memory_type_bits;
+        let (memory, properties) = if is_part {
+            let part = context.allocate_part(part_size, types, memory_use)?;
+            buffer.part = Some((((memory_use, types), part_size), part));
+            part
+        } else {
+            context.allocate(needs.size, types, memory_use)?
+        };
+        buffer.memory = memory.raw;
+        buffer.data = memory.data.cast();
+        buffer.coherent = properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+        unsafe { device.bind_buffer_memory(raw, memory.raw, memory.offset)? };
         Ok(buffer)
     }
 
@@ -779,7 +894,10 @@ impl<T: Copy> Drop for Buffer<T> {
     fn drop(&mut self) {
         unsafe {
             self.context.device.destroy_buffer(self.raw, None);
-            self.context.device.free_memory(self.memory, None);
+            match self.part.take() {
+                Some((key, part)) => self.context.blocks().free.entry(key).or_default().push(part),
+                None => self.context.device.free_memory(self.memory, None),
+            }
         }
     }
 }
