@@ -1,6 +1,6 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
-use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS, SLICE_ROWS8};
+use super::{slice_rows, Mv, SavedRows, MV_LIMIT, SHARED_ROWS8};
 use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
@@ -65,6 +65,8 @@ pub struct MotionField {
     /// Those of each slice that is known. Empty if the frame does not use motion vectors
     /// of references.
     slices: Vec<OnceLock<Vec<FieldMv>>>,
+    /// Number of rows in each slice
+    slice_rows: usize,
     cols: usize,
     /// The result of get_tip_offsets()
     tip_offsets: [i32; 3],
@@ -75,8 +77,11 @@ pub struct MotionField {
 impl MotionField {
     /// MotionFieldMvs with its MotionFieldOffset, if MotionFieldValid.
     pub(super) fn at(&self, row8: usize, col8: usize) -> Option<(Mv, i32)> {
-        let slice = self.slices.get(row8 / SLICE_ROWS8)?.get()?;
-        slice.get(row8 % SLICE_ROWS8 * self.cols + col8)?.get()
+        if self.slices.is_empty() {
+            return None;
+        }
+        let slice = self.slices.get(row8 / self.slice_rows)?.get()?;
+        slice.get(row8 % self.slice_rows * self.cols + col8)?.get()
     }
 
     /// The motion vectors to ClosestPast and ClosestFuture at a position.
@@ -104,7 +109,7 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
     let estimator = Estimator { frame, header, order_hint: frame.header.order_hint };
     let projections = estimator.choose_projections();
     let projections = projections.into_iter().map(|p| estimator.prepare(p)).collect();
-    let slice_count = rows.div_ceil(SLICE_ROWS8);
+    let slice_rows = slice_rows(&frame.header) / 2;
     let mut tip_offsets = [0; 3];
     if header.tip.mode != TipFrameMode::Disabled {
         if let [Some(past), Some(future)] = header.closest {
@@ -124,27 +129,30 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
     };
     let [offset, past, future] = tip_offsets;
     let tip_scales = [past, future].map(|to| scale_factor(to, offset));
-    let slices = vec![OnceLock::new(); slice_count];
-    (MotionField { slices, cols, tip_offsets, tip_scales }, trajectories)
+    let slices = vec![OnceLock::new(); rows.div_ceil(slice_rows)];
+    (MotionField { slices, slice_rows, cols, tip_offsets, tip_scales }, trajectories)
 }
 
 impl MotionField {
-    /// Computes a slice. `saved` has its rows of the stored motion of each reference.
+    /// Computes a slice. `saved` has the stored motion of a reference for a part of the rows.
     /// Different threads can do this for different slices.
     pub(super) fn add_slice<'s>(
         &self,
         header: &InterHeader,
         trajectories: &Trajectories<'s>,
         slice: usize,
-        saved: impl Fn(usize) -> Option<SavedRows<'s>>,
+        saved: impl Fn(usize, usize) -> Option<SavedRows<'s>>,
     ) {
         let Some(own) = self.slices.get(slice) else { return };
-        for projection in &trajectories.projections {
-            projection.saved[slice].get_or_init(|| saved(projection.source));
-        }
         let projections = &trajectories.projections;
         let Layout { unit_log2, rows, cols, .. } = trajectories.layout;
-        let slice_rows = SLICE_ROWS8.min(rows - slice * SLICE_ROWS8);
+        let first = slice * self.slice_rows;
+        let slice_rows = self.slice_rows.min(rows - first);
+        for projection in projections {
+            for part in first / SHARED_ROWS8..(first + slice_rows).div_ceil(SHARED_ROWS8) {
+                projection.saved[part].get_or_init(|| saved(projection.source, part));
+            }
+        }
         let mut slice_mvs = vec![FieldMv::NOTHING; slice_rows * cols];
         let tip_distance = match header.closest {
             [Some(_), Some(_)] => Some(self.tip_offsets[0]),
@@ -153,7 +161,7 @@ impl MotionField {
         let mut sampled = SampledField::default();
         for (index, mvs) in slice_mvs.chunks_mut(cols << unit_log2).enumerate() {
             let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
-            let top = slice * SLICE_ROWS8 + (index << unit_log2);
+            let top = first + (index << unit_log2);
             let mut band = Band { header, layout, top, mvs, sampled: &mut sampled };
             for projection in projections {
                 band.project_frame(projection);
@@ -182,7 +190,7 @@ struct PreparedProjection<'a> {
     source: usize,
     backward: bool,
     target: Option<usize>,
-    /// The rows of each slice that is known, if the reference has no errors.
+    /// Those of each part of [`SHARED_ROWS8`] that is known, if the reference has no errors.
     saved: Vec<OnceLock<Option<SavedRows<'a>>>>,
     /// For each reference of the reference
     ends: Vec<End>,
@@ -208,9 +216,9 @@ struct Estimator<'a> {
 }
 
 impl<'a> PreparedProjection<'a> {
-    /// The rows of the slice that contains a row in 8x8 units.
+    /// The rows of the part that contains a row in 8x8 units.
     fn saved_at(&self, row8: usize) -> Option<SavedRows<'a>> {
-        self.saved[row8 / SLICE_ROWS8].get().copied().flatten()
+        self.saved[row8 / SHARED_ROWS8].get().copied().flatten()
     }
 }
 
@@ -366,8 +374,8 @@ impl Estimator<'_> {
                 rest: scale_factor(distance - to_current, distance),
             }
         };
-        let slices = (self.frame.header.mi_rows as usize).div_ceil(SLICE_ROWS);
-        let saved = vec![OnceLock::new(); slices];
+        let rows = self.frame.header.mi_rows as usize / 2;
+        let saved = vec![OnceLock::new(); rows.div_ceil(SHARED_ROWS8)];
         let ends = self.hints_of(source).iter().map(end).collect();
         PreparedProjection { source, backward, target, saved, ends }
     }

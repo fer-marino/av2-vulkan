@@ -1,28 +1,33 @@
 //! Parts of a frame that follow each other on the device, so that other frames can start
 //! before all of it is complete.
 use crate::{context::Point, Error, Result};
-use av2_bitstream::{CodedFrame, SLICE_ROWS};
+use av2_bitstream::{slice_rows, CodedFrame};
 use std::{
     ops::Range,
     sync::{Condvar, Mutex, MutexGuard},
 };
 
 /// Rows of luma samples in each band but the last one, which can have more or less.
-pub(crate) const BAND_HEIGHT: usize = SLICE_ROWS * 4;
+pub(crate) const BAND_HEIGHT: usize = 256;
+/// The same in 4x4 units: a multiple of the rows of a slice.
+const BAND_ROWS: usize = BAND_HEIGHT / 4;
 
-/// How a frame is split. A band has the same rows as a slice of motion vectors, but the last
-/// one can have those of two slices.
+/// How a frame is split. A band has the rows of one or more slices of motion vectors, and the
+/// last one can have more.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Bands {
     count: usize,
     slices: usize,
+    /// Number of slices in each band but the last one
+    in_band: usize,
 }
 
 impl Bands {
     /// One band for the whole frame.
     pub fn whole(frame: &CodedFrame) -> Self {
-        let slices = (frame.header.mi_rows as usize).div_ceil(SLICE_ROWS);
-        Self { count: 1, slices }
+        let rows = slice_rows(&frame.header);
+        let slices = (frame.header.mi_rows as usize).div_ceil(rows);
+        Self { count: 1, slices, in_band: BAND_ROWS / rows }
     }
 
     pub fn of(frame: &CodedFrame) -> Self {
@@ -33,9 +38,10 @@ impl Bands {
         if frame.header.inter.is_none() || copies {
             return whole;
         }
-        let rest = frame.header.mi_rows as usize % SLICE_ROWS;
-        let is_short = rest > 0 && rest <= SLICE_ROWS / 2;
-        Self { count: (whole.slices - usize::from(is_short)).max(1), ..whole }
+        let rows = frame.header.mi_rows as usize;
+        let rest = rows % BAND_ROWS;
+        let is_short = rest > 0 && rest <= BAND_ROWS / 2;
+        Self { count: (rows.div_ceil(BAND_ROWS) - usize::from(is_short)).max(1), ..whole }
     }
 
     pub fn count(self) -> usize {
@@ -48,12 +54,20 @@ impl Bands {
 
     /// The band of a block that starts at a row of 4x4 units.
     pub fn at(self, mi_row: usize) -> usize {
-        (mi_row / SLICE_ROWS).min(self.count - 1)
+        (mi_row / BAND_ROWS).min(self.count - 1)
     }
 
     /// The slices of motion vectors in a band.
     pub fn slices(self, band: usize) -> Range<usize> {
-        band..if self.is_last(band) { self.slices } else { band + 1 }
+        let first = band * self.in_band;
+        first..if self.is_last(band) { self.slices } else { first + self.in_band }
+    }
+
+    /// The slices whose refined motion vectors one submission computes with those of `slice`.
+    /// Those of a frame with one band do not wait for the rest of it either.
+    pub fn group(self, slice: usize) -> Range<usize> {
+        let first = slice - slice % self.in_band;
+        first..self.slices.min(first + self.in_band)
     }
 
     /// The luma rows of a band when a step can only handle those that are at least `margin`

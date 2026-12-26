@@ -10,13 +10,14 @@ use crate::inter_header::{
     HeaderContext, InterHeader, RefSymbols, SharedMotion, SharedSymbols, TipFrameMode,
     NUM_REF_FRAMES, RESTRICTED,
 };
+use crate::motion::SHARED_ROWS;
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
-    BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, MotionDeriver, Obu, ObuType,
-    ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SavedRows, SequenceHeader, TileData,
-    TileGroup, SLICE_ROWS,
+    slice_rows, BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, MotionDeriver, Obu,
+    ObuType, ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SavedRows, SequenceHeader,
+    TileData, TileGroup,
 };
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -115,7 +116,12 @@ impl CodedFrame {
     /// Shares the stored motion of a slice with the later frames of the stream, or that there
     /// will be none because of an error. Only the first call has an effect.
     pub fn share_motion(&self, slice: usize, motion: Option<SavedMotion>) {
-        let _ = self.motion.0 .0[slice].set(motion);
+        let rows = slice_rows(&self.header);
+        let motion = motion.map(|motion| (slice * rows / 2, Arc::new(motion)));
+        let count = rows / SHARED_ROWS;
+        for part in self.motion.0 .0.iter().skip(slice * count).take(count) {
+            let _ = part.set(motion.clone());
+        }
     }
 
     /// Tells the later frames that they get no more motion from this one because of an error.
@@ -134,11 +140,12 @@ impl CodedFrame {
     /// Waits for those that matter. Returns how long that took.
     pub fn project_motion<'a>(&'a self, deriver: &MotionDeriver<'a>, slice: usize) -> Duration {
         let waited = Cell::new(Duration::ZERO);
-        deriver.project(slice, |i| {
+        deriver.project(slice, |i, part| {
             let start = Instant::now();
-            let motion = self.reference(i)?.motion.0.get(slice)?.wait().as_ref();
+            let motion = self.reference(i)?.motion.0.get(part)?.wait().as_ref();
             waited.set(waited.get() + start.elapsed());
-            Some(SavedRows { motion: motion?, first: slice * SLICE_ROWS / 2 })
+            let (first, motion) = motion?;
+            Some(SavedRows { motion, first: *first })
         });
         waited.get()
     }
