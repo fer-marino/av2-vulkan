@@ -721,7 +721,10 @@ impl Slot {
             probe::now(),
             bands.count()
         ));
+        let id = FrameIds::from(&frame).own;
+        let step = |name: &str| probe::log(format_args!("T {id} {name} {:.3}", probe::now()));
         self.submission.reset()?;
+        step("reset");
         let Self {
             context,
             transform,
@@ -739,6 +742,7 @@ impl Slot {
         } = self;
         let count = header.inter.as_ref().map_or(0, |inter| inter.num_refs());
         *references = UsedReferences(std::array::from_fn(|i| reference(i).filter(|_| i < count)));
+        step("references");
         reference_table.write(0, &Reference::table(header, references));
         for picture in std::mem::take(pictures) {
             match Arc::try_unwrap(picture) {
@@ -747,9 +751,11 @@ impl Slot {
             }
         }
         filters.reserve(&frame, &layouts, MemoryUse::Device)?;
+        step("samples");
         let samples = filters.input();
         let count = layouts.iter().map(|plane| plane.len).sum();
         let residuals = Buffer::reserve(residuals, context, count, MemoryUse::Device)?.raw;
+        step("residuals");
         let shared = [samples, residuals, reference_table.raw];
         let rows = (0..bands.count()).map(|band| final_rows(header, last, bands, band));
         let picture = Arc::new(Picture {
@@ -826,8 +832,11 @@ impl Slot {
         team.scope(|scope| {
             let (own_frame, own_layouts) = (&*frame, &*layouts);
             let uploads = scope.spawn(move || {
+                step("thread");
                 transform.set_target(residuals);
+                step("target");
                 filters.prepare(own_frame, &filter_input)?;
+                step("filters");
                 predict.prepare(own_frame, &input, own_layouts, shared)?;
                 probe::log(format_args!("U {} {:.3}", FrameIds::from(own_frame).own, probe::now()));
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
