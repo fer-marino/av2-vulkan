@@ -501,6 +501,7 @@ pub(crate) struct Point {
 
 /// Command buffers whose memory is used again when they are complete.
 pub(crate) struct Submission {
+    marks: crate::probe::Marks,
     context: Arc<Context>,
     pool: vk::CommandPool,
     /// `TIMESTAMPS` queries; null if the queue does not support them.
@@ -520,6 +521,7 @@ impl Submission {
             buffers: Vec::new(),
             used: 0,
             last: Vec::new(),
+            marks: Default::default(),
         };
         let device = &context.device;
         let info = vk::CommandPoolCreateInfo::default()
@@ -531,6 +533,7 @@ impl Submission {
                 .query_type(vk::QueryType::TIMESTAMP)
                 .query_count(TIMESTAMPS as u32);
             new.queries = unsafe { device.create_query_pool(&info, None)? };
+            new.marks.create(device)?;
         }
         Ok(new)
     }
@@ -538,6 +541,7 @@ impl Submission {
     /// Waits until everything is complete and makes room for new commands.
     pub fn reset(&mut self) -> Result<()> {
         self.wait()?;
+        self.marks.collect(&self.context.device, self.context.limits.timestamp_period);
         let flags = vk::CommandPoolResetFlags::empty();
         unsafe { self.context.device.reset_command_pool(self.pool, flags)? };
         self.used = 0;
@@ -574,7 +578,9 @@ impl Submission {
             unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
         }
         barrier(device, commands, ANY_ACCESS, ANY_ACCESS);
+        self.marks.begin(device, commands.raw);
         record(commands);
+        let labels = crate::probe::Marks::end();
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
 
@@ -609,6 +615,7 @@ impl Submission {
         let point = Point { queue, number: *last };
         self.last.retain(|last| last.queue != queue);
         self.last.push(point);
+        self.marks.submitted(queue, point.number, labels);
         Ok(point)
     }
 
@@ -637,6 +644,8 @@ impl Drop for Submission {
         // An error means that the device is lost, so nothing is running.
         let _ = self.wait();
         unsafe {
+            self.marks.collect(&self.context.device, self.context.limits.timestamp_period);
+            self.marks.destroy(&self.context.device);
             self.context.device.destroy_query_pool(self.queries, None);
             self.context.device.destroy_command_pool(self.pool, None);
         }
