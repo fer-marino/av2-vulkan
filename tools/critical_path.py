@@ -91,3 +91,18 @@ for kind in 'RB':
 print('derive %.3f, project %.3f, plan %.3f' % (mean([D[k]['end'] - D[k]['turn'] for k in D]), mean([D[k]['proj'] - D[k]['start'] - D[k]['wait'] for k in D]), mean([P[k] - D[k]['end'] for k in P])))
 mid = len(path) // 2
 for t, d, label, n in reversed(path[mid:mid + 45]): print('%.2f +%.2f %s: %s' % (t, d, name(n), label))
+# Which submissions of the device the end waited for, and how long the steps in them took.
+G = {}
+for line in open(sys.argv[1]):
+    k, *f = line.split()
+    if k == 'G': G[int(f[0]), int(f[1])] = [(m.split(':')[0], float(m.split(':')[1])) for m in f[2:]]
+groups = collections.defaultdict(lambda: [0, 0.0, collections.Counter()])
+for t, d, label, n in path:
+    if n[0] != 'C': continue
+    group = groups[name(n), label.split(', ')[-1].split(' after ')[-1]]
+    group[0] += 1; group[1] += d
+    marks = G.get(n[1], [])
+    for (_, a), (step, b) in zip(marks, marks[1:]): group[2][step] += b - a
+print('submissions on the path: name, waited for, times, ms on the path each, ms of each step')
+for (n, label), (times, d, steps) in sorted(groups.items(), key=lambda g: -g[1][1])[:40]:
+    print('%-10s %-22s %4d %7.3f  %s' % (n, label, times, d / times, ' '.join('%s %.3f' % (s, v / times) for s, v in steps.most_common(5))))
