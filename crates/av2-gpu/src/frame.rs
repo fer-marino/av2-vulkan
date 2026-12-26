@@ -4,6 +4,7 @@ use crate::{
     filters::{FilterInput, FilterPass},
     inter::{InterInput, InterPass, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks},
+    team::Team,
     trace::Trace,
     transform::{TransformBatch, TransformPass},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
@@ -392,6 +393,7 @@ pub(crate) struct Slot {
     /// Pictures that were returned. Their memory is used again when nothing else
     /// refers to them.
     pictures: Vec<Arc<Picture>>,
+    team: Team,
     /// Those of the last frame
     references: UsedReferences,
     /// For the steps after the inter prediction
@@ -433,6 +435,7 @@ impl Slot {
             filters: FilterPass::new(context)?,
             residuals: None,
             pictures: Vec::new(),
+            team: Team::default(),
             references: UsedReferences::default(),
             reference_table: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
             submission: Submission::new(context)?,
@@ -495,6 +498,7 @@ impl Slot {
             references,
             reference_table,
             pictures,
+            team,
             submission,
             pending,
         } = self;
@@ -559,8 +563,8 @@ impl Slot {
             let turn = SliceTurn { slice, own: std::mem::replace(&mut own, after), next };
             workers[slice % threads].slices.push(turn);
         }
-        std::thread::scope(|scope| {
-            let submitter = scope.spawn(move || submitter.run(tasks, slices));
+        team.scope(|scope| {
+            let submitter = scope.spawn(move || submitter.run(tasks, slices))?;
             let (own_frame, own_layouts, own_transforms) = (&*frame, &*layouts, &transforms);
             let uploads = scope.spawn(move || {
                 transform.prepare(own_transforms)?;
@@ -573,12 +577,14 @@ impl Slot {
                     PreparedPredict::NeedsMotion(blocks) => Some(blocks),
                 };
                 Ok::<_, Error>((transform, filters, predict, blocks))
-            });
+            })?;
             let first = workers.remove(0);
-            let others: Vec<_> =
-                workers.into_iter().map(|worker| scope.spawn(|| worker.run())).collect();
-            let results = std::iter::once(first.run())
-                .chain(others.into_iter().map(|thread| thread.join().map_err(|_| Error::Stopped)?));
+            let others: Vec<_> = workers
+                .into_iter()
+                .map(|worker| scope.spawn(|| worker.run()))
+                .collect::<Result<_>>()?;
+            let results =
+                std::iter::once(first.run()).chain(others.into_iter().map(|worker| worker.join()?));
             // The error of the slice that failed first is the reason for those of the others.
             let mut stopped = false;
             for result in results {
@@ -597,7 +603,7 @@ impl Slot {
                 return Err(Error::Stopped);
             }
             let start = Instant::now();
-            let uploads = uploads.join().map_err(|_| Error::Stopped)??;
+            let uploads = uploads.join()??;
             let (transform, filters, predict, blocks) = uploads;
             if let Some(blocks) = blocks {
                 let blends = plan::blends(&frame, deriver.motion());
@@ -613,7 +619,7 @@ impl Slot {
             times.levels = predict.level_count();
 
             let start = Instant::now();
-            let submitted = submitter.join().map_err(|_| Error::Stopped)??;
+            let submitted = submitter.join()??;
             let Submitter { references, submission, points, queue, .. } = submitted;
             references.fetch(predict.used_references(), &reference)?;
             times.references += start.elapsed();
