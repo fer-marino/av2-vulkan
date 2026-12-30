@@ -1,5 +1,5 @@
 //! The counterpart of the symbol decoder.
-use crate::symbol::{Symbols, adapt};
+use crate::symbol::{Symbols, adapt_cdf};
 use crate::tables::lookup::PROB_INC;
 use crate::{Error, Result};
 
@@ -38,7 +38,7 @@ impl SymbolEncoder {
         self.range = range << bits;
         self.shift(bits);
         if self.update_cdfs {
-            adapt(cdf, symbol);
+            adapt_cdf(cdf, symbol);
         }
     }
 

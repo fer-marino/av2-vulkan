@@ -122,6 +122,14 @@ Ordered by current plan.
    bug (levels alpha x too small). AV2_FWD_CALIB=1 lands near AVM quality at comparable
    sizes (tex256 17598 B/51.50 dB, noise2f 49761 B/45.59 dB). High-qp gen512 remains
    prediction-dominated (AVM 723 B/34.16 vs our best 2378 B/32.63 at qp220).
+    Update (wt-enc21): the experiment-bundle pieces (SB128, exact-SSE trellis with
+    AV2_HQ_SCALE, CDF-adapt pricing, screen-content detector) are merged env-gated with
+    default-off byte-identical streams; see the table in docs/encoder.md. Best opt-in
+    is AV2_SB128=1 (gen512 qp220 1082 B/32.05 vs 1184/31.70 at base). No variant was a
+    uniform Pareto win on all 12 gate rows, so nothing became default. Still open:
+    CFL/edge-filter/palette coding in the chooser (only the detector landed), the
+    forward-calibration fix (AV2_FWD_CALIB, non-uniform), deeper inter ME, and the
+    SB128+RECT_PART desync on multi-SB frames.
 
 3. **FFmpeg integration & real-world transcode test.** PARTIAL (decoder done):
    FFmpeg 7.1 builds and links against `libav2` via

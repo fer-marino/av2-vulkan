@@ -121,13 +121,26 @@ impl RateModel {
         if !model_on() {
             return None;
         }
+        Some(Self::build(seq, header))
+    }
+
+    /// The model of `header` even with `AV2_RD_MODEL` unset or 0: the high-qindex
+    /// key-frame path always prices its symbols with the AVM lambda — the legacy
+    /// fixed per-symbol costs are only calibrated for low qindex, where they stay.
+    pub fn new_forced(seq: &SequenceHeader, header: &FrameHeader) -> Self {
+        Self::build(seq, header)
+    }
+
+    fn build(seq: &SequenceHeader, header: &FrameHeader) -> Self {
         let scale = env_f64("AV2_RD_SCALE").unwrap_or(1.0);
-        // AVM's av2_compute_rd_mult_based_on_qindex for 8 bits: the luma DC quantizer q,
-        // rdmult = ROUND_POWER_OF_TWO_64(q^2 * 84 / 32, 6). RDCOST (rd.h) is
-        // (bits << 9) * rdmult >> 9 + (SSE << 4) << 7, so one bit costs rdmult / 2048
-        // squared-error units.
+        // AVM's av2_compute_rd_mult_based_on_qindex for 8 bits: the luma DC quantizer q
+        // (AVM v1.0.0 uses one table for DC and AC, equal_ac_dc_q), rdmult =
+        // ROUND_POWER_OF_TWO_64(q^2 * RDMULT_FROM_Q2_NUM_LD / 32, 2 * QUANT_TABLE_BITS)
+        // with the numerator 82 for --lag-in-frames=0 (rd.c), rounded to 12 bits.
+        // RDCOST (rd.h) is (bits << 9) * rdmult >> 9 + (SSE << 4) << 7, so one bit costs
+        // rdmult / 2048 squared-error units.
         let q = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[0]);
-        let rdmult = ((i64::from(q) * i64::from(q) * 84 / 32) + 32) & !63;
+        let rdmult = ((i64::from(q) * i64::from(q) * 82 / 32) + 2048) & !4095;
         let qscale =
             qp_lambda_scale(header.quant.base_q_idx, header.frame_type == FrameType::Inter);
         let lambda = (rdmult >> 11).max(1) as f64 * scale * qscale;
@@ -138,14 +151,14 @@ impl RateModel {
             141..=190 => 2,
             _ => 3,
         };
-        Some(Self {
+        Self {
             lambda,
             modes: DEFAULT_MODE_CDFS.clone(),
             coefs: DEFAULT_COEF_CDFS[set].clone(),
             mvs: DEFAULT_MV_CDFS.clone(),
             cfl: seq.enable_cfl_intra,
             ext_seg: seq.enable_ext_seg,
-        })
+        }
     }
 
     /// The RD cost in 1/1024 units: distortion (SSE) plus lambda * bits. Everything the
@@ -155,22 +168,46 @@ impl RateModel {
         (dist as f64 * 1024.0 + self.lambda * bits * 1024.0) as i64
     }
 
+    /// The lambda of a plane in SSE-per-bit units: AVM's av2_compute_rdmult_for_plane
+    /// scales the base rdmult by `plane_rd_mult` (17 luma / 13 chroma, encodetxb.h) with
+    /// the same rshift, so one chroma bit costs 13/17 of one luma bit.
+    #[inline]
+    pub fn lambda_plane(&self, plane: usize) -> f64 {
+        if plane == 0 { self.lambda } else { self.lambda * 13.0 / 17.0 }
+    }
+
     /// The bits of the partition symbols of one node. The above/left neighbor sizes of
-    /// the `edges` context are approximated as "not smaller" (edges = 0).
+    /// the `edges` context are approximated as "not smaller" (edges = 0), and so are the
+    /// do_square_split context's left/above flags (ctx 0).
     pub fn partition_bits(&self, size: BlockSize, kind: PartKind) -> f64 {
         let m = &self.modes;
         let adjust = usize::from(PARTITION_SIZE_ADJUST[size.index()]) * 4;
         let adjust_rect = usize::from(PARTITION_SIZE_ADJUST_RECT_TYPE[size.index()]) * 4;
         let flag = |cdf: &[u16; 3], v: bool| cdf_bits(cdf, usize::from(v));
+        // At 128x128 (and above) PARTITION_SPLIT is allowed, so the parser reads a
+        // do_square_split flag after do_split, and skips rect_type when it is set.
+        let at128 = size.width() >= 128 && size.height() >= 128;
         match kind {
             PartKind::Leaf => flag(&m.do_split[0][adjust], false),
             PartKind::Horz => {
-                flag(&m.do_split[0][adjust], true) + flag(&m.rect_type[0][adjust_rect], false)
+                let mut bits = flag(&m.do_split[0][adjust], true);
+                if at128 {
+                    bits += flag(&m.do_square_split[0][0], false);
+                }
+                bits + flag(&m.rect_type[0][adjust_rect], false)
             }
             PartKind::Vert => {
-                flag(&m.do_split[0][adjust], true) + flag(&m.rect_type[0][adjust_rect], true)
+                let mut bits = flag(&m.do_split[0][adjust], true);
+                if at128 {
+                    bits += flag(&m.do_square_split[0][0], false);
+                }
+                bits + flag(&m.rect_type[0][adjust_rect], true)
             }
             PartKind::Split => {
+                if at128 {
+                    return flag(&m.do_split[0][adjust], true)
+                        + flag(&m.do_square_split[0][0], true);
+                }
                 // do_split + rect_type=HORZ here, then do_split + rect_type=VERT in each
                 // half (the halves are sub-blocks of (w, h/2)).
                 let (w, h) = (size.width(), size.height());
@@ -264,6 +301,35 @@ impl RateModel {
     /// The bits of the two dpcm flags a lossless block reads (both coded "no").
     pub fn dpcm_bits(&self) -> f64 {
         cdf_bits(&self.modes.use_dpcm_y, 0) + cdf_bits(&self.modes.use_dpcm_uv, 0)
+    }
+
+    /// The bits of the palette_y_mode flag of a DC luma block (screen-content tools on).
+    pub fn palette_y_mode_bits(&self, on: bool) -> f64 {
+        cdf_bits(&self.modes.palette_y_mode, usize::from(on))
+    }
+
+    /// The bits of the palette_y_size symbol of a luma palette of `size` colors (size - 2).
+    pub fn palette_y_size_bits(&self, size: usize) -> f64 {
+        cdf_bits(&self.modes.palette_y_size, size - 2)
+    }
+
+    /// The bits of an identity_row_y symbol, context `ctx` (the previous line's identity).
+    pub fn palette_identity_bits(&self, ctx: usize, sym: usize) -> f64 {
+        cdf_bits(&self.modes.identity_row_y[ctx.min(3)], sym)
+    }
+
+    /// The bits of a palette color index symbol for a palette of `size` colors, context `ctx`.
+    pub fn palette_color_bits(&self, size: usize, ctx: usize, sym: usize) -> f64 {
+        let m = &self.modes;
+        match size {
+            2 => cdf_bits(&m.palette_size_2_y_color[ctx], sym),
+            3 => cdf_bits(&m.palette_size_3_y_color[ctx], sym),
+            4 => cdf_bits(&m.palette_size_4_y_color[ctx], sym),
+            5 => cdf_bits(&m.palette_size_5_y_color[ctx], sym),
+            6 => cdf_bits(&m.palette_size_6_y_color[ctx], sym),
+            7 => cdf_bits(&m.palette_size_7_y_color[ctx], sym),
+            _ => cdf_bits(&m.palette_size_8_y_color[ctx], sym),
+        }
     }
 
     /// The bits of the lossless_tx_size flag an inter lossless block reads (TX_4X4).
@@ -622,6 +688,340 @@ impl RateModel {
             if plane == 0 && pos == 0 {
                 // dc_sign, with the edge sign context approximated as "equal" (0).
                 bits += cdf_bits(&c.dc_sign[0][0][0], usize::from(negative));
+            } else {
+                bits += 1.0; // a raw sign bit
+            }
+            if let Some(high) = high {
+                bits += high_range_bits(high, average);
+                average = (high + average) >> 1;
+            }
+        }
+        bits
+    }
+}
+
+/// A mutable copy of the frame's tile CDFs that the rate model walks with the
+/// coder's own adaptation (AV2_CDF_ADAPT=1, with the rate model on): every symbol
+/// the walk prices is also adapted into the tables (av2-bitstream's adapt_cdf), so
+/// later symbols of the same tile are priced with the adapted CDFs, like the real
+/// coder, instead of the initial ones: the initial CDFs overprice the split
+/// symbols of a deep tree several-fold.
+#[derive(Clone)]
+pub struct CdfWalk {
+    pub modes: ModeCdfs,
+    pub coefs: CoefCdfs,
+    pub mvs: av2_bitstream::tables::cdf::MvCdfs,
+}
+
+impl CdfWalk {
+    /// A walk over the model's initial CDFs.
+    pub fn new(rm: &RateModel) -> Self {
+        Self { modes: rm.modes.clone(), coefs: rm.coefs.clone(), mvs: rm.mvs.clone() }
+    }
+
+    /// Price one symbol with the walk's CDF, then adapt the CDF with it.
+    #[inline]
+    fn price(cdf: &mut [u16], sym: usize) -> f64 {
+        let b = cdf_bits(cdf, sym);
+        av2_bitstream::adapt_cdf_slice(cdf, sym);
+        b
+    }
+
+    /// The bits of the partition symbols of one node. The above/left neighbor sizes of
+    /// the `edges` context are approximated as "not smaller" (edges = 0), and so are the
+    /// do_square_split context's left/above flags (ctx 0).
+    pub fn partition_bits(&mut self, size: BlockSize, kind: PartKind) -> f64 {
+        let m = &mut self.modes;
+        let adjust = usize::from(PARTITION_SIZE_ADJUST[size.index()]) * 4;
+        let adjust_rect = usize::from(PARTITION_SIZE_ADJUST_RECT_TYPE[size.index()]) * 4;
+        let flag = |cdf: &mut [u16; 3], v: bool| Self::price(cdf, usize::from(v));
+        // At 128x128 (and above) PARTITION_SPLIT is allowed, so the parser reads a
+        // do_square_split flag after do_split, and skips rect_type when it is set.
+        let at128 = size.width() >= 128 && size.height() >= 128;
+        match kind {
+            PartKind::Leaf => flag(&mut m.do_split[0][adjust], false),
+            PartKind::Horz => {
+                let mut bits = flag(&mut m.do_split[0][adjust], true);
+                if at128 {
+                    bits += flag(&mut m.do_square_split[0][0], false);
+                }
+                bits + flag(&mut m.rect_type[0][adjust_rect], false)
+            }
+            PartKind::Vert => {
+                let mut bits = flag(&mut m.do_split[0][adjust], true);
+                if at128 {
+                    bits += flag(&mut m.do_square_split[0][0], false);
+                }
+                bits + flag(&mut m.rect_type[0][adjust_rect], true)
+            }
+            PartKind::Split => {
+                if at128 {
+                    return flag(&mut m.do_split[0][adjust], true)
+                        + flag(&mut m.do_square_split[0][0], true);
+                }
+                // do_split + rect_type=HORZ here, then do_split + rect_type=VERT in each
+                // half (the halves are sub-blocks of (w, h/2)).
+                let (w, h) = (size.width(), size.height());
+                let half = block_of(w, h / 2);
+                let h_adjust = usize::from(PARTITION_SIZE_ADJUST[half.index()]) * 4;
+                let h_adjust_rect = usize::from(PARTITION_SIZE_ADJUST_RECT_TYPE[half.index()]) * 4;
+                flag(&mut m.do_split[0][adjust], true)
+                    + flag(&mut m.rect_type[0][adjust_rect], false)
+                    + 2.0
+                        * (flag(&mut m.do_split[0][h_adjust], true)
+                            + flag(&mut m.rect_type[0][h_adjust_rect], true))
+            }
+        }
+    }
+
+    /// The bits of one transform block's coefficients, walking the same symbols
+    /// `tx_answers` writes (txb_skip, eob, the luma tx type, base/br, signs, high range)
+    /// and costing each with the initial coefficient CDFs. The above/left levels outside
+    /// the transform and the cross-block contexts are approximated with zero.
+    /// `block_is_tx`: whether the block is a single transform (the txb_skip context).
+    #[allow(clippy::too_many_arguments)]
+    pub fn coef_bits(
+        &mut self,
+        plane: usize,
+        size: TxSize,
+        levels: &[i32],
+        is_inter: bool,
+        lossless: bool,
+        block_is_tx: bool,
+    ) -> f64 {
+        let c = &mut self.coefs;
+        let m = &mut self.modes;
+        let (tw, th) = size.coded_dims();
+        let scan = scan(tw.ilog2(), th.ilog2(), TxClass::TwoD);
+        let area = tw * th;
+        let eob_cap = if area > 1024 { 1024 } else { area };
+        let eob = scan
+            .iter()
+            .rposition(|&pos| levels[usize::from(pos)] != 0)
+            .map_or(0, |i| i + 1)
+            .min(eob_cap);
+        let sqr = usize::from(TX_SIZE_SQR[size.index()]);
+        let size_ctx = (sqr + usize::from(TX_SIZE_SQR_UP[size.index()]) + 1) >> 1;
+        // txb_skip, with the above/left levels approximated as zero.
+        let mut bits = if plane == 0 {
+            // With the above/left levels approximated as zero, the split context is 1.
+            let ctx = if block_is_tx { 0 } else { 1 };
+            Self::price(
+                &mut c.txb_skip[usize::from(is_inter)][size_ctx][ctx][..],
+                usize::from(eob == 0),
+            )
+        } else if plane == 1 {
+            Self::price(
+                &mut c.txb_skip[usize::from(is_inter)][size_ctx][6][..],
+                usize::from(eob == 0),
+            )
+        } else {
+            // v_txb_skip: no above/left, the chroma block is the transform, no U eob yet.
+            Self::price(&mut c.v_txb_skip[0][..], usize::from(eob == 0))
+        };
+        if eob == 0 {
+            return bits;
+        }
+        // read_eob(), as tx_answers writes it.
+        let ctx = if plane > 0 { 2 } else { usize::from(is_inter) };
+        let class = if eob == 1 { 1 } else { (eob - 1).ilog2() + 2 } as usize;
+        let eob_cdf: &mut [u16] = match area.ilog2() {
+            4 => &mut c.eob_pt_16[ctx],
+            5 => &mut c.eob_pt_32[ctx],
+            6 => &mut c.eob_pt_64[ctx],
+            7 => &mut c.eob_pt_128[ctx],
+            8 => &mut c.eob_pt_256[ctx],
+            9 => &mut c.eob_pt_512[ctx],
+            _ => &mut c.eob_pt_1024[ctx],
+        };
+        if class <= 7 || area.ilog2() <= 7 {
+            bits += Self::price(eob_cdf, class - 1);
+        } else {
+            bits += Self::price(eob_cdf, 7) + if area == 256 { 1.0 } else { 2.0 };
+        }
+        if class >= 3 {
+            let base = (1usize << (class - 2)) + 1;
+            let rem = eob - base;
+            let extra = rem >> (class - 3);
+            bits += Self::price(&mut c.eob_extra[..], extra) + (class - 3) as f64;
+        }
+        // The luma tx type, as tx_answers writes it.
+        if plane == 0 {
+            let (w, h) = size.dims();
+            let up = usize::from(TX_SIZE_SQR_UP[size.index()]);
+            if is_inter {
+                if lossless {
+                    bits += Self::price(&mut m.lossless_inter_tx_type[..], 1); // IDTX at 4x4
+                } else {
+                    let (row, col) = ((eob - 1) / w.min(32), (eob - 1) % w.min(32));
+                    let ictx = match row + col {
+                        0 | 1 => 1,
+                        d if d > w.min(32) + h.min(32) - 4 => 2,
+                        _ => 0,
+                    };
+                    if sqr >= 3 && up >= 3 {
+                        if sqr == 3 && up == 3 {
+                            bits += Self::price(&mut m.inter_tx_type_set3[ictx][sqr][..], 1);
+                        } // else DCTONLY: no symbol
+                    } else if up == 4 {
+                        bits += Self::price(&mut m.inter_tx_type_long[ictx][sqr][..], 0);
+                    } else if up == 3 {
+                        bits += Self::price(&mut m.is_long_side_dct[1][..], 1)
+                            + Self::price(&mut m.inter_tx_type_long[ictx][sqr][..], 0);
+                    } else if sqr == 2 {
+                        bits += Self::price(&mut m.inter_tx_type_set2[ictx][..], 0)
+                            + Self::price(&mut m.inter_tx_type_index_set2[ictx][..], 3);
+                    } else {
+                        bits += Self::price(&mut m.inter_tx_type_set1[ictx][sqr][..], 0)
+                            + Self::price(&mut m.inter_tx_type_index_set1[ictx][..], 7);
+                    }
+                }
+            } else if !lossless && eob != 1 {
+                if sqr >= 3 && up >= 3 {
+                    // DCTONLY: no symbol.
+                } else if up >= 4 {
+                    bits += Self::price(&mut m.intra_tx_type_long[sqr][..], 0);
+                } else if up == 3 {
+                    bits += Self::price(&mut m.is_long_side_dct[0][..], 1)
+                        + Self::price(&mut m.intra_tx_type_long[sqr][..], 0);
+                } else {
+                    bits += Self::price(&mut m.intra_tx_type_set1[sqr][..], 0);
+                }
+            }
+        }
+        // The base/br pass, in reverse scan order, exactly as read_coeffs() walks it
+        // (TCQ and parity hiding are off in this encoder's headers).
+        let w_log2 = tw.ilog2();
+        let offsets = &SIG_REF_DIFF_OFFSET[TxClass::TwoD as usize];
+        let br_offsets = &offsets[..3];
+        const STRIDE: usize = 36;
+        let mut lv = [0u8; STRIDE * STRIDE + 1];
+        let sum = |lv: &[u8; STRIDE * STRIDE + 1],
+                   row: usize,
+                   col: usize,
+                   offs: &[[u8; 2]],
+                   max: u8|
+         -> usize {
+            offs.iter()
+                .map(|o| {
+                    usize::from(
+                        lv[(row + usize::from(o[0])) * STRIDE + col + usize::from(o[1])].min(max),
+                    )
+                })
+                .sum()
+        };
+        let mut found: Vec<(usize, i32, Option<u32>)> = Vec::new(); // (scan index, level, high)
+        for ci in (0..eob).rev() {
+            let pos = usize::from(scan[ci]);
+            let level = levels[pos].unsigned_abs() as usize;
+            let (row, col) = (pos >> w_log2, pos & (tw - 1));
+            let low = TxClass::TwoD.is_low_frequency(row, col, plane);
+            let is_eob_pos = ci == eob - 1;
+            let max_level = if plane == 0 {
+                if low { 8 } else { 6 }
+            } else if low {
+                5
+            } else {
+                6
+            };
+            let base_levels = if low { 4 } else { 2 };
+            let base_max = match (plane, low, is_eob_pos) {
+                (0, true, true) => 4,
+                (0, false, true) => 2,
+                (0, true, false) => 5,
+                (0, false, false) => 3,
+                (_, true, true) => 4,
+                (_, false, true) => 2,
+                (_, true, false) => 5,
+                (_, false, false) => 3,
+            };
+            let br_allowed = !(low && plane > 0);
+            let v = level.min(max_level);
+            let (sym, br): (usize, Option<usize>) = if is_eob_pos {
+                if v <= base_levels {
+                    (v - 1, None)
+                } else if br_allowed {
+                    let s = base_max.min(v - 1);
+                    (s, Some(v - 1 - s))
+                } else {
+                    (v - 1, None)
+                }
+            } else if v <= base_levels {
+                (v, None)
+            } else if br_allowed {
+                (base_levels + 1, Some(v - base_levels - 1))
+            } else {
+                (v, None)
+            };
+            // The base symbol's CDF, as coefs_of_kind() picks it.
+            if is_eob_pos {
+                let ectx = if ci == 0 {
+                    0
+                } else {
+                    1 + usize::from(ci > area / 8) + usize::from(ci > area / 4)
+                };
+                bits += match (plane > 0, low) {
+                    (true, true) => Self::price(&mut c.coeff_base_lf_eob_uv[ectx][..], sym),
+                    (true, false) => Self::price(&mut c.coeff_base_eob_uv[ectx][..], sym),
+                    (false, true) => Self::price(&mut c.coeff_base_lf_eob[size_ctx][ectx][..], sym),
+                    (false, false) => Self::price(&mut c.coeff_base_eob[size_ctx][ectx][..], sym),
+                };
+            } else {
+                let limit = if low { 5 } else { 3 };
+                let mag = if plane > 0 {
+                    sum(&lv, row, col, br_offsets, limit)
+                } else {
+                    sum(&lv, row, col, offsets, limit)
+                };
+                let ctx = (mag + 1) >> 1;
+                if plane > 0 {
+                    let uctx = ctx.min(3) + if plane == 1 { 0 } else { 4 };
+                    bits += if low {
+                        Self::price(&mut c.coeff_base_lf_uv[uctx][..], sym)
+                    } else {
+                        Self::price(&mut c.coeff_base_uv[uctx][..], sym)
+                    };
+                } else if low {
+                    let lctx = match row + col {
+                        _ if ci == 0 => ctx.min(8),
+                        0..2 => ctx.min(6) + 9,
+                        _ => ctx.min(4) + 16,
+                    };
+                    bits += Self::price(&mut c.coeff_base_lf[size_ctx][lctx][0][..], sym);
+                } else {
+                    let base = match row + col {
+                        ..6 => 0,
+                        6..8 => 5,
+                        _ => 10,
+                    };
+                    bits += Self::price(&mut c.coeff_base[size_ctx][ctx.min(4) + base][0][..], sym);
+                }
+            }
+            if let Some(br) = br {
+                let mag = ((sum(&lv, row, col, br_offsets, 5) + 1) >> 1).min(6);
+                bits += if plane > 0 {
+                    Self::price(&mut c.coeff_br_uv[mag.min(3)][..], br)
+                } else if low {
+                    let bctx = if pos == 0 { mag } else { mag + 7 };
+                    Self::price(&mut c.coeff_br_lf[bctx][..], br)
+                } else {
+                    Self::price(&mut c.coeff_br[mag][..], br)
+                };
+            }
+            lv[row * STRIDE + col] = v as u8;
+            if level != 0 {
+                let high = (level >= max_level).then_some((level - v) as u32);
+                found.push((ci, levels[pos], high));
+            }
+        }
+        // The sign and high-range pass, over the non-zero coefficients in the same order.
+        let mut average: u32 = 0;
+        for &(ci, level, high) in &found {
+            let pos = usize::from(scan[ci]);
+            let negative = level < 0;
+            if plane == 0 && pos == 0 {
+                // dc_sign, with the edge sign context approximated as "equal" (0).
+                bits += Self::price(&mut c.dc_sign[0][0][0][..], usize::from(negative));
             } else {
                 bits += 1.0; // a raw sign bit
             }

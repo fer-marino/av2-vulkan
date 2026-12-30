@@ -10,6 +10,44 @@ use av2_bitstream::*;
 pub mod intra;
 pub mod rate;
 
+/// The superblock size in luma samples that the sequence header selects.
+pub fn sb_size(seq: &SequenceHeader) -> usize {
+    match seq.superblock_size {
+        SuperblockSize::Sb64 => 64,
+        SuperblockSize::Sb128 => 128,
+        SuperblockSize::Sb256 => 256,
+    }
+}
+
+/// Applies the encoder's environment gates to a sequence header: `AV2_SB128=1`
+/// selects 128x128 superblocks (`sb128`), which the key-frame search then uses as
+/// its root blocks (leaves up to 128x128, coded in implicit 64x64 transform chunks,
+/// like AVM's default). Unset keeps 64x64 superblocks, so the default stream is
+/// unchanged. Frame sizes must be multiples of the superblock size.
+pub fn apply_env(seq: &mut SequenceHeader) {
+    if std::env::var_os("AV2_SB128").is_some_and(|v| v != "0") {
+        seq.superblock_size = SuperblockSize::Sb128;
+    }
+}
+
+/// Whether palette mode (screen-content tools) may be used. The chooser does not code
+/// palette syntax yet, so the tool stays off even with `AV2_PALETTE=1`: setting the
+/// frame-header flag would change the tile syntax without the palette symbols, and the
+/// streams would not decode. (`AV2_PALETTE` is reserved for when the chooser searches
+/// palette candidates; [`intra::looks_like_screen_content`] is the detector it will use.)
+pub fn palette_on() -> bool {
+    false
+}
+
+/// Sets the sequence header to leave screen-content tools to the frame header (SELECT),
+/// which is what lets [`key_header`] switch palette mode on per frame.
+pub fn screen_content_seq(mut seq: SequenceHeader) -> SequenceHeader {
+    if palette_on() {
+        seq.force_screen_content_tools = 2; // SELECT
+    }
+    seq
+}
+
 /// Chooses the most probable symbol for everything.
 #[derive(Default)]
 pub struct Flat;
@@ -49,13 +87,36 @@ fn tx_select_qmax() -> i32 {
 }
 
 /// The frame header of a key frame with one tile, no filters, and segmentation only
-/// above AV2_SEG_QMIN (off by default, for per-block lossless).
+/// above AV2_SEG_QMIN (off by default, for per-block lossless). Screen-content tools
+/// (palette mode) are on when the sequence header leaves the choice to the frame and
+/// `AV2_PALETTE=1`.
 pub fn key_header(
     seq: &SequenceHeader,
     width: u32,
     height: u32,
     base_q_idx: i32,
     order_hint: i32,
+) -> FrameHeader {
+    key_header_sc(
+        seq,
+        width,
+        height,
+        base_q_idx,
+        order_hint,
+        palette_on() && seq.force_screen_content_tools == 2,
+    )
+}
+
+/// Like [`key_header`], with the screen-content tools flag decided by the caller (the
+/// encoder runs AVM's screen-content detector on the frame, see
+/// [`intra::looks_like_screen_content`]).
+pub fn key_header_sc(
+    seq: &SequenceHeader,
+    width: u32,
+    height: u32,
+    base_q_idx: i32,
+    order_hint: i32,
+    screen_content: bool,
 ) -> FrameHeader {
     let mi = |v: u32| 2 * ((v + 7) >> 3);
     FrameHeader {
@@ -71,7 +132,9 @@ pub fn key_header(
         mi_cols: mi(width),
         mi_rows: mi(height),
         superblock_size: seq.superblock_size,
-        allow_screen_content_tools: false,
+        // Palette mode needs the screen-content tools flag in the frame header; it is
+        // only written when the sequence header leaves the choice to the frame (SELECT).
+        allow_screen_content_tools: screen_content,
         intrabc: None,
         force_integer_mv: false,
         // Let the arithmetic coder adapt the tile CDFs within each frame (measured
@@ -141,7 +204,9 @@ pub fn encode_key_frame_stream<S: Symbols>(
     base_q_idx: i32,
     chooser: S,
 ) -> Result<Vec<u8>> {
-    let seq = SequenceHeader::simple((width, height), 8, ChromaFormat::Yuv420);
+    let mut seq = SequenceHeader::simple((width, height), 8, ChromaFormat::Yuv420);
+    apply_env(&mut seq);
+    let seq = screen_content_seq(seq);
     let header = key_header(&seq, width, height, base_q_idx, 0);
     let frame = encode_frame(&seq, &header, chooser)?;
     let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
@@ -199,9 +264,15 @@ fn encode_intra_frame_with(
     base_q_idx: i32,
     forward: Option<&mut av2_gpu::ForwardPass>,
 ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let seq =
+    let mut seq =
         SequenceHeader::simple((frame.width as u32, frame.height as u32), 8, ChromaFormat::Yuv420);
-    let header = key_header(&seq, frame.width as u32, frame.height as u32, base_q_idx, 0);
+    apply_env(&mut seq);
+    let seq = screen_content_seq(seq);
+    // Palette mode only when the frame looks like screen content (AVM's detector).
+    let sc = palette_on()
+        && seq.force_screen_content_tools == 2
+        && intra::looks_like_screen_content(&frame);
+    let header = key_header_sc(&seq, frame.width as u32, frame.height as u32, base_q_idx, 0, sc);
     let payload = match forward {
         Some(forward) => encode_frame_on_gpu(&seq, &header, &frame, forward)?,
         None => encode_frame(&seq, &header, intra::frame_chooser(&frame, &seq, &header)?)?,
@@ -237,7 +308,10 @@ pub fn inter_header(
     let mut h = key_header(seq, width, height, base_q_idx, order_hint);
     h.frame_type = FrameType::Inter;
     h.refresh_frame_flags = refresh_frame_flags;
-    // Segmentation (per-block lossless) follows the same AV2_SEG_QMIN gate as key frames.
+    // The inter chooser does not code palette syntax; keep the flag off there.
+    h.allow_screen_content_tools = false;
+    // Segmentation (per-block lossless) follows the same AV2_SEG_QMIN gate as key frames
+    // (key_header already applied it).
     let mut order_hints = [0; REFS_PER_FRAME];
     order_hints[0] = 0; // the key frame
     let mut frame_distance = [0; REFS_PER_FRAME];
@@ -269,7 +343,7 @@ pub fn encode_inter_frame_zero_mv(
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>> {
-    let chooser = intra::inter_chooser(width, height, header.segmentation.is_some());
+    let chooser = intra::inter_chooser(sb_size(seq), width, height, header.segmentation.is_some());
     let (tile, _ends) =
         encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
     let mut payload = header.write_inter_frame(seq)?;
@@ -343,7 +417,11 @@ mod tests {
                 (y, c.clone(), c)
             })
             .collect();
-        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        let seq = screen_content_seq(SequenceHeader::simple(
+            (w as u32, h as u32),
+            8,
+            ChromaFormat::Yuv420,
+        ));
         let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
         for (i, (y, u, v)) in frames.iter().enumerate() {
             let frame = intra::Frame { y, u, v, width: w, height: h };
@@ -388,7 +466,11 @@ mod tests {
             .collect();
         let c = vec![128u8; w * h / 4];
         let frame = intra::Frame { y: &y, u: &c, v: &c, width: w, height: h };
-        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        let seq = screen_content_seq(SequenceHeader::simple(
+            (w as u32, h as u32),
+            8,
+            ChromaFormat::Yuv420,
+        ));
         let header = key_header(&seq, w as u32, h as u32, 100, 0);
         let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
         let payload = encode_frame(&seq, &header, chooser).unwrap();
@@ -434,6 +516,38 @@ mod tests {
         }
     }
 
+    /// AVM's screen-content detector fires on a synthetic screenshot-like frame (and
+    /// not on noise). Palette coding itself is not wired to the chooser yet, so
+    /// [`palette_on`] stays off (see its doc comment).
+    #[test]
+    fn screen_content_detector() {
+        let (w, h) = (128, 128);
+        // 16x16 blocks of 2..=4 colors, like a screenshot: passes the detector.
+        let mut state = 20260u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let mut y = vec![0u8; w * h];
+        for br in 0..h / 16 {
+            for bc in 0..w / 16 {
+                let colors = [(next() % 200) + 20, (next() % 200) + 20, (next() % 200) + 20];
+                for j in 0..16 {
+                    for i in 0..16 {
+                        y[(br * 16 + j) * w + bc * 16 + i] = colors[usize::from(next() % 3)];
+                    }
+                }
+            }
+        }
+        let c = vec![128u8; w * h / 4];
+        let frame = intra::Frame { y: &y, u: &c, v: &c, width: w, height: h };
+        assert!(intra::looks_like_screen_content(&frame), "the detector must fire");
+        // Pure noise has too many distinct colors per 16x16 block: no screen content.
+        let noisy: Vec<u8> = (0..w * h).map(|_| next()).collect();
+        let frame = intra::Frame { y: &noisy, u: &c, v: &c, width: w, height: h };
+        assert!(!intra::looks_like_screen_content(&frame), "noise is not screen content");
+    }
+
     /// A key frame coded with `enable_mrls` (MRL reference lines, AV2_MRL=1) must
     /// round-trip through the CPU decoder.
     #[test]
@@ -442,7 +556,11 @@ mod tests {
         let (w, h) = (128, 128);
         let (y, u, v) = gradient(w, h);
         let frame = intra::Frame { y: &y, u: &u, v: &v, width: w, height: h };
-        let mut seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        let mut seq = screen_content_seq(SequenceHeader::simple(
+            (w as u32, h as u32),
+            8,
+            ChromaFormat::Yuv420,
+        ));
         seq.enable_mrls = true;
         let header = key_header(&seq, w as u32, h as u32, 100, 0);
         let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
@@ -457,6 +575,47 @@ mod tests {
             }
         }
         assert_eq!(count, 1);
+    }
+
+    /// A key frame with 128x128 superblocks (the sequence's `sb128`, as AV2_SB128=1
+    /// selects in av2enc) must round-trip through the CPU decoder, at low and high qp
+    /// (segmentation/lossless on) alike.
+    #[test]
+    fn sb128_key_frame_round_trips() {
+        use av2_bitstream::{ObuIter, SuperblockSize};
+        let (w, h) = (128, 128);
+        let mut state = 24681357u32;
+        let mut next = || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let y: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let yy = i / w;
+                ((x / 8) * 24 + (yy / 8) * 18 + (next() % 48) as usize) as u8
+            })
+            .collect();
+        let c = vec![128u8; w * h / 4];
+        let frame = intra::Frame { y: &y, u: &c, v: &c, width: w, height: h };
+        let mut seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        seq.superblock_size = SuperblockSize::Sb128;
+        for qp in [64, 100, 220, 255] {
+            let header = key_header(&seq, w as u32, h as u32, qp, 0);
+            let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
+            let payload = encode_frame(&seq, &header, chooser).unwrap();
+            let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+            stream.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+            let mut decoder = av2_decoder::Decoder::default();
+            let mut count = 0;
+            for obu in ObuIter::new(&stream) {
+                for frame in decoder.decode(&obu.unwrap()).unwrap() {
+                    assert_eq!((frame.width, frame.height), (w as u32, h as u32));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 1, "qp {qp}");
+        }
     }
 
     /// The GPU forward transform must produce the same stream as the CPU one.

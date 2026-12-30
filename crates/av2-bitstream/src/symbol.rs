@@ -245,7 +245,7 @@ impl Symbols for SymbolDecoder<'_> {
         };
         self.narrow(previous, current);
         if self.update_cdfs {
-            adapt(cdf, symbol);
+            adapt_cdf(cdf, symbol);
         }
         #[cfg(feature = "trace")]
         println!("S{n} {symbol} {}", std::panic::Location::caller());
@@ -279,8 +279,16 @@ impl Symbols for SymbolDecoder<'_> {
     }
 }
 
-pub(crate) fn adapt<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
-    let n = LEN - 1;
+/// The coder's CDF adaptation of one symbol (update_cdf, section 8.2.2), exposed so the
+/// encoder's rate model can walk its bit estimates with the coder's own adaptation
+/// instead of pricing every symbol with the initial CDFs.
+pub fn adapt_cdf<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
+    adapt_cdf_slice(cdf, symbol);
+}
+
+/// [`adapt_cdf`] on a slice whose length is only known at run time.
+pub fn adapt_cdf_slice(cdf: &mut [u16], symbol: usize) {
+    let n = cdf.len() - 1;
     let uses = cdf[n];
     let interval = usize::from(uses > 15) + usize::from(uses > 31);
     // The rate slot cdf[n - 1] is never adapted, so it stays below the table.
