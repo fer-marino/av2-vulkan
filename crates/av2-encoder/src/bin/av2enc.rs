@@ -88,7 +88,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             // detector); AV2_PALETTE=1 enables the tool, unset keeps it off.
             let sc = av2_encoder::palette_on()
                 && seq.force_screen_content_tools == 2
-                && av2_encoder::intra::looks_like_screen_content(&frame);
+                && (av2_encoder::palette_force()
+                    || av2_encoder::intra::looks_like_screen_content(&frame));
             let header =
                 av2_encoder::key_header_sc(&seq, width as u32, height as u32, key_q, 0, sc);
             let payload = match &mut forward {

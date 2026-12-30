@@ -19,24 +19,51 @@ pub fn sb_size(seq: &SequenceHeader) -> usize {
     }
 }
 
+/// Whether the intra edge filter is on: `AV2_EDGE=1` sets the sequence header's
+/// `enable_intra_edge_filter`, so the prediction filters the reference edge of a
+/// directional mode next to a smooth neighbor, exactly as the decoder does (the
+/// same DSP code runs on both sides, so the streams stay bit-exact). Unset keeps
+/// the flag off, byte-identical streams.
+pub fn edge_on() -> bool {
+    std::env::var_os("AV2_EDGE").is_some_and(|v| v != "0")
+}
+
+/// Whether chroma-from-luma (CfL) is on: `AV2_CFL=1` sets the sequence header's
+/// `enable_cfl_intra`, and the chooser then also searches a CfL candidate for the
+/// chroma of each block (an `is_cfl` symbol plus the alpha symbols instead of the
+/// uv mode). Unset keeps the flag off, byte-identical streams.
+pub fn cfl_on() -> bool {
+    std::env::var_os("AV2_CFL").is_some_and(|v| v != "0")
+}
+
 /// Applies the encoder's environment gates to a sequence header: `AV2_SB128=1`
 /// selects 128x128 superblocks (`sb128`), which the key-frame search then uses as
 /// its root blocks (leaves up to 128x128, coded in implicit 64x64 transform chunks,
-/// like AVM's default). Unset keeps 64x64 superblocks, so the default stream is
-/// unchanged. Frame sizes must be multiples of the superblock size.
+/// like AVM's default). `AV2_EDGE=1` / `AV2_CFL=1` switch on the intra edge filter /
+/// chroma-from-luma. Unset keeps the 64x64 superblocks and both flags off, so the
+/// default stream is unchanged. Frame sizes must be multiples of the superblock size.
 pub fn apply_env(seq: &mut SequenceHeader) {
     if std::env::var_os("AV2_SB128").is_some_and(|v| v != "0") {
         seq.superblock_size = SuperblockSize::Sb128;
     }
+    seq.enable_intra_edge_filter = edge_on();
+    seq.enable_cfl_intra = cfl_on();
 }
 
-/// Whether palette mode (screen-content tools) may be used. The chooser does not code
-/// palette syntax yet, so the tool stays off even with `AV2_PALETTE=1`: setting the
-/// frame-header flag would change the tile syntax without the palette symbols, and the
-/// streams would not decode. (`AV2_PALETTE` is reserved for when the chooser searches
-/// palette candidates; [`intra::looks_like_screen_content`] is the detector it will use.)
+/// Whether palette mode (screen-content tools) may be used: `AV2_PALETTE=1` lets the
+/// chooser search palette candidates on frames the screen-content detector
+/// ([`intra::looks_like_screen_content`]) flags; `AV2_PALETTE=2` allows them on every
+/// frame (like AVM's avmenc, which enables the tools by a trial encode when palette
+/// pays off, even when the detector does not fire). Unset keeps the tool off,
+/// byte-identical streams.
 pub fn palette_on() -> bool {
-    false
+    std::env::var_os("AV2_PALETTE").is_some_and(|v| v != "0")
+}
+
+/// Whether the frame-header screen-content flag is forced on regardless of the
+/// detector: `AV2_PALETTE=2`.
+pub fn palette_force() -> bool {
+    std::env::var_os("AV2_PALETTE").is_some_and(|v| v == "2")
 }
 
 /// Sets the sequence header to leave screen-content tools to the frame header (SELECT),
@@ -271,7 +298,7 @@ fn encode_intra_frame_with(
     // Palette mode only when the frame looks like screen content (AVM's detector).
     let sc = palette_on()
         && seq.force_screen_content_tools == 2
-        && intra::looks_like_screen_content(&frame);
+        && (palette_force() || intra::looks_like_screen_content(&frame));
     let header = key_header_sc(&seq, frame.width as u32, frame.height as u32, base_q_idx, 0, sc);
     let payload = match forward {
         Some(forward) => encode_frame_on_gpu(&seq, &header, &frame, forward)?,
@@ -575,6 +602,68 @@ mod tests {
             }
         }
         assert_eq!(count, 1);
+    }
+
+    /// A key frame with the screen-content tools on (palette candidates in the
+    /// chooser, sequence `force_screen_content_tools` = SELECT and the frame flag
+    /// set), CfL (`enable_cfl_intra`) and the intra edge filter
+    /// (`enable_intra_edge_filter`) must round-trip through the CPU decoder, on
+    /// screenshot-like content (where palette can win) at low and high qp alike.
+    #[test]
+    fn screen_content_cfl_edge_round_trips() {
+        use av2_bitstream::ObuIter;
+        let (w, h) = (128, 128);
+        // 16x16 blocks of 2..=4 colors, like a screenshot: palette candidates fire.
+        let mut state = 20260u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let mut y = vec![0u8; w * h];
+        for br in 0..h / 16 {
+            for bc in 0..w / 16 {
+                let colors = [(next() % 200) + 20, (next() % 200) + 20, (next() % 200) + 20];
+                for j in 0..16 {
+                    for i in 0..16 {
+                        y[(br * 16 + j) * w + bc * 16 + i] = colors[usize::from(next() % 3)];
+                    }
+                }
+            }
+        }
+        // Chroma correlated with luma, so CfL candidates can win.
+        let (cw, ch) = (w / 2, h / 2);
+        let u: Vec<u8> = (0..cw * ch)
+            .map(|i| {
+                let (cy, cx) = (i / cw * 2, i % cw * 2);
+                (y[cy * w + cx] / 2 + 40) as u8
+            })
+            .collect();
+        let v: Vec<u8> = (0..cw * ch)
+            .map(|i| {
+                let (cy, cx) = (i / cw * 2 + 1, i % cw * 2 + 1);
+                (y[cy * w + cx] / 3 + 90) as u8
+            })
+            .collect();
+        let frame = intra::Frame { y: &y, u: &u, v: &v, width: w, height: h };
+        let mut seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        seq.force_screen_content_tools = 2; // SELECT
+        seq.enable_cfl_intra = true;
+        seq.enable_intra_edge_filter = true;
+        for qp in [64, 220] {
+            let header = key_header_sc(&seq, w as u32, h as u32, qp, 0, true);
+            let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
+            let payload = encode_frame(&seq, &header, chooser).unwrap();
+            let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+            stream.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+            let mut decoder = av2_decoder::Decoder::default();
+            let mut count = 0;
+            for obu in ObuIter::new(&stream) {
+                for _frame in decoder.decode(&obu.unwrap()).unwrap() {
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 1, "qp {qp}");
+        }
     }
 
     /// A key frame with 128x128 superblocks (the sequence's `sb128`, as AV2_SB128=1

@@ -271,20 +271,153 @@ impl RateModel {
         bits
     }
 
-    /// The bits of the uv mode symbols: `uvi` is uv_mode_index_of's result, `directional`
-    /// whether the luma mode is directional (it heads the uv list).
-    pub fn uv_mode_bits(&self, uvi: usize, directional: bool) -> f64 {
+    /// The bits of the is_cfl flag read before the uv mode when the sequence allows
+    /// CfL: `ctx` counts the above/left chroma neighbors already using CfL.
+    pub fn is_cfl_bits(&self, ctx: usize, on: bool) -> f64 {
+        if self.cfl { cdf_bits(&self.modes.is_cfl[ctx.min(2)], usize::from(on)) } else { 0.0 }
+    }
+
+    /// The bits of the cfl_index / cfl_sign / cfl_alpha symbols of a CfL block
+    /// (enable_cfl_intra on and no MHCCP, so the multi flag is never read).
+    pub fn cfl_alpha_bits(&self, cfl: av2_bitstream::Cfl) -> f64 {
+        use av2_bitstream::Cfl;
         let m = &self.modes;
-        let mut bits = 0.0;
-        if self.cfl {
-            bits += cdf_bits(&m.is_cfl[0], 0); // the encoder never codes CfL
+        if !self.cfl {
+            return 0.0;
         }
+        match cfl {
+            Cfl::Derived => cdf_bits(&m.cfl_index, 1),
+            Cfl::Explicit(u, v) => {
+                let sign = |a: i8| usize::from(a != 0) * if a < 0 { 1 } else { 2 };
+                let (su, sv) = (sign(u), sign(v));
+                let mut bits = cdf_bits(&m.cfl_index, 0) + cdf_bits(&m.cfl_sign, su * 3 + sv - 1);
+                let alpha = |s: usize, other: usize, a: i8| {
+                    if s == 0 {
+                        0.0
+                    } else {
+                        cdf_bits(&m.cfl_alpha[(s - 1) * 3 + other], a.unsigned_abs() as usize - 1)
+                    }
+                };
+                bits += alpha(su, sv, u) + alpha(sv, su, v);
+                bits
+            }
+            Cfl::Multi(_) => 0.0, // MHCCP is off in this encoder
+        }
+    }
+
+    /// The bits of the uv mode symbols: `uvi` is uv_mode_index_of's result, `directional`
+    /// whether the luma mode is directional (it heads the uv list). With CfL allowed
+    /// the is_cfl flag (coded "no" here) comes first.
+    pub fn uv_mode_bits(&self, cfl_ctx: usize, uvi: usize, directional: bool) -> f64 {
+        let m = &self.modes;
+        let bits = self.is_cfl_bits(cfl_ctx, false);
         let d = usize::from(directional);
         if uvi <= 6 {
             bits + cdf_bits(&m.uv_mode_cfl_not_allowed[d], uvi)
         } else {
             bits + cdf_bits(&m.uv_mode_cfl_not_allowed[d], 7) + 3.0
         }
+    }
+
+    /// The bits of the palette_mode_info symbols of a luma palette block: the
+    /// palette_y_mode flag, the palette_y_size symbol, the color bits (no reuse from
+    /// the above/left palettes: one raw bit per reuse check, one literal for the first
+    /// color, then delta literals at 8 bits) and the color-map tokens, mirroring
+    /// tile_data::modes.rs exactly (by-column never chosen; a line copied from the
+    /// previous one codes identity_row_y = 2, else every sample is coded).
+    pub fn palette_bits(
+        &self,
+        size: usize,
+        map: &[u8],
+        w: usize,
+        h: usize,
+        above: &av2_bitstream::Palette,
+        left: &av2_bitstream::Palette,
+    ) -> f64 {
+        use av2_bitstream::tables::lookup::{
+            PALETTE_COLOR_CONTEXT, PALETTE_COLOR_HASH_MULTIPLIERS,
+        };
+        let m = &self.modes;
+        let mut bits = cdf_bits(&m.palette_y_mode, 1) + cdf_bits(&m.palette_y_size, size - 2);
+        // The reuse checks of read_palette: one raw bit each, all answered "no" (no
+        // color is ever reused, so the collected count stays 0 < size throughout).
+        for i in 0..8 {
+            for p in [above, left] {
+                if i < usize::from(p.size) {
+                    bits += 1.0;
+                }
+            }
+        }
+        // One literal for the first color, then the delta literals (8 bits each).
+        bits += 8.0 + 2.0 + 8.0 * (size - 2) as f64;
+        // The map: by_column flag only below 64x64 (answered "no").
+        if w < 64 && h < 64 {
+            bits += 1.0;
+        }
+        let color_order = |left: Option<u8>, corner: Option<u8>, above: Option<u8>| {
+            let mut scores = [0u8; 8];
+            for (color, weight) in [(left, 2), (corner, 1), (above, 2)] {
+                if let Some(c) = color {
+                    scores[usize::from(c)] += weight;
+                }
+            }
+            let mut order: [u8; 8] = std::array::from_fn(|i| i as u8);
+            for i in 0..3 {
+                let mut best = i;
+                for j in i + 1..size {
+                    if scores[j] > scores[best]
+                        || (scores[j] > 0 && scores[j] == scores[best] && Some(j as u8) == left)
+                    {
+                        best = j;
+                    }
+                }
+                scores[i..=best].rotate_right(1);
+                order[i..=best].rotate_right(1);
+            }
+            let hash: u8 = (0..3).map(|i| scores[i] * PALETTE_COLOR_HASH_MULTIPLIERS[i]).sum();
+            let ctx =
+                usize::try_from(PALETTE_COLOR_CONTEXT[usize::from(hash)]).expect("palette context");
+            (order, ctx)
+        };
+        let cdf_of = |n: usize, ctx: usize| -> &[u16] {
+            match n {
+                2 => &m.palette_size_2_y_color[ctx],
+                3 => &m.palette_size_3_y_color[ctx],
+                4 => &m.palette_size_4_y_color[ctx],
+                5 => &m.palette_size_5_y_color[ctx],
+                6 => &m.palette_size_6_y_color[ctx],
+                7 => &m.palette_size_7_y_color[ctx],
+                _ => &m.palette_size_8_y_color[ctx],
+            }
+        };
+        let mut previous = 3usize;
+        for i in 0..h {
+            let identity =
+                if i > 0 && map[i * w..(i + 1) * w] == map[(i - 1) * w..i * w] { 2 } else { 0 };
+            bits += cdf_bits(&m.identity_row_y[previous], identity);
+            previous = identity;
+            if identity == 2 {
+                continue;
+            }
+            for j in 0..w {
+                let at = i * w + j;
+                if at == 0 {
+                    // ns(size): the n-symbol descriptor of the first sample.
+                    let w_s = size.ilog2() + 1;
+                    let mm = ((1usize << w_s) - size) as u32;
+                    let v = u32::from(map[at]);
+                    bits += if v < mm { (w_s - 1) as f64 } else { (w_s - 1) as f64 + 1.0 };
+                } else {
+                    let along = (j > 0).then(|| map[at - 1]);
+                    let across = (i > 0).then(|| map[at - w]);
+                    let corner = (i > 0 && j > 0).then(|| map[at - w - 1]);
+                    let (order, ctx) = color_order(along, corner, across);
+                    let index = order.iter().position(|&c| c == map[at]).expect("in the order");
+                    bits += cdf_bits(cdf_of(size, ctx), index);
+                }
+            }
+        }
+        bits
     }
 
     /// The bits of the segment-id symbol: `ctx` as get_segment_id computes it from the

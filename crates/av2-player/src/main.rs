@@ -426,17 +426,13 @@ impl ApplicationHandler for App {
                         }
                         self.update_title();
                     }
-                    Key::Named(NamedKey::ArrowRight) => {
-                        if self.paused {
-                            self.step_once = true;
-                            event_loop.set_control_flow(ControlFlow::Poll);
-                        }
+                    Key::Named(NamedKey::ArrowRight) if self.paused => {
+                        self.step_once = true;
+                        event_loop.set_control_flow(ControlFlow::Poll);
                     }
-                    Key::Character(s) if s == "." => {
-                        if self.paused {
-                            self.step_once = true;
-                            event_loop.set_control_flow(ControlFlow::Poll);
-                        }
+                    Key::Character(s) if s == "." && self.paused => {
+                        self.step_once = true;
+                        event_loop.set_control_flow(ControlFlow::Poll);
                     }
                     Key::Named(NamedKey::ArrowLeft) => {
                         let target = self.current_kf.saturating_sub(1);

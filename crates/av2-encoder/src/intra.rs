@@ -1761,6 +1761,31 @@ fn trellis_on() -> bool {
     std::env::var_os("AV2_TRELLIS").is_some_and(|v| v != "0")
 }
 
+/// The per-qindex multiplier of the trellis lambda: 1.0 up to AV2_TRELLIS_QSTART
+/// (default 192), then a linear ramp to AV2_TRELLIS_QMAX (default 1.0 = off) at
+/// qindex 255. Unlike one global AV2_HQ_SCALE, this prices the trellis pruning
+/// harder only where it pays (the highest quantizers), so mid-qp key frames keep
+/// their coefficients.
+fn trellis_qp_scale(base_q_idx: i32) -> f64 {
+    let start = env_f64("AV2_TRELLIS_QSTART").unwrap_or(192.0);
+    let max = env_f64("AV2_TRELLIS_QMAX").unwrap_or(1.0);
+    let q = f64::from(base_q_idx.clamp(0, 255));
+    if max == 1.0 || q <= start {
+        1.0
+    } else {
+        1.0 + (max - 1.0) * ((q - start) / (255.0 - start)).min(1.0)
+    }
+}
+
+/// The per-content multiplier of the trellis lambda: AV2_TRELLIS_SC_MAX (default
+/// 1.0 = off) on frames flagged as screen content (palette allowed), where the
+/// flat blocks' residuals prune well. Screen content is where AVM's avmenc runs
+/// its trellis hardest.
+fn trellis_sc_scale(screen_content: bool) -> f64 {
+    let max = env_f64("AV2_TRELLIS_SC_MAX").unwrap_or(1.0);
+    if screen_content { max } else { 1.0 }
+}
+
 /// AV2_TRELLIS_HI_Q: the base qindex from which leaf transform blocks run the
 /// coefficient trellis (default 128). Like AVM's av2_trellis_quant at high qp, a
 /// coefficient is zeroed when the lambda-priced bit savings exceed the exact SSE
@@ -1866,7 +1891,18 @@ fn trellis_levels(
     quant: Quant,
     block_is_tx: bool,
 ) {
-    let lambda = rm.lambda_plane(plane);
+    let mut lambda = rm.lambda_plane(plane);
+    // AV2_TRELLIS_VAR=1: a per-block, content-based lambda — flat residuals (low
+    // variance) prune harder (the multiplier grows), detailed ones keep their
+    // coefficients — instead of one global scale.
+    if env_flag("AV2_TRELLIS_VAR") {
+        let n = residual.len().max(1) as i64;
+        let var = residual.iter().map(|&r| i64::from(r) * i64::from(r)).sum::<i64>() / n;
+        let target = (i64::from(quant.q) * i64::from(quant.q) / 16).max(1);
+        let f = (target as f64 / var.max(1) as f64).clamp(0.25, 4.0)
+            * env_f64("AV2_TRELLIS_VAR_SCALE").unwrap_or(1.0);
+        lambda *= f;
+    }
     let (cw, ch) = tx.coded_dims();
     let (w, h) = tx.dims();
     let dup = ((w / cw) * (h / ch)) as f64;
@@ -2340,6 +2376,7 @@ pub fn frame_chooser_with(
         mi_uvmodes: vec![0; mi_rows * mi_cols],
         mi_segs: vec![0; mi_rows * mi_cols],
         mi_mrls: vec![0; mi_rows * mi_cols],
+        mi_pal: vec![av2_bitstream::Palette::default(); mi_rows * mi_cols],
         mi_cols,
         segmentation_enabled: header.segmentation.is_some(),
         // At high qindex a key frame always gets the rate model (AVM's lambda), even
@@ -2353,10 +2390,14 @@ pub fn frame_chooser_with(
                 && trellis_on()
                 && header.quant.base_q_idx >= trellis_hi_q())
             .then(|| {
-                // AV2_HQ_SCALE multiplies only this forced high-qp lambda (the legacy
-                // fixed costs of AV2_RD_SCALE stay untouched).
+                // The forced high-qp lambda is scaled per qindex (AV2_TRELLIS_QSTART/
+                // AV2_TRELLIS_QMAX) and per content (AV2_TRELLIS_SC_MAX on screen-content
+                // frames), plus the legacy global AV2_HQ_SCALE (the fixed costs of
+                // AV2_RD_SCALE stay untouched).
                 let mut m = RateModel::new_forced(seq, header);
-                m.lambda *= env_f64("AV2_HQ_SCALE").unwrap_or(1.0);
+                m.lambda *= env_f64("AV2_HQ_SCALE").unwrap_or(1.0)
+                    * trellis_qp_scale(header.quant.base_q_idx)
+                    * trellis_sc_scale(header.allow_screen_content_tools);
                 m
             })
         }),
@@ -2469,12 +2510,15 @@ pub fn frame_chooser_with(
 }
 
 /// Whether every chosen luma tx partition of the tree is square (None or Split), the
-/// only ones the GPU forward pass computes.
+/// only ones the GPU forward pass computes. Palette leaves stay on the CPU (their
+/// levels are all zero by construction, not recomputed from a residual).
 fn all_square_tx(node: &Node) -> bool {
     if node.kind != Part::Leaf {
         return node.kids.iter().all(all_square_tx);
     }
-    node.leaf.as_ref().is_none_or(|l| matches!(l.y.tx_part, TxPart::None | TxPart::Split))
+    node.leaf
+        .as_ref()
+        .is_none_or(|l| l.pal.is_none() && matches!(l.y.tx_part, TxPart::None | TxPart::Split))
 }
 
 /// Merges one superblock's local state into the shared reconstruction and mode arrays.
@@ -2496,6 +2540,9 @@ fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal, sb: usize) {
         sh.mi_uvmodes[*at] = uvmode;
         sh.mi_segs[*at] = seg;
         sh.mi_mrls[*at] = mrl;
+    }
+    for (at, pal) in &lc.pal {
+        sh.mi_pal[*at] = *pal;
     }
 }
 
@@ -2803,9 +2850,20 @@ struct SavedSbState {
     /// (joint, y_mode, uv_mode, segment, mrl) of the block's mi units, plus its mi
     /// origin and size.
     mi: Vec<(u8, u8, u8, u8, u8)>,
+    /// The chosen palettes of the block's mi units.
+    pal: Vec<av2_bitstream::Palette>,
     mi_at0: (usize, usize, usize, usize),
     /// The CDF-adapt walk state (AV2_CDF_ADAPT), rolled back with the rest.
     walk: Option<CdfWalk>,
+}
+
+/// A chosen luma palette: the colors and the per-sample color map (AV2_PALETTE=1,
+/// only on frames the screen-content detector flagged).
+struct PalLeaf {
+    size: u8,
+    colors: [u16; 8],
+    /// The color index of each sample of the block, row-major.
+    map: Vec<u8>,
 }
 
 /// A chosen leaf block: the best luma candidate and the best chroma mode for U and V.
@@ -2813,6 +2871,11 @@ struct Leaf {
     pos: Pos,
     y: Cand,
     uvmode: u8,
+    /// The CfL alphas when `uvmode == mode::UV_CFL` (AV2_CFL=1).
+    cfl: av2_bitstream::Cfl,
+    /// The luma palette when it won the RD (AV2_PALETTE=1); the luma candidate is
+    /// then DC with all-zero levels and the palette reconstruction.
+    pal: Option<PalLeaf>,
     u: Cand,
     v: Cand,
     /// Chosen segment: 1 means lossless (qindex 0), coded as 4x4 WHT transforms
@@ -2875,6 +2938,8 @@ struct Shared<'a> {
     mi_segs: Vec<u8>,
     /// Chosen luma MRL reference line per mi, for the mrl_index context.
     mi_mrls: Vec<u8>,
+    /// Chosen luma palette per mi (size 0 = none), for the palette color reuse.
+    mi_pal: Vec<av2_bitstream::Palette>,
     mi_cols: usize,
     /// Whether the frame header enables segmentation (per-block lossless).
     segmentation_enabled: bool,
@@ -2897,6 +2962,8 @@ struct SbLocal {
     flags: [SbFlags; 3],
     /// (joint, y_mode, uv_mode, segment, mrl) per mi of the SB, keyed by `r * mi_cols + c`.
     mi: std::collections::HashMap<usize, (u8, u8, u8, u8, u8)>,
+    /// Chosen luma palette per mi of the SB (size 0 = none).
+    pal: std::collections::HashMap<usize, av2_bitstream::Palette>,
 }
 
 impl SbLocal {
@@ -2907,6 +2974,7 @@ impl SbLocal {
             recon: [vec![0; sb * sb], vec![0; sb * sb / 4], vec![0; sb * sb / 4]],
             flags: Default::default(),
             mi: Default::default(),
+            pal: Default::default(),
         }
     }
 
@@ -2918,6 +2986,10 @@ impl SbLocal {
             sh.mi_segs[idx],
             sh.mi_mrls[idx],
         ))
+    }
+
+    fn pal_at(&self, sh: &Shared, idx: usize) -> av2_bitstream::Palette {
+        self.pal.get(&idx).copied().unwrap_or(sh.mi_pal[idx])
     }
 }
 
@@ -3187,10 +3259,21 @@ impl<'a> Ctx<'a> {
                 })
                 .collect::<Vec<(u8, u8, u8, u8, u8)>>()
         };
+        let save_pal = || {
+            (0..h4)
+                .flat_map(|r| {
+                    (0..w4).map(move |c| {
+                        let at = (pos.r + r) * self.sh.mi_cols + pos.c + c;
+                        self.lc.pal_at(self.sh, at)
+                    })
+                })
+                .collect::<Vec<av2_bitstream::Palette>>()
+        };
         SavedSbState {
             recon: [save_recon(0, w, h), save_recon(1, w / 2, h / 2), save_recon(2, w / 2, h / 2)],
             flags: self.lc.flags,
             mi: save_mi(),
+            pal: save_pal(),
             mi_at0: (pos.r, pos.c, w4, h4),
             walk: self.walk.clone(),
         }
@@ -3204,7 +3287,7 @@ impl<'a> Ctx<'a> {
     fn restore_sb_state(&mut self, pos: Pos, saved: SavedSbState) {
         let (w, h) = (pos.size.width(), pos.size.height());
         let sb = self.sb();
-        let SavedSbState { recon, flags, mi, mi_at0, walk } = saved;
+        let SavedSbState { recon, flags, mi, pal, mi_at0, walk } = saved;
         self.walk = walk;
         let (pr, pc, w4, _h4) = mi_at0;
         let mut restore_recon = |plane: usize, pw: usize, ph: usize, data: &[u16]| {
@@ -3226,6 +3309,11 @@ impl<'a> Ctx<'a> {
             let c = pc + k % w4;
             self.lc.mi.insert(r * self.sh.mi_cols + c, entry);
         }
+        for (k, entry) in pal.into_iter().enumerate() {
+            let r = pr + k / w4;
+            let c = pc + k % w4;
+            self.lc.pal.insert(r * self.sh.mi_cols + c, entry);
+        }
     }
 
     /// Commits a chosen leaf into the superblock-local patch: its reconstruction, decoded
@@ -3236,6 +3324,9 @@ impl<'a> Ctx<'a> {
         let h4 = pos.size.h4();
         let w4 = pos.size.w4();
         let joint = joint_of(leaf.y.ymode);
+        let pal = leaf.pal.as_ref().map_or(av2_bitstream::Palette::default(), |p| {
+            av2_bitstream::Palette { size: p.size, colors: p.colors, map: 0 }
+        });
         for r in pos.r..pos.r + h4 {
             for c in pos.c..pos.c + w4 {
                 let at = r * self.sh.mi_cols + c;
@@ -3243,6 +3334,7 @@ impl<'a> Ctx<'a> {
                     at,
                     (joint, leaf.y.ymode.mode, leaf.uvmode, leaf.seg, leaf.y.ymode.mrl),
                 );
+                self.lc.pal.insert(at, pal);
             }
         }
         let sb = self.sb();
@@ -3402,10 +3494,96 @@ impl<'a> Ctx<'a> {
                 uv = Some((uv_modes[i], cost, u, v));
             }
         }
-        let (uvmode, _, mut u, mut v) = uv.expect("at least one uv candidate");
+        let (mut uvmode, _, u, v) = uv.expect("at least one uv candidate");
+        // CfL candidate (AV2_CFL=1): chroma predicted from the chosen luma
+        // reconstruction. Per plane the alphas tried are the derived one and the
+        // least-squares fit; the block codes one cfl_index for both planes, so the
+        // two "derived" predictions or the two explicit ones are evaluated jointly.
+        let mut cfl_pick: Option<(av2_bitstream::Cfl, Cand, Cand)> = None;
+        // The is_cfl context: the above/left blocks (luma mi (r-1, c), (r, c-1))
+        // whose uv mode is CfL — the parser reads them from block_map[1].
+        let cfl_ctx =
+            [pos.r.checked_sub(1).map(|r| (r, pos.c)), pos.c.checked_sub(1).map(|c| (pos.r, c))]
+                .into_iter()
+                .flatten()
+                .filter(|&(r, c)| self.mi_uvmode(r, c) == mode::UV_CFL)
+                .count();
+        // (Not with segmentation on: a lossless block predicts chroma per 4x4, where
+        // CfL is not searched here.)
+        if self.sh.seq.enable_cfl_intra
+            && !big_block(w, h)
+            && !self.sh.segmentation_enabled
+            && u.error + v.error > 0
+        {
+            let ls_alpha = |plane: usize| -> i8 {
+                let zero = self.cfl_pred(pos, plane, &y.recon, av2_dsp::cfl::Alpha::Explicit(0));
+                let one = self.cfl_pred(pos, plane, &y.recon, av2_dsp::cfl::Alpha::Explicit(1));
+                let (cw, chh) = (w / 2, h / 2);
+                let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+                let (x, y0) = sample_origin(pos, plane);
+                let stride = self.sh.frame.width / 2;
+                let (mut num, mut den) = (0i64, 0i64);
+                for j in 0..chh {
+                    for i in 0..cw {
+                        let d = i64::from(orig[(y0 + j) * stride + x + i])
+                            - i64::from(zero[j * cw + i]);
+                        let un = i64::from(one[j * cw + i]) - i64::from(zero[j * cw + i]);
+                        num += un * d;
+                        den += un * un;
+                    }
+                }
+                // CfL alphas are coded with 8 symbols, so the magnitude is 1..=8.
+                if den == 0 { 0 } else { (num as f64 / den as f64).round().clamp(-8.0, 8.0) as i8 }
+            };
+            let au = ls_alpha(1);
+            let av = ls_alpha(2);
+            let try_cfl = |cfl: av2_bitstream::Cfl| {
+                let (alpha_u, alpha_v) = match cfl {
+                    av2_bitstream::Cfl::Derived => {
+                        (av2_dsp::cfl::Alpha::Derived, av2_dsp::cfl::Alpha::Derived)
+                    }
+                    av2_bitstream::Cfl::Explicit(u, v) => {
+                        (av2_dsp::cfl::Alpha::Explicit(u), av2_dsp::cfl::Alpha::Explicit(v))
+                    }
+                    av2_bitstream::Cfl::Multi(_) => unreachable!(),
+                };
+                let uc = self.cfl_candidate(pos, 1, &y.recon, alpha_u)?;
+                let vc = self.cfl_candidate(pos, 2, &y.recon, alpha_v)?;
+                let cost = match rm {
+                    Some(rm) => rm.rd(
+                        uc.error + vc.error,
+                        uc.bits + vc.bits + rm.is_cfl_bits(cfl_ctx, true) + rm.cfl_alpha_bits(cfl),
+                    ),
+                    None => uc.error + vc.error,
+                };
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((cost, cfl, uc, vc))
+            };
+            let mut best_cfl: Option<(i64, av2_bitstream::Cfl, Cand, Cand)> = None;
+            for cfl in [av2_bitstream::Cfl::Derived, av2_bitstream::Cfl::Explicit(au, av)] {
+                let (cost, cfl, uc, vc) = try_cfl(cfl)?;
+                if best_cfl.as_ref().is_none_or(|(bc, _, _, _)| cost < *bc) {
+                    best_cfl = Some((cost, cfl, uc, vc));
+                }
+            }
+            let normal_cost = match rm {
+                Some(rm) => rm.rd(u.error + v.error, u.bits + v.bits),
+                None => u.error + v.error,
+            };
+            if let Some((cost, cfl, uc, vc)) = best_cfl
+                && cost < normal_cost
+            {
+                uvmode = mode::UV_CFL;
+                cfl_pick = Some((cfl, uc, vc));
+            }
+        }
+        let (cfl, mut u, mut v) = match cfl_pick {
+            Some((cfl, uc, vc)) => (cfl, uc, vc),
+            None => (av2_bitstream::Cfl::Derived, u, v),
+        };
         // The bits of the mode and segment symbols, with the rate model: the luma mode
-        // symbols (with the neighbor joints as context), the uv mode symbol and, when
-        // segmentation is on, the segment-id symbol for segment 0 and for segment 1.
+        // symbols (with the neighbor joints as context), the uv mode symbol (or the CfL
+        // symbols) and, when segmentation is on, the segment-id symbol for segment 0 and
+        // for segment 1.
         let mut ymode_bits = 0.0;
         let mut uv_bits = 0.0;
         let mut seg0_bits = 0.0;
@@ -3431,9 +3609,13 @@ impl<'a> Ctx<'a> {
             // NON_DIRECTIONAL_MODES is 5: the directional joint modes start there.
             let n_dir = neighbors.iter().filter(|&&j| j >= 5).count();
             ymode_bits = rm.y_mode_bits(index, n_dir);
-            let uvi =
-                av2_bitstream::uv_mode_index_of(uvmode, y.ymode.mode).expect("in the uv list");
-            uv_bits = rm.uv_mode_bits(uvi, mode::is_directional(y.ymode.mode));
+            uv_bits = if uvmode == mode::UV_CFL {
+                rm.is_cfl_bits(cfl_ctx, true) + rm.cfl_alpha_bits(cfl)
+            } else {
+                let uvi =
+                    av2_bitstream::uv_mode_index_of(uvmode, y.ymode.mode).expect("in the uv list");
+                rm.uv_mode_bits(cfl_ctx, uvi, mode::is_directional(y.ymode.mode))
+            };
             if mrl_on && mode::is_directional(y.ymode.mode) {
                 let near_mrl = [
                     if pos.c > 0 {
@@ -3584,10 +3766,153 @@ impl<'a> Ctx<'a> {
                 u.bits += uv_bits;
             }
         }
+        // Palette candidate (AV2_PALETTE=1, on frames the screen-content detector
+        // flagged): DC luma with the block's samples mapped to a small palette of its
+        // most frequent colors. It competes on the leaf's RD cost.
+        let mut pal: Option<PalLeaf> = None;
+        if let Some(rm) = rm
+            && seg == 0
+            && self.sh.header.allow_screen_content_tools
+            && !big_block(w, h)
+            && w >= 8
+            && h >= 8
+            && w <= 64
+            && h <= 64
+            && let Some((cand, pleaf, sym_bits)) = self.palette_candidate(pos, rm)
+        {
+            // The DC mode's symbol bits in this block's neighbor context.
+            let h4 = pos.size.h4();
+            let w4 = pos.size.w4();
+            let neighbors = [
+                if pos.c > 0 {
+                    self.lc.mi_at(self.sh, (pos.r + h4 - 1) * self.sh.mi_cols + pos.c - 1).0
+                } else {
+                    0
+                },
+                if pos.r > 0 {
+                    self.lc.mi_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c + w4 - 1).0
+                } else {
+                    0
+                },
+            ];
+            let dc_index =
+                av2_bitstream::y_mode_index_of(joint_of(ym(mode::DC, 0)), pos.size, neighbors)
+                    .expect("DC has an index");
+            let n_dir = neighbors.iter().filter(|&&j| j >= 5).count();
+            let dc_bits = rm.y_mode_bits(dc_index, n_dir);
+            let pal_cost = rm.rd(
+                cand.error + u.error + v.error,
+                cand.bits + sym_bits + dc_bits + u.bits + v.bits,
+            );
+            let normal_cost = rm.rd(y.error + u.error + v.error, y.bits + u.bits + v.bits);
+            if pal_cost < normal_cost {
+                y = cand;
+                y.bits += sym_bits + dc_bits;
+                ymode_bits = dc_bits;
+                pal = Some(pleaf);
+            }
+        }
         let mode_bits = ymode_bits
             + uv_bits
             + if seg == 1 { seg1_bits + rm.map_or(0.0, |rm| rm.dpcm_bits()) } else { seg0_bits };
-        Ok(Leaf { pos, y, uvmode, u, v, seg, mode_bits })
+        Ok(Leaf { pos, y, uvmode, cfl, pal, u, v, seg, mode_bits })
+    }
+
+    /// Builds the palette candidates of a leaf: for every palette size 2..=8 (capped
+    /// by the number of distinct colors), the block's most frequent colors, each
+    /// sample mapped to its nearest color. Returns the best RD one as a DC luma
+    /// candidate with all-zero levels and the palette reconstruction, plus the bits of
+    /// the palette symbols.
+    fn palette_candidate(&self, pos: Pos, rm: &RateModel) -> Option<(Cand, PalLeaf, f64)> {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let (x, y) = (pos.c * 4, pos.r * 4);
+        let orig = self.sh.frame.y;
+        let stride = self.sh.frame.width;
+        let mut hist = [0u32; 256];
+        for j in 0..h {
+            for i in 0..w {
+                hist[usize::from(orig[(y + j) * stride + x + i])] += 1;
+            }
+        }
+        let mut by_freq: Vec<u8> =
+            (0..256u16).filter(|&c| hist[usize::from(c)] > 0).map(|c| c as u8).collect();
+        if by_freq.len() < 2 {
+            return None;
+        }
+        by_freq.sort_by_key(|&c| std::cmp::Reverse(hist[usize::from(c)]));
+        // The above/left palettes, for the color-reuse bits (the parser reads the
+        // above one only away from a 64-sample superblock boundary).
+        let above = if !pos.r.is_multiple_of(16) {
+            self.lc.pal_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c)
+        } else {
+            av2_bitstream::Palette::default()
+        };
+        let left = if pos.c > 0 {
+            self.lc.pal_at(self.sh, pos.r * self.sh.mi_cols + pos.c - 1)
+        } else {
+            av2_bitstream::Palette::default()
+        };
+        let txs = tx_blocks(w, h, TxPart::None);
+        let mut best: Option<(i64, Cand, PalLeaf, f64)> = None;
+        for size in 2..=by_freq.len().min(8) {
+            let mut colors: Vec<u16> = by_freq[..size].iter().map(|&c| u16::from(c)).collect();
+            colors.sort_unstable();
+            let mut carr = [0u16; 8];
+            carr[..size].copy_from_slice(&colors);
+            let mut map = vec![0u8; w * h];
+            let mut recon = vec![0u16; w * h];
+            let mut error = 0i64;
+            for j in 0..h {
+                for i in 0..w {
+                    let s = i32::from(orig[(y + j) * stride + x + i]);
+                    let mut bi = 0usize;
+                    let mut bd = i32::MAX;
+                    for (k, &c) in colors.iter().enumerate() {
+                        let d = (s - i32::from(c)).abs();
+                        if d < bd {
+                            bd = d;
+                            bi = k;
+                        }
+                    }
+                    map[j * w + i] = bi as u8;
+                    recon[j * w + i] = carr[bi];
+                    let d = s - i32::from(carr[bi]);
+                    error += i64::from(d) * i64::from(d);
+                }
+            }
+            let sym_bits = rm.palette_bits(size, &map, w, h, &above, &left);
+            let mut bits = rm.tx_part_bits(pos.size, None, false);
+            let mut at = 0usize;
+            for &(ttx, _, _) in &txs {
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                bits += rm.coef_bits(0, ttx, &vec![0i32; n], false, false, txs.len() == 1);
+                at += n;
+            }
+            let _ = at;
+            let mut flags = self.lc.flags[0];
+            mark_decoded(&mut flags, 0, self.sb(), x, y, w, h);
+            let cand = Cand {
+                ymode: ym(mode::DC, 0),
+                tx_part: TxPart::None,
+                residual: vec![0; w * h],
+                levels: vec![
+                    0;
+                    txs.iter()
+                        .map(|(t, _, _)| t.coded_dims().0 * t.coded_dims().1)
+                        .sum::<usize>()
+                ],
+                recon,
+                error,
+                bits,
+                flags,
+            };
+            let cost = rm.rd(error, bits + sym_bits);
+            if best.as_ref().is_none_or(|(bc, _, _, _)| cost < *bc) {
+                best =
+                    Some((cost, cand, PalLeaf { size: size as u8, colors: carr, map }, sym_bits));
+            }
+        }
+        best.map(|(_, cand, pleaf, sym_bits)| (cand, pleaf, sym_bits))
     }
 
     /// Emits a node in the order the parser reads: partition symbols, then either the
@@ -3728,17 +4053,177 @@ impl<'a> Ctx<'a> {
                 out.sym(0); // mrl_sec_index flag: no
             }
         }
-        // The uv mode symbol; a directional luma mode comes first in its list.
+        // The uv mode symbol; a directional luma mode comes first in its list. With
+        // enable_cfl_intra (AV2_CFL=1) an is_cfl flag comes first when the chroma
+        // block is small enough for CfL (<= 64x64, or <= 4x4 when lossless).
         if leaf.seg == 1 {
             out.sym(0); // use_dpcm_uv: no
         }
-        let uvi = av2_bitstream::uv_mode_index_of(leaf.uvmode, leaf.y.ymode.mode)
-            .expect("in the uv list");
-        if uvi <= 6 {
-            out.sym(uvi);
+        let (cw, ch) = (w / 2, h / 2);
+        let cfl_fits = if leaf.seg == 1 { cw <= 4 && ch <= 4 } else { cw <= 64 && ch <= 64 };
+        if sh.seq.enable_cfl_intra && cfl_fits {
+            // (The is_cfl context — the above/left CfL neighbors — only selects the
+            // CDF the decoder reads with; the chooser answers the symbol value itself.)
+            if leaf.uvmode == mode::UV_CFL {
+                out.sym(1); // is_cfl: yes
+                match leaf.cfl {
+                    av2_bitstream::Cfl::Derived => out.sym(1), // cfl_index: derived
+                    av2_bitstream::Cfl::Explicit(u, v) => {
+                        out.sym(0); // cfl_index: explicit
+                        let sign = |a: i8| usize::from(a != 0) * if a < 0 { 1 } else { 2 };
+                        let (su, sv) = (sign(u), sign(v));
+                        out.sym(su * 3 + sv - 1); // cfl_sign
+                        if su != 0 {
+                            out.sym(u.unsigned_abs() as usize - 1); // cfl_alpha_u
+                        }
+                        if sv != 0 {
+                            out.sym(v.unsigned_abs() as usize - 1); // cfl_alpha_v
+                        }
+                    }
+                    av2_bitstream::Cfl::Multi(_) => unreachable!("no MHCCP"),
+                }
+            } else {
+                out.sym(0); // is_cfl: no
+                let uvi = av2_bitstream::uv_mode_index_of(leaf.uvmode, leaf.y.ymode.mode)
+                    .expect("in the uv list");
+                if uvi <= 6 {
+                    out.sym(uvi);
+                } else {
+                    out.sym(7);
+                    out.literal(3, (uvi - 7) as u32);
+                }
+            }
         } else {
-            out.sym(7);
-            out.literal(3, (uvi - 7) as u32);
+            let uvi = av2_bitstream::uv_mode_index_of(leaf.uvmode, leaf.y.ymode.mode)
+                .expect("in the uv list");
+            if uvi <= 6 {
+                out.sym(uvi);
+            } else {
+                out.sym(7);
+                out.literal(3, (uvi - 7) as u32);
+            }
+        }
+        // Palette mode (AV2_PALETTE=1 on screen-content frames): the palette_y_mode
+        // flag is read when the block is 8x8..64x64, has luma and its luma mode is DC —
+        // right after the uv mode, before the transform size.
+        if sh.header.allow_screen_content_tools
+            && !big_block(w, h)
+            && w >= 8
+            && h >= 8
+            && w <= 64
+            && h <= 64
+            && leaf.y.ymode.mode == mode::DC
+        {
+            match &leaf.pal {
+                None => out.sym(0), // palette_y_mode: no
+                Some(p) => {
+                    use av2_bitstream::tables::lookup::{
+                        PALETTE_COLOR_CONTEXT, PALETTE_COLOR_HASH_MULTIPLIERS,
+                    };
+                    out.sym(1); // palette_y_mode: yes
+                    let size = usize::from(p.size);
+                    out.sym(size - 2); // palette_y_size
+                    // The colors: no reuse from the above/left palettes (one raw bit
+                    // per reuse check), one literal for the first color, then the
+                    // delta literals at 8 bits — exactly as read_palette reads them.
+                    let above = if !pos.r.is_multiple_of(16) {
+                        sh.mi_pal[(pos.r - 1) * sh.mi_cols + pos.c]
+                    } else {
+                        av2_bitstream::Palette::default()
+                    };
+                    let left = if pos.c > 0 {
+                        sh.mi_pal[pos.r * sh.mi_cols + pos.c - 1]
+                    } else {
+                        av2_bitstream::Palette::default()
+                    };
+                    for i in 0..8 {
+                        for p in [&above, &left] {
+                            if i < usize::from(p.size) {
+                                out.bit(false); // reuse this color: no
+                            }
+                        }
+                    }
+                    out.literal(8, u32::from(p.colors[0]));
+                    out.literal(2, 3); // the delta literals are 8 bits wide
+                    for k in 1..size {
+                        out.literal(8, u32::from(p.colors[k] - p.colors[k - 1] - 1));
+                    }
+                    // The color map, row by row (by_column never chosen): a line equal
+                    // to the previous one codes identity_row_y = 2, else every sample
+                    // is coded (ns(size) for the first, color indices after).
+                    if w < 64 && h < 64 {
+                        out.bit(false); // by_column: no
+                    }
+                    let map = &p.map;
+                    for i in 0..h {
+                        // (The identity_row_y context `previous` only selects the CDF
+                        // the decoder reads with; the chooser answers the symbol.)
+                        let identity =
+                            if i > 0 && map[i * w..(i + 1) * w] == map[(i - 1) * w..i * w] {
+                                2
+                            } else {
+                                0
+                            };
+                        out.sym(identity); // identity_row_y
+                        if identity == 2 {
+                            continue;
+                        }
+                        for j in 0..w {
+                            let at = i * w + j;
+                            if at == 0 {
+                                // ns(size) of the first sample.
+                                let ws = size.ilog2() + 1;
+                                let mm = (1usize << ws) - size;
+                                let v = usize::from(map[at]);
+                                if v < mm {
+                                    out.literal(ws - 1, v as u32);
+                                } else {
+                                    out.literal(ws - 1, ((v + mm) >> 1) as u32);
+                                    out.literal(1, ((v + mm) & 1) as u32);
+                                }
+                            } else {
+                                let along = (j > 0).then(|| map[at - 1]);
+                                let across = (i > 0).then(|| map[at - w]);
+                                let corner = (i > 0 && j > 0).then(|| map[at - w - 1]);
+                                // get_palette_color_context(): the scores of the left,
+                                // corner and above colors, and the order permutation.
+                                let mut scores = [0u8; 8];
+                                for (color, weight) in [(along, 2), (corner, 1), (across, 2)] {
+                                    if let Some(c) = color {
+                                        scores[usize::from(c)] += weight;
+                                    }
+                                }
+                                let mut order: [u8; 8] = std::array::from_fn(|i| i as u8);
+                                for k in 0..3 {
+                                    let mut best = k;
+                                    for jj in k + 1..size {
+                                        if scores[jj] > scores[best]
+                                            || (scores[jj] > 0
+                                                && scores[jj] == scores[best]
+                                                && Some(jj as u8) == along)
+                                        {
+                                            best = jj;
+                                        }
+                                    }
+                                    scores[k..=best].rotate_right(1);
+                                    order[k..=best].rotate_right(1);
+                                }
+                                let hash: u8 = (0..3)
+                                    .map(|k| scores[k] * PALETTE_COLOR_HASH_MULTIPLIERS[k])
+                                    .sum();
+                                let ctx = usize::try_from(PALETTE_COLOR_CONTEXT[usize::from(hash)])
+                                    .expect("palette context");
+                                let index = order
+                                    .iter()
+                                    .position(|&c| c == map[at])
+                                    .expect("the color is in the order");
+                                let _ = ctx; // the chooser answers the symbol value itself
+                                out.sym(index); // palette_size_<size>_y_color[ctx]
+                            }
+                        }
+                    }
+                }
+            }
         }
         // The coefficients: per luma transform block in Z order, then U, then V.
         // A lossless block reads no tx partition symbol and is coded as 4x4 DCT_DCT
@@ -3987,6 +4472,168 @@ impl<'a> Ctx<'a> {
         Ok(Cand { ymode: ym, tx_part, residual, levels, recon, error, bits, flags })
     }
 
+    /// The CfL prediction of one chroma plane from the chosen luma reconstruction
+    /// (`y_recon`, the block's luma samples row-major), exactly as the decoder computes
+    /// it: DC prediction of the chroma site, then the scaled luma detail. Returns the
+    /// prediction, row-major over the chroma block.
+    ///
+    /// The DSP maps the chroma site `(sx, sy)` to luma `(2*sx, 2*sy)` in the plane's own
+    /// coordinates and applies the superblock-boundary clamps (`row % 64 == 0`, the
+    /// `superblock_top` row) in those coordinates, so the luma scratch is placed with
+    /// its origin a multiple of 64 from the frame origin: then tile and frame
+    /// coordinates agree modulo 64 and every clamp triggers at the same row as in the
+    /// decoder's full-frame planes.
+    fn cfl_pred(
+        &self,
+        pos: Pos,
+        plane: usize,
+        y_recon: &[u16],
+        alpha: av2_dsp::cfl::Alpha,
+    ) -> Vec<i32> {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let (cw, ch) = (w / 2, h / 2);
+        let (x, y) = sample_origin(pos, plane);
+        let sb = self.sb();
+        // Tile placement of the block: (c0, r0) in the luma scratch, (c0/2, r0/2) in
+        // the chroma scratch, with (2x - c0, 2y - r0) both multiples of 64.
+        let r0 = if (2 * y) % 64 == 0 { 64 } else { (2 * y) % 64 };
+        let c0 = if (2 * x) % 64 == 0 { 64 } else { (2 * x) % 64 };
+        let (sx, sy) = (c0 / 2, r0 / 2);
+        let mut luma = self.make_scratch(
+            0,
+            2 * x - c0 + SCRATCH_OX,
+            2 * y - r0 + SCRATCH_OY,
+            w + c0 / 2,
+            h + r0 / 2,
+            false,
+        );
+        let lp = luma.stride;
+        for j in 0..h {
+            for i in 0..w {
+                luma.data[(r0 + j) * lp + c0 + i] = y_recon[j * w + i];
+            }
+        }
+        let mut chroma = self.make_scratch(
+            plane,
+            x - sx + SCRATCH_OX,
+            y - sy + SCRATCH_OY,
+            cw + sx,
+            ch + sy,
+            false,
+        );
+        let flags = self.lc.flags[plane];
+        let (above_right, below_left) = tx_corners(&flags, plane, sb, x, y, cw, ch);
+        let site = Site {
+            x: sx,
+            y: sy,
+            w: cw,
+            h: ch,
+            have_above: y > 0,
+            have_left: x > 0,
+            above_right,
+            below_left,
+            bit_depth: 8,
+        };
+        // superblock_top in tile coordinates: the decoder passes the frame's SB top
+        // and reads `max(row - 2 + dy, sb_top - 1)` in frame coordinates.
+        let sb_top = (pos.r * 4) & !(sb - 1);
+        let ctx = av2_dsp::cfl::Context {
+            ss: (1, 1),
+            filter: self.sh.seq.cfl_ds_filter_index,
+            superblock_top: (sb_top + r0 + 1).saturating_sub(2 * y),
+            tile_right: self.sh.frame.width,
+            tile_bottom: self.sh.frame.height,
+        };
+        intra::predict(&mut chroma, &site, &Prediction::CflDc);
+        av2_dsp::cfl::predict(&luma, &mut chroma, &site, &ctx, alpha);
+        let mut pred = vec![0i32; cw * ch];
+        for j in 0..ch {
+            for i in 0..cw {
+                pred[j * cw + i] = chroma.at(sx + i, sy + j);
+            }
+        }
+        pred
+    }
+
+    /// One fully evaluated CfL chroma candidate: the CfL prediction of the whole
+    /// chroma block (chroma is never split), its residual, levels, reconstruction and
+    /// error, exactly as the decoder computes them.
+    fn cfl_candidate(
+        &self,
+        pos: Pos,
+        plane: usize,
+        y_recon: &[u16],
+        alpha: av2_dsp::cfl::Alpha,
+    ) -> std::result::Result<Cand, Box<dyn std::error::Error + Send + Sync>> {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let (cw, ch) = (w / 2, h / 2);
+        let (x, y) = sample_origin(pos, plane);
+        let pred = self.cfl_pred(pos, plane, y_recon, alpha);
+        // Same tile placement as cfl_pred: the block at (sx, sy) in the scratch.
+        let r0 = if (2 * y) % 64 == 0 { 64 } else { (2 * y) % 64 };
+        let c0 = if (2 * x) % 64 == 0 { 64 } else { (2 * x) % 64 };
+        let (sx, sy) = (c0 / 2, r0 / 2);
+        let mut scratch = self.make_scratch(
+            plane,
+            x - sx + SCRATCH_OX,
+            y - sy + SCRATCH_OY,
+            cw + sx,
+            ch + sy,
+            false,
+        );
+        // Write the prediction into the scratch, as predict_tx does.
+        let sp = scratch.stride;
+        for j in 0..ch {
+            for i in 0..cw {
+                scratch.data[(sy + j) * sp + sx + i] = pred[j * cw + i].clamp(0, 255) as u16;
+            }
+        }
+        let ttx = tx_size(cw, ch);
+        let mut flags = self.lc.flags[plane];
+        let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+        let stride = self.sh.frame.width / 2;
+        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+        let r = residual_of_tx_at(orig, stride, x, y, ttx, &pred);
+        let tquant = Quant::of(self.sh.header, plane, cw, ch);
+        let hq = trellis_active(self.sh.header, self.sh.rate.as_ref());
+        let mut l = if hq {
+            quantize_levels_exact(&r, tquant, ttx)
+        } else {
+            quantize_levels(&r, tquant, ttx)
+        };
+        let mut bits = 0.0;
+        if let Some(rm) = self.sh.rate.as_ref() {
+            if hq && std::env::var_os("AV2_TRELLIS_PRUNE").is_none_or(|v| v != "0") {
+                trellis_levels(rm, plane, ttx, &r, &mut l, tquant, true);
+            }
+            bits += rm.coef_bits(plane, ttx, &l, false, false, true);
+        }
+        let mut dequant = I32Buf::take(l.len());
+        dequantize_into(self.sh.header, plane, cw, ch, &l, &mut dequant);
+        inverse_add(ttx, kind, 8, &dequant[..], scratch.block_mut(sx, sy), sp);
+        let mut recon = vec![0u16; cw * ch];
+        let mut error = 0i64;
+        for j in 0..ch {
+            for i in 0..cw {
+                let rec = scratch.at(sx + i, sy + j);
+                recon[j * cw + i] = rec as u16;
+                let d = i64::from(rec) - i64::from(orig[(y + j) * stride + x + i]);
+                error += d * d;
+            }
+        }
+        mark_decoded(&mut flags, plane, self.sb(), x, y, cw, ch);
+        Ok(Cand {
+            ymode: ym(mode::UV_CFL, 0),
+            tx_part: TxPart::None,
+            residual: r,
+            levels: l,
+            recon,
+            error,
+            bits,
+            flags,
+        })
+    }
+
     /// The prediction of one transform block for one mode, exactly as the decoder
     /// computes it: the site is the transform's own origin, with the decoded corners and
     /// neighbor smoothness of the current superblock state. Written into `scratch`.
@@ -4028,7 +4675,9 @@ impl<'a> Ctx<'a> {
                 mrl_sec: false,
                 superblock_boundary: (y + dy).is_multiple_of(sb),
                 ibp: false,
-                edge_filter: false,
+                // AV2_EDGE=1: filter the reference edge next to a smooth neighbor,
+                // exactly as the decoder does when enable_intra_edge_filter is set.
+                edge_filter: self.sh.seq.enable_intra_edge_filter,
                 smooth_above,
                 smooth_left,
             })

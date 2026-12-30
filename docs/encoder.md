@@ -419,3 +419,54 @@ the recommended opt-in. Key-frame symbol counts at qp220 (ours base vs SB128 vs 
 gen512 key q196 / tex256 key q220 / noise2f key q186): 4483/4583/916 syms (gen512),
 2304/2316/250 (tex256), 16719/16721/32 (noise2f) — AVM codes ~5-500x fewer symbols
 with big blocks and near-skip residuals, which is the remaining prediction/RD gap.
+
+## Chooser-wired prediction tools and per-qp trellis lambda (wt-enc22, all env-gated)
+
+CfL, the intra edge filter and palette are now wired into the actual chooser/RD (the
+decoder already supported all three), and the trellis lambda is per-qp/per-content
+instead of one global AV2_HQ_SCALE. All default-off: with no env var set the streams
+are byte-identical to 6b76736 (all 12 gate rows re-run, sizes/PSNR equal, SHA-256
+parity av2dec == avmdec OK on every row).
+
+- AV2_EDGE=1: sequence nable_intra_edge_filter; the prediction passes the flag to
+  the DSP exactly as the decoder does (bit-exact by construction).
+- AV2_CFL=1: sequence nable_cfl_intra; the leaf search adds a CfL candidate per
+  chroma plane (derived alpha + a least-squares explicit alpha, both predicted from
+  the chosen luma reconstruction through the DSP's cfl::predict, so the recon matches
+  the decoder sample-exactly), emitting is_cfl + cfl_index/cfl_sign/cfl_alpha
+  instead of the uv mode. Rate model prices them (is_cfl_bits, cfl_alpha_bits).
+- AV2_PALETTE=1|2: palette candidates in the leaf RD (sizes 2..=8 of the block's most
+  frequent colors, nearest-color map, symbol bits priced exactly as emitted). The
+  frame-header flag follows AVM: =1 only on frames the screen-content detector
+  (intra::looks_like_screen_content) flags, =2 on every frame (avmenc enables the
+  tools by a trial encode even when the detector does not fire - on the gate clips it
+  does not: gen512 1/1024, tex256 4/256 16x16 blocks have 2..=4 colors).
+- Trellis lambda: AV2_TRELLIS_QSTART/AV2_TRELLIS_QMAX ramp a per-qindex multiplier
+  (default 192..255, max 1.0 = off), AV2_TRELLIS_SC_MAX a screen-content one,
+  AV2_TRELLIS_VAR=1 an optional per-block variance factor in 	rellis_levels;
+  AV2_HQ_SCALE still multiplies on top.
+
+Gate numbers (total size / avg PSNR, "base" = 6b76736 default; AVM = avmenc
+--end-usage=q --qp --lag-in-frames=0):
+
+| clip | qp | base | CFL=1 | PALETTE=2 | CFL+PAL+EDGE | AVM |
+| --- | --- | --- | --- | --- | --- | --- |
+| gen512 | 220 | 1184 / 31.70 | 1232 / 31.96 | = base | 1216 / 31.78 | 723 / 34.16 |
+| gen512 | 255 | 931 / 28.87 | 1087 / 28.17 | = base | - | - |
+| tex256 | 220 | 152 / 25.78 | 162 / 25.78 | = base | 162 / 25.76 | 60 / 27.15 |
+| tex256 | 64 | 6423 / 33.13 | 6433 / 33.13 | = base | 7100 / 32.57 | 11022 / 57.15 |
+| noise2f | 220 | 2953 / 12.22 | 2962 / 12.22 | = base | 3008 / 12.24 | - |
+
+Key-frame rows: gen512 qp220 key 435 B / 33.19 dB base -> 508 B / 34.45 dB with CFL=1
+(AVM's key uses is_cfl on 32/45 blocks; ours with CFL=1 on 48/226). Palette never wins
+the RD on the gate clips with the current lambda (at qp220 one bit costs ~7e5 SSE, so
+the ~100-bit color maps lose to the zero-residual DC candidate); it does fire and stays
+bit-exact on synthetic screen content (av2dec == avmdec SHA-256 at qp 64/100/220/255 on
+128x128 and 256x256 screenshots with all tools on). The trellis still over-prunes at
+its default (gen512 qp255 key 86 B / 14.77 dB vs base 339 B / 28.36); the per-qp ramp
+defaults to off. Rejected for default-on: none of the variants is Pareto-better on all
+12 rows (CFL=1 regresses gen512 qp255 size+PSNR and tex256 qp220), so everything stays
+env-gated. Remaining gap vs AVM is prediction/RD depth: AVM's low-qp PSNR is far higher
+(tex256 qp64 57.15 dB at 11022 B vs our 33.13 dB at 6423 B) and its high-qp frames are
+smaller AND better - better inter ME on the 9 gen512 inter frames, MHCCP/BAWP and a
+calibrated RD lambda are the next levers.
