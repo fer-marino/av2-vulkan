@@ -16,6 +16,16 @@ are inter frames with integer + half-pel motion estimation against the previous
   encoded stream does not depend on it.
 - `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
   (default: leaves down to 16x16).
+- `AV2_ME_RADIUS=<n>` — integer-pel search radius of the 64x64 superblock motion search
+  (default 16, the GPU `MotionPass`'s baked-in radius, so the GPU path is used; any other
+  value runs the search on the CPU — the stream is identical either way, only the MV
+  quality changes with the radius).
+- `AV2_ME_SUB_RADIUS=<n>` — integer-pel search radius of a sub-superblock leaf around its
+  parent's MV (default 4 with `AV2_INTER_RECT`, else 2).
+- `AV2_FWD_CALIB=0|1` — force the forward DCT's per-pass shifts off/on (see below); unset,
+  the calibrated shifts apply at and below `AV2_FWD_CALIB_QMAX` (default 160).
+- `AV2_LEVEL_CAP=0` — restore the historical `(2048 << shift) / q` level cap (see below);
+  the default caps at the decoder's real dequant limits instead.
 - At `base_q_idx` above `AV2_QP_SCALE_START` (default 128) an inter leaf codes its MV
   only when the distortion gain beats the bit cost of the mvd symbols, so at high qp
   the leaf falls back to the predicted MV (NEARMV) instead of spending bits on small
@@ -70,6 +80,30 @@ are inter frames with integer + half-pel motion estimation against the previous
   8; the LOSSY one applies while segmentation is off, qp < 128).
 
 Frame sizes must be multiples of 64 (the superblock size used).
+
+## Forward transform calibration and the level cap (default)
+
+Two related fixes make the coded residual carry its true scale:
+
+- **Per-pass forward shifts** (`AV2_FWD_CALIB`). The forward 2D DCT used one shift
+  (`row + col - 11`) on both passes; each pass instead needs the shift that complements
+  the inverse's (`fwd + inv = 12 + log2 n`, the kernel norm), so that
+  `inverse_2d(forward(x)) == x`. The single shift loses 1-3 bits per pass, so at small
+  transform sizes the levels come out 2-8x too small and under-correct the prediction.
+  The calibration is on at and below `AV2_FWD_CALIB_QMAX` (default 160): there it is a
+  large PSNR win (tex256 qp64 33.1 -> 45.8 dB) for a modest bit cost — the legacy shift
+  was under-coding the residual. Above 160 the rate model starts mispricing the larger
+  levels on noise-like content (noise2f at qindex 186-220 loses PSNR), so high-qindex
+  frames keep the historical shift and stay byte-identical to the plain build. The GPU
+  forward shader only implements the single shift, so calibrated key frames compute
+  their levels on the CPU (the stream is the same either way).
+- **Level cap** (`AV2_LEVEL_CAP=0` restores the old one). Levels were capped at
+  `(2048 << shift) / q`, 16x tighter than what the decoder can dequantize (its
+  magnitude clip is `2^(7+bit_depth)` and the dequant product is masked to 24 bits).
+  The cap clamped the large coefficients that carry a block's residual — at low qindex
+  that alone saturated tex256's PSNR at ~38 dB from qp8 to qp100. The default cap is
+  `min((32768 << shift) / q, 2^24 / q)`, still bounded by `MAX_CODED_LEVEL` so the
+  high-range Golomb stays short.
 
 ## The rate model (default)
 

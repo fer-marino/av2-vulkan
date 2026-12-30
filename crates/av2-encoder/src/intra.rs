@@ -106,19 +106,40 @@ fn forward_1d_into(x: &[i32], kernel: &[i8], shift: u32, out: &mut [i32]) {
     }
 }
 
-/// Forward 2D DCT_DCT of a block of `w` by `h` samples.
+/// Forward 2D DCT_DCT of a block of `w` by `h` samples, with the historical single
+/// shift on both passes (see [`fwd_calib`]); test-only, the encoder goes through
+/// [`forward_dct_tx`].
+#[cfg(test)]
 fn forward_dct(w: usize, h: usize, samples: &[i32]) -> Vec<i32> {
     let size = TxSize::all().find(|s| s.dims() == (w, h)).unwrap();
     let (row_shift, col_shift) = size.shifts();
     // Calibrated so that inverse_2d(forward(x)) is close to x (see the test below).
     let shift = row_shift + col_shift - 11;
-    forward_dct_with(w, h, samples, shift)
+    forward_dct_with(w, h, samples, shift, shift)
 }
 
-fn forward_dct_with(w: usize, h: usize, samples: &[i32], shift: u32) -> Vec<i32> {
+/// Forward 2D DCT_DCT of the coded samples of `tx`. With `calib` (see [`fwd_calib`])
+/// each pass's shift complements the inverse's (`fwd + inv = 12 + log2 n`, the kernel
+/// norm), so `inverse_2d(forward(x)) == x` and the coded levels carry the residual's
+/// true scale. The historical single shift (`row + col - 11` on both passes) loses
+/// 1-3 bits per pass, so at small transform sizes the coded residual comes out 2-8x
+/// too small and under-corrects the prediction.
+fn forward_dct_tx(tx: TxSize, samples: &[i32], calib: bool) -> Vec<i32> {
+    let (cw, ch) = tx.coded_dims();
+    let size = TxSize::all().find(|s| s.dims() == (cw, ch)).expect("a size with these coded dims");
+    let (row_shift, col_shift) = size.shifts();
+    let (shift_w, shift_h) = if calib {
+        (12 + cw.ilog2() - row_shift, 12 + ch.ilog2() - col_shift)
+    } else {
+        let shift = row_shift + col_shift - 11;
+        (shift, shift)
+    };
+    forward_dct_with(cw, ch, samples, shift_w, shift_h)
+}
+
+fn forward_dct_with(w: usize, h: usize, samples: &[i32], shift_w: u32, shift_h: u32) -> Vec<i32> {
     let kernel_w = Tx1d::Dct.kernel(w).expect("DCT kernel");
     let kernel_h = Tx1d::Dct.kernel(h).expect("DCT kernel");
-    let (shift_w, shift_h) = (shift, shift);
     // Flat reusable buffers instead of one Vec per row and per column.
     let mut rows = vec![0; w * h];
     let mut row = vec![0; w];
@@ -447,9 +468,15 @@ pub fn inter_chooser_me(
     let sb_rows = height / 64;
     let count = sb_cols * sb_rows;
     init_pool();
+    // AV2_ME_RADIUS: the integer-pel search radius of the 64x64 superblock search
+    // (default 16 = the GPU MotionPass's baked-in radius, so the GPU path is used; any
+    // other value runs the search on the CPU instead — the stream is identical either
+    // way, only the MV quality changes with the radius).
+    let me_radius = env_f64("AV2_ME_RADIUS").map_or(av2_gpu::RADIUS as i32, |v| v as i32);
     // Motion estimation over all superblocks, on the GPU if available. The CPU search
     // runs on several threads; the stream is identical either way.
-    let results: Vec<(i32, i32, i32)> = if let Some(me) = me {
+    let results: Vec<(i32, i32, i32)> =
+        if let Some(me) = me.filter(|_| me_radius == av2_gpu::RADIUS as i32) {
         let mut planes = Vec::with_capacity(width * height * 2);
         planes.extend(cur.y.iter().map(|&v| u16::from(v)));
         let ref_base = planes.len() as u32;
@@ -475,7 +502,7 @@ pub fn inter_chooser_me(
         let sad = SadCtx { cur: cur.y, reference: reference.y, width };
         par_map(count, |i| {
             let (r, c) = (i / sb_cols, i % sb_cols);
-            let (mv, sad) = sad.search(c * 64, r * 64, 64, 64, av2_gpu::RADIUS as i32);
+            let (mv, sad) = sad.search(c * 64, r * 64, 64, 64, me_radius);
             (mv[0], mv[1], sad as i32)
         })
     };
@@ -783,8 +810,12 @@ fn eval_inter_leaf(
         }
         _ => {
             // Smaller blocks get a small integer search around the parent's MV. With
-            // AV2_INTER_RECT=1 (rectangular partitions) search a wider window.
-            let radius = if inter_rect_level().is_some() { 4 } else { 2 };
+            // AV2_INTER_RECT=1 (rectangular partitions) search a wider window;
+            // AV2_ME_SUB_RADIUS overrides it.
+            let radius = env_f64("AV2_ME_SUB_RADIUS").map_or(
+                if inter_rect_level().is_some() { 4 } else { 2 },
+                |v| v as i32,
+            );
             let (best, _) = sad_ctx.search(bx, by, w, h, radius);
             let cand = [parent_mv8[0] + best[0] * 8, parent_mv8[1] + best[1] * 8];
             let zero = [parent_mv8[0], parent_mv8[1]];
@@ -1043,9 +1074,10 @@ fn finish_inter_leaf(
     residual_of_block_into(cur.y, width, bx, by, w, h, &pred_y, &mut ry);
     residual_of_block_into(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u, &mut ru);
     residual_of_block_into(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v, &mut rv);
-    let mut ly = quantize_levels(&ry[..], y_quant, y_tx);
-    let mut lu = quantize_levels(&ru[..], uv_quant, uv_tx);
-    let mut lv = quantize_levels(&rv[..], uv_quant, uv_tx);
+    let calib = fwd_calib(header);
+    let mut ly = quantize_levels(&ry[..], y_quant, y_tx, calib);
+    let mut lu = quantize_levels(&ru[..], uv_quant, uv_tx, calib);
+    let mut lv = quantize_levels(&rv[..], uv_quant, uv_tx, calib);
     let res_err = recon_error(cur.y, width, bx, by, w, h, y_tx, &pred_y, &ly, header, 0)
         + recon_error(
             cur.u,
@@ -1601,10 +1633,10 @@ fn residual_of_block_into(
     residual_of_tx_at_into(orig, stride, bx, by, tx_size(w, h), pred, out);
 }
 
-/// The quantized levels of a residual: forward DCT, then quantization.
-fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
-    let (cw, ch) = tx.coded_dims();
-    let mut levels = forward_dct(cw, ch, residual);
+/// The quantized levels of a residual: forward DCT, then quantization. `calib` selects
+/// the calibrated per-pass forward shifts (see [`fwd_calib`]).
+fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize, calib: bool) -> Vec<i32> {
+    let mut levels = forward_dct_tx(tx, residual, calib);
     let Quant { shift, q, cap } = quant;
     for c in &mut levels {
         *c = (((i64::from(*c) << shift) + i64::from(q) / 2) / i64::from(q))
@@ -1786,6 +1818,28 @@ fn env_flag(name: &str) -> bool {
 
 fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
+/// Whether the forward DCT uses the calibrated per-pass shifts for `header`'s frame
+/// (see [`forward_dct_tx`]). `AV2_FWD_CALIB=1` always calibrates, `=0` never (the
+/// historical single shift); unset, the calibration applies at and below
+/// `AV2_FWD_CALIB_QMAX` (default 160). Below that qindex the calibrated shifts are a
+/// large PSNR win at a modest bit cost (the legacy shift under-codes the residual
+/// 2-8x at small tx sizes — tex256 qp64 33.1 -> 45.8 dB); above it the rate model
+/// misprices the larger levels on noise-like content (noise2f at qindex 186-220
+/// loses PSNR), so the high-qindex frames keep the historical shift and their
+/// streams stay byte-identical to the plain build. The GPU forward pass cannot run
+/// the calibrated shifts (its shader uses the single shift), so with calibration on
+/// the key frame's levels stay on the CPU — the stream is the same either way.
+fn fwd_calib(header: &FrameHeader) -> bool {
+    match std::env::var("AV2_FWD_CALIB").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            f64::from(header.quant.base_q_idx.clamp(0, 255))
+                <= env_f64("AV2_FWD_CALIB_QMAX").unwrap_or(160.0)
+        }
+    }
 }
 
 /// AV2_TX_PART: the extra luma tx partitions (rect HORZ/VERT splits, splits at 16x16).
@@ -2030,9 +2084,17 @@ pub fn frame_chooser_with(
     }
     // The GPU forward pass only handles square transforms: if the chosen trees use
     // rect block partitions (AV2_RECT_PART=1) or rect tx partitions (AV2_TX_PART),
-    // the levels stay on the CPU (the stream is the same either way).
+    // the levels stay on the CPU (the stream is the same either way). Neither does it
+    // run the calibrated forward shifts (AV2_FWD_CALIB, on by default): its shader
+    // uses the historical single shift.
     forward = match forward {
-        Some(f) if !env_flag("AV2_RECT_PART") && trees.iter().all(all_square_tx) => Some(f),
+        Some(f)
+            if !env_flag("AV2_RECT_PART")
+                && !fwd_calib(header)
+                && trees.iter().all(all_square_tx) =>
+        {
+            Some(f)
+        }
         _ => None,
     };
     // GPU forward pass and emission, in raster order.
@@ -2177,9 +2239,21 @@ impl Quant {
         // level = round(F * 2^shift / q).
         let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024);
         let q = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[plane]);
-        // Cap the level at what the decoder's magnitude clip (2^(7+bit_depth)) can use,
-        // and at MAX_CODED_LEVEL so the high-range Golomb stays short (see write_high_range).
-        let cap = (((2048i64) << shift) / i64::from(q)).clamp(1, i64::from(MAX_CODED_LEVEL)) as i32;
+        // Cap the level at what the decoder can dequantize: its magnitude clip is
+        // 2^(7+bit_depth) (32768 at 8 bits) and its dequant product is masked to 24
+        // bits, so level*q must stay below both; and at MAX_CODED_LEVEL so the
+        // high-range Golomb stays short (see write_high_range). AV2_LEVEL_CAP=0
+        // restores the historical (2048 << shift) / q cap, which is 16x tighter than
+        // the decoder's real clip and clamps the large coefficients that carry a
+        // block's residual — most visibly at low qindex, where the quantizer is small
+        // and the levels large, so the recon under-corrects and PSNR saturates.
+        let cap = if std::env::var_os("AV2_LEVEL_CAP").is_some_and(|v| v == "0") {
+            (((2048i64) << shift) / i64::from(q)).clamp(1, i64::from(MAX_CODED_LEVEL))
+        } else {
+            (((32768i64) << shift) / i64::from(q))
+                .min((1i64 << 24) / i64::from(q))
+                .clamp(1, i64::from(MAX_CODED_LEVEL))
+        } as i32;
         Self { shift, q, cap }
     }
 }
@@ -3359,7 +3433,7 @@ impl<'a> Ctx<'a> {
             let pred = self.predict_tx(pos, plane, x, y, tw, th, dx, dy, ym, &mut scratch, &flags);
             let r = residual_of_tx_at(orig, stride, px, py, ttx, &pred);
             let tquant = Quant::of(self.sh.header, plane, tw, th);
-            let l = quantize_levels(&r, tquant, ttx);
+            let l = quantize_levels(&r, tquant, ttx, fwd_calib(self.sh.header));
             if let Some(rm) = self.sh.rate.as_ref() {
                 bits += rm.coef_bits(plane, ttx, &l, false, false, txs.len() == 1);
             }
