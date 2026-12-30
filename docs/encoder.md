@@ -367,3 +367,55 @@ CfL/palette for chroma, which the encoder does not code yet. The rate model stay
 opt-in (`AV2_RD_MODEL=1`). `AV2_ANGLE_STEP=1` and `AV2_FULL_CANDIDATES_HI=0` restore
 the 0b0ec85 search breadth (the streams still differ from 0b0ec85 because the
 wavefront and below-left changes are correctness fixes, not knobs).
+
+## Parity measurements, experiment bundle (wt-enc21, all env-gated, default off)
+
+The unpushed pieces from the earlier experiment worktrees were combined here:
+`AV2_SB128` (128x128 superblocks), `AV2_TRELLIS` + `AV2_TRELLIS_HI_Q` /
+`AV2_TRELLIS_DIST_SCALE` / `AV2_TRELLIS_PRUNE` + `AV2_HQ_SCALE` (the exact-SSE
+coefficient trellis with AVM's lambda, force-enabled on key frames at high qindex),
+`AV2_CDF_ADAPT` (re-price every symbol on the adapted CDF walk), the
+screen-content detector (`intra::looks_like_screen_content`; palette coding itself is
+not wired to the chooser, so `palette_on()` stays off), and two bug fixes: a 4-way
+*transform* split of a non-square block now quarters the rect (`tx_blocks` assumed
+`w == h` — `AV2_RECT_PART` on rect blocks crashed before), and rect *partition*
+options are only offered when the sub-block is a real block size (128x32 is not).
+With no env var set the streams are byte-identical to 6b76736 (SHA-256 checked on the
+gate rows), and every variant below decodes SHA-256-identical under `av2dec` and
+`avmdec`. Sizes in bytes, PSNR luma avg over the clip in dB; "base" is 6b76736.
+
+| clip | qp | base | SB128 | SB128+TRELLIS HQ=0.01 | RECT_PART | TRELLIS HQ=0.01 |
+| --- | --- | --- | --- | --- | --- | --- |
+| gen512 | 64 | 86183 / 32.78 | 86442 / 32.63 | = base | — | = base |
+| gen512 | 100 | 42887 / 32.32 | 43215 / 32.28 | = base | — | = base |
+| gen512 | 220 | 1184 / 31.70 | **1082 / 32.05** | 1173 / 31.70 | 1416 / 31.87 | 1290 / 31.58 |
+| gen512 | 255 | 931 / 28.87 | 829 / 28.16 | 784 / 27.99 | **915 / 29.65** | 871 / 28.42 |
+| tex256 | 64 | 6423 / 33.13 | 6328 / 33.09 | = base | — | = base |
+| tex256 | 100 | 2600 / 32.95 | 2605 / 32.93 | = base | — | = base |
+| tex256 | 220 | 152 / 25.78 | 156 / 25.77 | 72 / 25.98 | 155 / 26.22 | **77 / 26.03** |
+| tex256 | 255 | 116 / 25.45 | 116 / 25.50 | 50 / 24.42 | **98 / 26.00** | 55 / 24.37 |
+| noise2f | 64 | 24369 / 13.45 | 24365 / 13.46 | = base | — | = base |
+| noise2f | 100 | 19741 / 13.39 | 19737 / 13.40 | = base | — | = base |
+| noise2f | 220 | 2953 / 12.22 | 2946 / 12.24 | 2644 / 11.62 | 4346 / 12.20 | 2645 / 11.62 |
+| noise2f | 255 | 54 / 10.76 | 52 / 10.76 | 46 / 10.76 | 54 / 10.76 | 52 / 10.76 |
+
+Reading: `AV2_SB128=1` is the single best lever — it wins the headline gen512 qp220
+row on both axes (-8.6% bits at +0.35 dB, key 445 B / 33.35 dB) and the noise2f
+rows, at small losses on gen512 qp64/100 (+0.3-0.8% bits) and qp255 (-0.7 dB).
+`AV2_RECT_PART=1` (SB64) buys a lot of high-qp PSNR (gen512 qp255 915 B / 29.65 dB,
+key 736 B / 34.28 dB — AVM-level) but costs bits on gen512 qp220 and noise2f qp220,
+and is ~5-8x slower. The trellis cuts coefficient volume hard (tex256 qp220: 77 B /
+26.03 dB at HQ=0.01, vs AVM 60 B / 27.15) but trades PSNR at a global lambda, so no
+single setting is Pareto-better on every row; `AV2_CDF_ADAPT` is neutral-to-negative
+on top of it (+44 B on gen512 qp220). Rejected: `AV2_MRL=1` (gen512 qp220 back to
+1184 B / 31.79), `AV2_SEG_QMIN=128` (noise2f qp220/255 explode to lossless ~32 KB),
+`AV2_TX_SELECT_QMAX=200`, `AV2_UV13=1`, `AV2_INTER_SPLIT=0/32`, `AV2_RD_MODEL=1` on
+inter frames (gen512 qp220 324-712 B at 19-27 dB), `AV2_SB128=1 + AV2_RECT_PART=1`
+(desyncs on multi-SB frames; works only when the frame is a single superblock).
+
+So no variant is a uniform win on all 12 gate rows vs 6b76736, and the defaults stay
+unchanged (byte-identical streams); everything stays env-gated, with `AV2_SB128=1`
+the recommended opt-in. Key-frame symbol counts at qp220 (ours base vs SB128 vs AVM,
+gen512 key q196 / tex256 key q220 / noise2f key q186): 4483/4583/916 syms (gen512),
+2304/2316/250 (tex256), 16719/16721/32 (noise2f) — AVM codes ~5-500x fewer symbols
+with big blocks and near-skip residuals, which is the remaining prediction/RD gap.

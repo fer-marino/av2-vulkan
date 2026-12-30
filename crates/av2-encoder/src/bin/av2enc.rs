@@ -45,14 +45,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // decodes its own stream, so inter prediction matches the decoder's reference.
     let mut decoder = av2_decoder::Decoder::default();
     let mut prev: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
-    let mut seq = av2_bitstream::SequenceHeader::simple(
+    // AV2_PALETTE=0 keeps screen-content tools (palette mode) off; the sequence header
+    // then leaves the frame-header flag to the encoder (SELECT).
+    let mut seq = av2_encoder::screen_content_seq(av2_bitstream::SequenceHeader::simple(
         (width as u32, height as u32),
         8,
         av2_bitstream::ChromaFormat::Yuv420,
-    );
+    ));
     // AV2_MRL=1 enables multi-reference-line intra prediction (the sequence header's
     // enable_mrls; the default keeps it off, byte-identical streams).
     seq.enable_mrls = std::env::var_os("AV2_MRL").is_some_and(|v| v != "0");
+    // AV2_SB128=1 selects 128x128 superblocks (default off, byte-identical streams).
+    av2_encoder::apply_env(&mut seq);
     let seq_obu = av2_bitstream::write_obu(av2_bitstream::ObuType::SequenceHeader, &seq.write()?);
     for obu in av2_bitstream::ObuIter::new(&seq_obu) {
         decoder.decode(&obu?)?;
@@ -80,7 +84,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             // AVM's `avmenc --end-usage=q --qp=<qp>`, a multi-frame clip codes the key at
             // the kf-boosted qindex (lower than the qp); the inter frames below use the qp.
             let key_q = av2_encoder::rate::key_frame_qindex(qp, width as u32, height as u32, count);
-            let header = av2_encoder::key_header(&seq, width as u32, height as u32, key_q, 0);
+            // Palette mode only when the frame looks like screen content (AVM's
+            // detector); AV2_PALETTE=1 enables the tool, unset keeps it off.
+            let sc = av2_encoder::palette_on()
+                && seq.force_screen_content_tools == 2
+                && av2_encoder::intra::looks_like_screen_content(&frame);
+            let header =
+                av2_encoder::key_header_sc(&seq, width as u32, height as u32, key_q, 0, sc);
             let payload = match &mut forward {
                 Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
                 None => av2_encoder::encode_frame(

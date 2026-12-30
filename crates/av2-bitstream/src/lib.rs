@@ -46,7 +46,7 @@ pub use sequence::{
     ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
 };
 pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
-pub use symbol::Symbols;
+pub use symbol::{Symbols, adapt_cdf, adapt_cdf_slice};
 pub use tile::TileInfo;
 pub use tile_data::{uv_mode_index_of, y_mode_index_of};
 

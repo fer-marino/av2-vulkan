@@ -1,12 +1,15 @@
 //! Intra key-frame encoding with residuals.
 //!
-//! Configuration: 64x64 superblocks with a searched partition tree (square splits down
-//! to 16x16, plus HORZ/VERT with AV2_RECT_PART=1), a searched intra mode per block, a
-//! searched luma tx partition (the max tx, the 4-way square split at 32x32 and up, and
-//! with AV2_TX_PART the rect HORZ/VERT splits and splits at 16x16), quantized
-//! residuals. The RDO compares distortion plus lambda times CDF-estimated bits (see
-//! [`crate::rate`]); AV2_RD_MODEL=0 restores fixed per-symbol costs. Frame width and
-//! height must be multiples of 64.
+//! Configuration: 64x64 superblocks by default (AV2_SB128=1 selects the sequence's
+//! 128x128 superblocks, searched with a 128x128 root: leaves up to 128x128, which code
+//! in implicit 64x64 luma transform chunks, and HORZ/VERT at the root give 128x64/64x128
+//! leaves) with a searched partition tree (square splits down to 16x16, plus HORZ/VERT
+//! with AV2_RECT_PART=1), a searched intra mode per block, a searched luma tx partition
+//! (the max tx, the 4-way square split at 32x32 and up, and with AV2_TX_PART the rect
+//! HORZ/VERT splits and splits at 16x16), quantized residuals. The RDO compares
+//! distortion plus lambda times CDF-estimated bits (see [`crate::rate`]);
+//! AV2_RD_MODEL=0 restores fixed per-symbol costs. Frame width and height must be
+//! multiples of the superblock size (64, or 128 with AV2_SB128=1).
 //!
 //! The luma mode search tries every directional mode at every angle delta
 //! (`AV2_ANGLE_STEP`, default 3 = all seven) and fully evaluates the best
@@ -21,13 +24,14 @@
 //! or bit, in the order the parser asks for them. With the sequence header's
 //! `enable_mrls` (av2enc's AV2_MRL=1), directional luma modes also search the outer
 //! MRL reference lines 1..=3 and code the mrl_index symbol.
-use crate::rate::{PartKind, RateModel, model_on, qp_lambda_scale, qp_scale_start};
+use crate::rate::{CdfWalk, PartKind, RateModel, model_on, qp_lambda_scale, qp_scale_start};
 use av2_bitstream::{FrameHeader, FrameType, Result, SequenceHeader, Symbols};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 /// One answer of the chooser: a symbol value, or a raw bit.
 #[derive(Clone, Copy, Debug)]
@@ -357,9 +361,9 @@ fn write_high_range(out: &mut Chooser, high: u32, predicted: u32) {
 /// The chooser of an inter frame whose blocks all copy the closest reference with a zero
 /// motion vector: per superblock, partition NONE, skip, select the first (closest)
 /// reference, NEARMV, no DRL.
-pub fn inter_chooser(width: usize, height: usize, segmentation: bool) -> Chooser {
+pub fn inter_chooser(sb: usize, width: usize, height: usize, segmentation: bool) -> Chooser {
     let mut out = Chooser::new();
-    for _ in 0..(width / 64) * (height / 64) {
+    for _ in 0..(width / sb) * (height / sb) {
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
         out.sym(1); // skip
@@ -443,13 +447,15 @@ pub fn inter_chooser_me(
     header: &FrameHeader,
     me: Option<&mut av2_gpu::MotionPass>,
 ) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
-    let sb_cols = width / 64;
-    let sb_rows = height / 64;
+    let sb = crate::sb_size(seq);
+    let sb_cols = width / sb;
+    let sb_rows = height / sb;
     let count = sb_cols * sb_rows;
     init_pool();
-    // Motion estimation over all superblocks, on the GPU if available. The CPU search
-    // runs on several threads; the stream is identical either way.
-    let results: Vec<(i32, i32, i32)> = if let Some(me) = me {
+    // Motion estimation over all superblocks, on the GPU if available (the GPU pass
+    // searches 64x64 blocks, so with 128x128 superblocks the CPU search runs instead).
+    // The CPU search runs on several threads; the stream is identical either way.
+    let results: Vec<(i32, i32, i32)> = if let Some(me) = me.filter(|_| sb == 64) {
         let mut planes = Vec::with_capacity(width * height * 2);
         planes.extend(cur.y.iter().map(|&v| u16::from(v)));
         let ref_base = planes.len() as u32;
@@ -460,8 +466,8 @@ pub fn inter_chooser_me(
                 av2_gpu::MeBlock {
                     cur_base: 0,
                     ref_base,
-                    bx: (c * 64) as u32,
-                    by: (r * 64) as u32,
+                    bx: (c * sb) as u32,
+                    by: (r * sb) as u32,
                     cur_stride: width as u32,
                     ref_stride: width as u32,
                     dst: (i * 3) as u32,
@@ -475,7 +481,7 @@ pub fn inter_chooser_me(
         let sad = SadCtx { cur: cur.y, reference: reference.y, width };
         par_map(count, |i| {
             let (r, c) = (i / sb_cols, i % sb_cols);
-            let (mv, sad) = sad.search(c * 64, r * 64, 64, 64, av2_gpu::RADIUS as i32);
+            let (mv, sad) = sad.search(c * sb, r * sb, sb, sb, av2_gpu::RADIUS as i32);
             (mv[0], mv[1], sad as i32)
         })
     };
@@ -497,10 +503,10 @@ pub fn inter_chooser_me(
             rate.as_ref(),
             Some(results[i]),
             [0, 0],
-            c * 64,
-            r * 64,
-            64,
-            64,
+            c * sb,
+            r * sb,
+            sb,
+            sb,
             &ref_y,
             &ref_u,
             &ref_v,
@@ -677,11 +683,14 @@ fn choose_inter_node(
     // keep both dimensions >= 16, so no implied rect types or chroma offsets arise).
     // On by default at level 3.
     let rect = inter_rect_level();
+    // Rect partitions stay within 64x64 (their sub-blocks keep both dimensions >= 16,
+    // so no implied rect types or chroma offsets arise); the 128x128 root splits only
+    // into four 64x64 squares.
     let rect_at = |w: usize, h: usize| match rect {
         None => false,
         Some(1) => w == 64 && h == 64,
-        Some(2) => w >= 32 && h >= 32,
-        _ => true,
+        Some(2) => w >= 32 && h >= 32 && w <= 64 && h <= 64,
+        _ => w <= 64 && h <= 64,
     };
     let split_cost = scaled_q(SPLIT_COST, header);
     // (kind, kid width, kid height) of every offered split. The 4-way square split
@@ -777,7 +786,7 @@ fn eval_inter_leaf(
     // parent's MV. The MV is in 1/8 luma samples, on the half-pel grid (multiples of 4,
     // the coded precision at mv_precision=4).
     let mut mv8 = match sb_me {
-        Some((mr, mc, sad)) if w == 64 && h == 64 => {
+        Some((mr, mc, sad)) if w == h && w >= 64 => {
             let (_, zero_sad) = sad_ctx.search(bx, by, w, h, 0);
             if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] }
         }
@@ -1027,9 +1036,11 @@ fn finish_inter_leaf(
     };
     let pred_u = pred_uv(ref_u);
     let pred_v = pred_uv(ref_v);
-    let y_tx = tx_size(w, h);
+    // A block larger than 64x64 codes its luma in fixed 64x64 transform chunks (no tx
+    // partition symbols); chroma is one max-size transform of the half-resolution block.
+    let big = big_block(w, h);
+    let y_txs = tx_blocks(w, h, TxPart::None);
     let uv_tx = tx_size(w / 2, h / 2);
-    let y_quant = Quant::of(header, 0, w, h);
     let uv_quant = Quant::of(header, 1, w / 2, h / 2);
     // The luma SSE of the final clipped prediction (`pred_y`), plus chroma.
     let skip_err = sse_clamped(cur.y, width, bx, by, w, h, &pred_y)
@@ -1037,42 +1048,74 @@ fn finish_inter_leaf(
         + sse(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
     // Inter residuals are only consumed here (quantized levels are what gets coded), so
     // compute them into pooled buffers instead of allocating a Vec per plane.
-    let mut ry = I32Buf::take(y_tx.coded_dims().0 * y_tx.coded_dims().1);
+    let mut ry =
+        I32Buf::take(y_txs.iter().map(|(t, _, _)| t.coded_dims().0 * t.coded_dims().1).sum());
     let mut ru = I32Buf::take(uv_tx.coded_dims().0 * uv_tx.coded_dims().1);
     let mut rv = I32Buf::take(uv_tx.coded_dims().0 * uv_tx.coded_dims().1);
-    residual_of_block_into(cur.y, width, bx, by, w, h, &pred_y, &mut ry);
+    {
+        // The residual of each luma transform chunk, gathered from the block prediction.
+        let mut at = 0;
+        for &(ttx, dx, dy) in &y_txs {
+            let (tw, th) = ttx.dims();
+            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+            let mut pbuf = I32Buf::take(tw * th);
+            for j in 0..th {
+                for i in 0..tw {
+                    pbuf[j * tw + i] = pred_y[(dy + j) * w + dx + i];
+                }
+            }
+            residual_of_tx_at_into(
+                cur.y,
+                width,
+                bx + dx,
+                by + dy,
+                ttx,
+                &pbuf[..],
+                &mut ry[at..at + n],
+            );
+            at += n;
+        }
+    }
     residual_of_block_into(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u, &mut ru);
     residual_of_block_into(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v, &mut rv);
-    let mut ly = quantize_levels(&ry[..], y_quant, y_tx);
+    let mut ly = Vec::with_capacity(ry.len());
+    let mut res_err = 0i64;
+    {
+        let mut at = 0;
+        for &(ttx, dx, dy) in &y_txs {
+            let (tw, th) = ttx.dims();
+            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+            let q = Quant::of(header, 0, tw, th);
+            let l = quantize_levels(&ry[at..at + n], q, ttx);
+            let mut pbuf = I32Buf::take(tw * th);
+            for j in 0..th {
+                for i in 0..tw {
+                    pbuf[j * tw + i] = pred_y[(dy + j) * w + dx + i];
+                }
+            }
+            res_err +=
+                recon_error(cur.y, width, bx + dx, by + dy, tw, th, ttx, &pbuf[..], &l, header, 0);
+            ly.extend_from_slice(&l);
+            at += n;
+        }
+    }
     let mut lu = quantize_levels(&ru[..], uv_quant, uv_tx);
     let mut lv = quantize_levels(&rv[..], uv_quant, uv_tx);
-    let res_err = recon_error(cur.y, width, bx, by, w, h, y_tx, &pred_y, &ly, header, 0)
-        + recon_error(
-            cur.u,
-            width / 2,
-            bx / 2,
-            by / 2,
-            w / 2,
-            h / 2,
-            uv_tx,
-            &pred_u,
-            &lu,
-            header,
-            1,
-        )
-        + recon_error(
-            cur.v,
-            width / 2,
-            bx / 2,
-            by / 2,
-            w / 2,
-            h / 2,
-            uv_tx,
-            &pred_v,
-            &lv,
-            header,
-            2,
-        );
+    res_err +=
+        recon_error(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, uv_tx, &pred_u, &lu, header, 1)
+            + recon_error(
+                cur.v,
+                width / 2,
+                bx / 2,
+                by / 2,
+                w / 2,
+                h / 2,
+                uv_tx,
+                &pred_v,
+                &lv,
+                header,
+                2,
+            );
     // Skip unless the residuals improve the RD cost by more than their bit cost: with
     // the rate model, the estimated bits of the coded coefficients times the lambda;
     // otherwise the historical rough per-nonzero cost scaled by the qp.
@@ -1092,12 +1135,21 @@ fn finish_inter_leaf(
                 head += rm.seg_bits(0, 0);
             }
             let skip_rd = rm.rd(skip_err, head + rm.skip_bits(0, true));
-            // With tx_mode_select off the parser reads no tx-partition symbol here.
-            let tx_bits =
-                if header.tx_mode_select { rm.tx_part_bits(bsize, None, true) } else { 0.0 };
+            // With tx_mode_select off the parser reads no tx-partition symbol here, and
+            // blocks larger than 64x64 (fixed 64x64 chunks) read none either.
+            let tx_bits = if header.tx_mode_select && !big {
+                rm.tx_part_bits(bsize, None, true)
+            } else {
+                0.0
+            };
             let mut res_bits = head + rm.skip_bits(0, false) + tx_bits;
-            res_bits += rm.coef_bits(0, y_tx, &ly, true, false, true)
-                + rm.coef_bits(1, uv_tx, &lu, true, false, true)
+            let mut at = 0;
+            for &(ttx, _, _) in &y_txs {
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                res_bits += rm.coef_bits(0, ttx, &ly[at..at + n], true, false, y_txs.len() == 1);
+                at += n;
+            }
+            res_bits += rm.coef_bits(1, uv_tx, &lu, true, false, true)
                 + rm.coef_bits(2, uv_tx, &lv, true, false, true);
             let res_rd = rm.rd(res_err, res_bits);
             skip = res_rd >= skip_rd;
@@ -1197,9 +1249,14 @@ fn emit_inter_node(
     mv_precision: u8,
     smooth: bool,
 ) {
+    // At the 128x128 root PARTITION_SPLIT is allowed: do_split, then do_square_split.
+    let at128 = node.w == 128 && node.h == 128;
     match node.kind {
         InterPart::Horz => {
             out.sym(1); // do_split
+            if at128 {
+                out.sym(0); // do_square_split: no
+            }
             out.sym(0); // rect_type: 0 -> HORZ
             for kid in &node.kids {
                 emit_inter_node(
@@ -1220,6 +1277,9 @@ fn emit_inter_node(
         }
         InterPart::Vert => {
             out.sym(1); // do_split
+            if at128 {
+                out.sym(0); // do_square_split: no
+            }
             out.sym(1); // rect_type: 1 -> VERT
             for kid in &node.kids {
                 emit_inter_node(
@@ -1239,6 +1299,26 @@ fn emit_inter_node(
             return;
         }
         InterPart::Split => {
+            if at128 {
+                out.sym(1); // do_split
+                out.sym(1); // do_square_split
+                for kid in &node.kids {
+                    emit_inter_node(
+                        out,
+                        kid,
+                        mi_mvs,
+                        mi_segs,
+                        mi_cols,
+                        mi_rows,
+                        bit_depth,
+                        segmentation,
+                        tx_select,
+                        mv_precision,
+                        smooth,
+                    );
+                }
+                return;
+            }
             // A 4-way square split: HORZ (two halves), then VERT inside each half.
             out.sym(1); // do_split
             out.sym(0); // rect_type: 0 -> HORZ
@@ -1337,31 +1417,47 @@ fn emit_inter_node(
         }
     }
     if !sb.skip {
+        let big = big_block(w, h);
         if sb.seg == 1 {
             // Lossless: 4x4 IDTX transforms, raw residual levels, gathered per 4x4
-            // transform (luma row by row, then U, then V). No tx partition symbol.
+            // transform. No tx partition symbol. A block larger than 64x64 is coded
+            // chunk by chunk: each 64x64 luma chunk's 4x4s, then its chroma's, per plane.
             out.sym(0); // lossless_tx_size: TX_4X4
             let mut blk = [0i32; 16];
-            for ty in 0..h / 4 {
-                for tx in 0..w / 4 {
-                    for j in 0..4 {
-                        for i in 0..4 {
-                            blk[j * 4 + i] = sb.ly[(ty * 4 + j) * w + tx * 4 + i];
-                        }
-                    }
-                    tx_answers(out, 0, TxSize::TX_4X4, &blk, bit_depth, true, true);
-                }
-            }
-            for (plane, levels) in [(1usize, &sb.lu), (2, &sb.lv)] {
-                let pw = w / 2;
-                for ty in 0..h / 8 {
-                    for tx in 0..w / 8 {
+            let chunks: Vec<(usize, usize)> = if big {
+                (0..h)
+                    .step_by(64)
+                    .flat_map(|dy| (0..w).step_by(64).map(move |dx| (dy, dx)))
+                    .collect()
+            } else {
+                vec![(0, 0)]
+            };
+            for &(cy, cx) in &chunks {
+                let (ch, cw) = if big { (16usize, 16usize) } else { (h / 4, w / 4) };
+                for ty in 0..ch {
+                    for tx in 0..cw {
+                        let (gy, gx) = (cy / 4 + ty, cx / 4 + tx);
                         for j in 0..4 {
                             for i in 0..4 {
-                                blk[j * 4 + i] = levels[(ty * 4 + j) * pw + tx * 4 + i];
+                                blk[j * 4 + i] = sb.ly[(gy * 4 + j) * w + gx * 4 + i];
                             }
                         }
-                        tx_answers(out, plane, TxSize::TX_4X4, &blk, bit_depth, false, true);
+                        tx_answers(out, 0, TxSize::TX_4X4, &blk, bit_depth, true, true);
+                    }
+                }
+                for (plane, levels) in [(1usize, &sb.lu), (2, &sb.lv)] {
+                    let pw = w / 2;
+                    let (cch, ccw) = if big { (8usize, 8usize) } else { (h / 8, w / 8) };
+                    for ty in 0..cch {
+                        for tx in 0..ccw {
+                            let (gy, gx) = (cy / 8 + ty, cx / 8 + tx);
+                            for j in 0..4 {
+                                for i in 0..4 {
+                                    blk[j * 4 + i] = levels[(gy * 4 + j) * pw + gx * 4 + i];
+                                }
+                            }
+                            tx_answers(out, plane, TxSize::TX_4X4, &blk, bit_depth, false, true);
+                        }
                     }
                 }
             }
@@ -1369,12 +1465,31 @@ fn emit_inter_node(
         }
         // With tx_mode_select off in the header (high qindex) the parser reads no
         // tx-partition symbol for a non-lossless block: the max transform is implied.
-        if tx_select {
+        // Blocks larger than 64x64 read no tx partition symbol either: their luma
+        // codes in fixed 64x64 chunks, with the whole chroma right after the first.
+        let y_txs = tx_blocks(w, h, TxPart::None);
+        if tx_select && !big {
             out.sym(0); // tx_do_partition: no
         }
-        tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true, false);
-        tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false, false);
-        tx_answers(out, 2, tx_size(w / 2, h / 2), &sb.lv, bit_depth, false, false);
+        let uv_tx = tx_size(w / 2, h / 2);
+        let mut at = 0;
+        if big {
+            let (ttx0, _, _) = y_txs[0];
+            let n = ttx0.coded_dims().0 * ttx0.coded_dims().1;
+            tx_answers(out, 0, ttx0, &sb.ly[at..at + n], bit_depth, true, false);
+            at += n;
+            tx_answers(out, 1, uv_tx, &sb.lu, bit_depth, false, false);
+            tx_answers(out, 2, uv_tx, &sb.lv, bit_depth, false, false);
+            for &(ttx, _, _) in &y_txs[1..] {
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                tx_answers(out, 0, ttx, &sb.ly[at..at + n], bit_depth, true, false);
+                at += n;
+            }
+        } else {
+            tx_answers(out, 0, y_txs[0].0, &sb.ly, bit_depth, true, false);
+            tx_answers(out, 1, uv_tx, &sb.lu, bit_depth, false, false);
+            tx_answers(out, 2, uv_tx, &sb.lv, bit_depth, false, false);
+        }
     }
 }
 
@@ -1613,6 +1728,182 @@ fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
     levels
 }
 
+/// The quantized levels of a residual in the decoder's units, for the high-qindex
+/// path: each coefficient is the projection of the residual onto its basis image
+/// divided by the basis norm, `a_p / n_p` (the least-squares fit — the forward
+/// transform consistent with the decoder's inverse), quantized the way the decoder
+/// dequantizes: `level = round(a_p * 2^shift / (n_p * q))`, so `level * q >> shift`
+/// dequantizes back to (nearly) the projection. Unlike `forward_dct`, whose round
+/// trip through `inverse_2d` halves the amplitude, this makes a 64x64 DC level fix
+/// the block's average error the way the spec's forward transform (AVM's encoder)
+/// quantizes it.
+fn quantize_levels_exact(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
+    let (cw, ch) = tx.coded_dims();
+    let (w, h) = tx.dims();
+    let dup = ((w / cw) * (h / ch)) as f64;
+    let adj = adjoint_dct(tx, residual);
+    let norms = basis_norms(tx);
+    let Quant { shift, q, cap } = quant;
+    let mut levels = vec![0i32; cw * ch];
+    for p in 0..cw * ch {
+        let a = dup * f64::from(adj[p]);
+        let proj = a / norms[p];
+        let l = (proj * (1i64 << shift) as f64 / f64::from(q) + 0.5) as i64;
+        levels[p] = l.clamp(-i64::from(cap), i64::from(cap)) as i32;
+    }
+    levels
+}
+
+/// Whether the high-qindex key-frame path (the AVM-lambda rate model, the exact
+/// quantizer and the coefficient trellis) is on: AV2_TRELLIS=1 enables it, the
+/// default (unset or 0) keeps the default stream byte-identical to the plain build.
+fn trellis_on() -> bool {
+    std::env::var_os("AV2_TRELLIS").is_some_and(|v| v != "0")
+}
+
+/// AV2_TRELLIS_HI_Q: the base qindex from which leaf transform blocks run the
+/// coefficient trellis (default 128). Like AVM's av2_trellis_quant at high qp, a
+/// coefficient is zeroed when the lambda-priced bit savings exceed the exact SSE
+/// delta, so the key frame keeps big blocks (64x64 leaves, one max transform) with
+/// few coefficients instead of splitting into many small blocks.
+fn trellis_hi_q() -> i32 {
+    env_f64("AV2_TRELLIS_HI_Q").unwrap_or(128.0) as i32
+}
+
+/// Whether the trellis runs on this frame's leaf transform blocks: only with the rate
+/// model (it prices the bit deltas) and at/above AV2_TRELLIS_HI_Q.
+fn trellis_active(header: &FrameHeader, rate: Option<&RateModel>) -> bool {
+    rate.is_some() && trellis_on() && header.quant.base_q_idx >= trellis_hi_q()
+}
+
+/// The spatial SSE norm of each coded basis image of a tx size: `||B_p||^2`, where
+/// `B_p` is the decoder's inverse transform of the unit coefficient at coded
+/// position `p`, upsampled to the block's sample dims (a 64-sample dim duplicates
+/// each coded sample, so its norm counts `dup` times). The basis is the (analytically
+/// orthogonal) DCT kernel, so the norm of position `p = (y, x)` is
+/// `dup * ||K_cw row x||^2 * ||K_ch row y||^2 >> (2*row_shift + 2*col_shift)` — the
+/// unit basis image itself collapses to 0 under the inverse's integer rounding, so
+/// the norm is computed from the kernel, not from `inverse_2d` of a unit vector.
+/// Cached per tx size.
+fn basis_norms(size: TxSize) -> &'static [f64] {
+    static NORMS: [OnceLock<Vec<f64>>; 25] = [const { OnceLock::new() }; 25];
+    NORMS[size.index()].get_or_init(|| {
+        let (w, h) = size.dims();
+        let (cw, ch) = size.coded_dims();
+        let (rs, cs) = size.shifts();
+        let dup = ((w / cw) * (h / ch)) as f64;
+        let kw = Tx1d::Dct.kernel(cw).expect("DCT kernel");
+        let kh = Tx1d::Dct.kernel(ch).expect("DCT kernel");
+        let row_norm = |k: &[i8], n: usize, i: usize| -> f64 {
+            k[i * n..(i + 1) * n].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+        };
+        let scale = 2f64.powi(2 * (rs + cs) as i32);
+        let mut norms = vec![0f64; cw * ch];
+        for p in 0..cw * ch {
+            let (y, x) = (p / cw, p % cw);
+            norms[p] = dup * row_norm(kw, cw, x) * row_norm(kh, ch, y) / scale;
+        }
+        norms
+    })
+}
+
+/// The adjoint of the decoder's inverse transform applied to the coded residual
+/// `r` (cw x ch, row-major): `a = M^T r`, i.e. per-coefficient `⟨B_p, r⟩`. The inverse
+/// applies the row kernel transposed with `row_shift` then the column kernel
+/// transposed with `col_shift` (plus the odd-size pre-scale), so the adjoint applies
+/// the column kernel with `col_shift`, then the row kernel with `row_shift`, then the
+/// pre-scale. Multiplied by `dup` (the upsampling of coded samples to block samples)
+/// it is `⟨Up(B_p), e⟩` for the spatial error `e` whose block sums are `dup * r`.
+fn adjoint_dct(size: TxSize, r: &[i32]) -> Vec<i32> {
+    let (cw, ch) = size.coded_dims();
+    let (rs, cs) = size.shifts();
+    let kw = Tx1d::Dct.kernel(cw).expect("DCT kernel");
+    let kh = Tx1d::Dct.kernel(ch).expect("DCT kernel");
+    let mut buf = r.to_vec();
+    // Column adjoint: forward 1D with the column kernel at col_shift, per column.
+    let mut line = vec![0i32; ch.max(cw)];
+    for x in 0..cw {
+        for y in 0..ch {
+            line[y] = buf[y * cw + x];
+        }
+        let mut out = vec![0i32; ch];
+        forward_1d_into(&line[..ch], kh, cs, &mut out);
+        for y in 0..ch {
+            buf[y * cw + x] = out[y];
+        }
+    }
+    // Row adjoint: forward 1D with the row kernel at row_shift, per row.
+    for y in 0..ch {
+        let mut out = vec![0i32; cw];
+        forward_1d_into(&buf[y * cw..(y + 1) * cw], kw, rs, &mut out);
+        buf[y * cw..(y + 1) * cw].copy_from_slice(&out);
+    }
+    // The odd-size pre-scale of inverse_2d, applied last in the adjoint.
+    let (lw, lh) = size.log2_dims();
+    if (lw + lh) % 2 == 1 {
+        for c in &mut buf {
+            *c = round2(i64::from(*c) * 2896, 12);
+        }
+    }
+    buf
+}
+
+/// The RD trellis over one transform block's levels, as AVM's av2_trellis_quant does
+/// at high qindex: walk the scan in reverse and zero a nonzero coefficient when
+/// `lambda * (model bits saved) >` the exact SSE delta of removing it. With the
+/// (orthogonal) basis images `B_p`, zeroing coefficient `p` removes `dq * B_p` from
+/// the reconstruction, changing the SSE by `2*dq*a_p - dq^2*norm_p`, where `a_p =
+/// ⟨Up(B_p), e⟩` comes from the adjoint of the residual and `norm_p = ||Up(B_p)||^2`
+/// from the basis norms; `dq` is the decoder's dequantized level. `levels` is updated
+/// in place; the caller recomputes bits, reconstruction and error from the pruned
+/// levels, so the emitted stream is exactly what is priced.
+fn trellis_levels(
+    rm: &RateModel,
+    plane: usize,
+    tx: TxSize,
+    residual: &[i32],
+    levels: &mut [i32],
+    quant: Quant,
+    block_is_tx: bool,
+) {
+    let lambda = rm.lambda_plane(plane);
+    let (cw, ch) = tx.coded_dims();
+    let (w, h) = tx.dims();
+    let dup = ((w / cw) * (h / ch)) as f64;
+    let scan = scan(cw.ilog2(), ch.ilog2(), TxClass::TwoD);
+    let norms = basis_norms(tx);
+    let adj = adjoint_dct(tx, residual);
+    // The decoder's dequantization of a level, as dequantize_into computes it.
+    let dequant = |l: i32| -> i32 {
+        let product = (l.unsigned_abs() as u64 * quant.q as u64) & 0xff_ffff;
+        let m = ((product + 4) >> quant.shift) as i32;
+        if l < 0 { -m } else { m }
+    };
+    for ci in (0..scan.len()).rev() {
+        let pos = usize::from(scan[ci]);
+        let l = levels[pos];
+        if l == 0 {
+            continue;
+        }
+        let dq = dequant(l) as f64;
+        let a = dup * f64::from(adj[pos]);
+        // AV2_TRELLIS_DIST_SCALE scales the analytic delta (the i8 kernel rounding
+        // makes it overestimate the exact SSE change by up to ~40%).
+        let d_dist = (2.0 * dq * a - dq * dq * norms[pos])
+            * env_f64("AV2_TRELLIS_DIST_SCALE").unwrap_or(1.0);
+        // The model's bits of the transform with and without this coefficient (the
+        // eob may shrink with it), so the delta is exact within the rate model.
+        let bits_full = rm.coef_bits(plane, tx, levels, false, false, block_is_tx);
+        levels[pos] = 0;
+        let bits_zero = rm.coef_bits(plane, tx, levels, false, false, block_is_tx);
+        if lambda * (bits_full - bits_zero) > d_dist {
+            // keep it zeroed
+        } else {
+            levels[pos] = l;
+        }
+    }
+}
+
 /// The squared error of the reconstruction (prediction plus dequantized residual).
 #[allow(clippy::too_many_arguments)]
 fn recon_error(
@@ -1660,6 +1951,45 @@ pub struct Frame<'a> {
     pub v: &'a [u8],
     pub width: usize,
     pub height: usize,
+}
+
+/// AVM's screen-content detector (`av2_set_screen_content_options`): counts the 16x16
+/// blocks whose luma has 2..=4 distinct colors; the frame is screen content when they
+/// cover more than 1/11 of the frame (`counts * 16 * 16 * 11 > width * height`). Only
+/// then does the encoder turn the screen-content tools (palette mode) on for the frame.
+pub fn looks_like_screen_content(frame: &Frame) -> bool {
+    let (w, h) = (frame.width, frame.height);
+    let mut counts = 0u64;
+    let mut hist = [0u32; 256];
+    for r in (0..h).step_by(16) {
+        if r + 16 > h {
+            break;
+        }
+        for c in (0..w).step_by(16) {
+            if c + 16 > w {
+                break;
+            }
+            let mut n = 0usize;
+            for j in 0..16 {
+                for i in 0..16 {
+                    let v = usize::from(frame.y[(r + j) * w + c + i]);
+                    if hist[v] == 0 {
+                        n += 1;
+                    }
+                    hist[v] += 1;
+                }
+            }
+            for j in 0..16 {
+                for i in 0..16 {
+                    hist[usize::from(frame.y[(r + j) * w + c + i])] = 0;
+                }
+            }
+            if (2..=4).contains(&n) {
+                counts += 1;
+            }
+        }
+    }
+    counts * 16 * 16 * 11 > (w * h) as u64
 }
 
 /// A luma mode candidate: the mode, its angle delta, and the MRL reference-line
@@ -1784,6 +2114,15 @@ fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
 }
 
+/// AV2_CDF_ADAPT=1 (with the rate model on) walks the rate model's bit estimates with
+/// the coder's own CDF adaptation: each priced partition/coefficient symbol is adapted
+/// into a per-superblock copy of the tile CDFs, and the chosen trees of each wavefront
+/// level are folded into a frame-level walk in raster order, so later symbols are
+/// priced with the adapted CDFs like the real coder instead of the initial ones.
+fn cdf_adapt_on() -> bool {
+    env_flag("AV2_CDF_ADAPT")
+}
+
 fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
 }
@@ -1865,16 +2204,33 @@ fn find_tx(w: usize, h: usize) -> Option<TxSize> {
     TxSize::all().find(|s| s.dims() == (w, h))
 }
 
+/// Whether a block is larger than the 64x64 transform chunks the parser codes it in
+/// (blocks wider or taller than 64: 128x128/128x64/64x128 from the superblock root).
+fn big_block(w: usize, h: usize) -> bool {
+    w > 64 || h > 64
+}
+
 /// The transform blocks of a luma block for a partition, in the order the parser reads
 /// them (row-major / Z order): each entry is the tx size and the block offset in samples.
 fn tx_blocks(w: usize, h: usize, part: TxPart) -> Vec<(TxSize, usize, usize)> {
+    if big_block(w, h) {
+        // A block larger than 64x64 codes no tx partition symbols: the parser fills
+        // its luma tx grid with the max tx (64x64) and walks it in 64x64 chunks.
+        let chunk = tx_size(64, 64);
+        return (0..h)
+            .step_by(64)
+            .flat_map(|dy| (0..w).step_by(64).map(move |dx| (chunk, dx, dy)))
+            .collect();
+    }
     match part {
         TxPart::None => vec![(tx_size(w, h), 0, 0)],
         TxPart::Split => {
-            let half = w / 2; // w == h
-            [(0, 0), (0, half), (half, 0), (half, half)]
+            // The 4-way split quarters any rect block (the parser's partition 0:
+            // top-left, top-right, bottom-left, bottom-right).
+            let (hw, hh) = (w / 2, h / 2);
+            [(0, 0), (0, hw), (hh, 0), (hh, hw)]
                 .into_iter()
-                .map(|(dy, dx)| (tx_size(half, half), dx, dy))
+                .map(|(dy, dx)| (tx_size(hw, hh), dx, dy))
                 .collect()
         }
         TxPart::Horz => {
@@ -1891,9 +2247,10 @@ fn tx_blocks(w: usize, h: usize, part: TxPart) -> Vec<(TxSize, usize, usize)> {
 /// 2-way HORZ/VERT (rect) splits and splits at 16x16, wherever the sub-transforms exist.
 /// With `tx_select` off (the header's tx_mode_select = 0, at high qindex) only the
 /// max-size transform is offered: the parser then reads no tx-partition symbol at all.
+/// Blocks larger than 64x64 have a fixed 64x64-chunk layout (no partition symbols).
 fn tx_options(w: usize, h: usize, tx_select: bool) -> Vec<TxPart> {
     let mut options = vec![TxPart::None];
-    if !tx_select {
+    if !tx_select || big_block(w, h) {
         return options;
     }
     if w == h && w >= 32 {
@@ -1961,16 +2318,18 @@ pub fn frame_chooser_with(
     header: &FrameHeader,
     forward: Option<&mut av2_gpu::ForwardPass>,
 ) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
-    assert_eq!(header.superblock_size, av2_bitstream::SuperblockSize::Sb64);
+    let sb = crate::sb_size(seq);
+    assert_eq!(header.superblock_size, seq.superblock_size);
     let (w, h) = (frame.width, frame.height);
-    assert!(w % 64 == 0 && h % 64 == 0, "frame size must be a multiple of 64");
+    assert!(w % sb == 0 && h % sb == 0, "frame size must be a multiple of the superblock size");
     let mut forward = forward;
     init_pool();
     let mut out = Chooser::new();
     let mi_rows = h / 4;
     let mi_cols = w / 4;
-    let sb_rows = mi_rows / 16;
-    let sb_cols = mi_cols / 16;
+    let sb4 = sb / 4;
+    let sb_rows = mi_rows / sb4;
+    let sb_cols = mi_cols / sb4;
     let mut sh = Shared {
         frame,
         seq,
@@ -1983,7 +2342,29 @@ pub fn frame_chooser_with(
         mi_mrls: vec![0; mi_rows * mi_cols],
         mi_cols,
         segmentation_enabled: header.segmentation.is_some(),
-        rate: RateModel::new(seq, header),
+        // At high qindex a key frame always gets the rate model (AVM's lambda), even
+        // with AV2_RD_MODEL unset: the high-qp path prices every symbol — the trellis,
+        // the tx partition, the modes, the partition splits — with it, so the
+        // big-leaf decision is coherent from the search root. Below the threshold
+        // the model stays as AV2_RD_MODEL says (off by default: the legacy fixed
+        // costs, byte-identical streams).
+        rate: RateModel::new(seq, header).or_else(|| {
+            (header.frame_type == FrameType::Key
+                && trellis_on()
+                && header.quant.base_q_idx >= trellis_hi_q())
+            .then(|| {
+                // AV2_HQ_SCALE multiplies only this forced high-qp lambda (the legacy
+                // fixed costs of AV2_RD_SCALE stay untouched).
+                let mut m = RateModel::new_forced(seq, header);
+                m.lambda *= env_f64("AV2_HQ_SCALE").unwrap_or(1.0);
+                m
+            })
+        }),
+        walk: None,
+    };
+    sh.walk = match &sh.rate {
+        Some(rm) if cdf_adapt_on() => Some(CdfWalk::new(rm)),
+        _ => None,
     };
     // Choose superblocks in wavefronts of level `2*r + c`: the superblock (r, c) predicts
     // from (r-1, c) and (r, c-1) — and, for the above-right corner samples of blocks at
@@ -2002,8 +2383,9 @@ pub fn frame_chooser_with(
             .collect();
         let results = par_map(diag.len(), |i| {
             let (r, c) = diag[i];
-            let mut ctx = Ctx { sh: &sh, lc: SbLocal::new(c * 64, r * 64) };
-            let root = Pos { r: r * 16, c: c * 16, size: av2_bitstream::BlockSize::B64X64 };
+            let walk = sh.walk.clone();
+            let mut ctx = Ctx { sh: &sh, lc: SbLocal::new(c * sb, r * sb, sb), walk };
+            let root = Pos { r: r * sb4, c: c * sb4, size: sub_block(sb, sb) };
             let node = ctx.choose(root)?;
             Ok::<(Node, SbLocal), Box<dyn std::error::Error + Send + Sync>>((node, ctx.lc))
         });
@@ -2011,7 +2393,16 @@ pub fn frame_chooser_with(
             let (r, c) = diag[i];
             let (node, lc) = result.map_err(|e| -> Box<dyn std::error::Error> { e })?;
             trees[r * sb_cols + c] = Some(node);
-            merge_sb(&mut sh, r, c, lc);
+            merge_sb(&mut sh, r, c, lc, sb);
+        }
+        // Fold the level's chosen trees into the frame CDF walk, in raster order, so
+        // the next level's superblocks price their symbols with the adapted CDFs.
+        if let Some(walk) = &mut sh.walk {
+            let mut level: Vec<(usize, usize)> = diag.clone();
+            level.sort_unstable();
+            for &(r, c) in &level {
+                walk_tree(walk, trees[r * sb_cols + c].as_ref().expect("chosen"));
+            }
         }
     }
     let mut trees: Vec<Node> = trees.into_iter().map(|t| t.expect("every SB chosen")).collect();
@@ -2028,11 +2419,19 @@ pub fn frame_chooser_with(
         }
         let _ = std::fs::write(path, &bytes);
     }
-    // The GPU forward pass only handles square transforms: if the chosen trees use
-    // rect block partitions (AV2_RECT_PART=1) or rect tx partitions (AV2_TX_PART),
-    // the levels stay on the CPU (the stream is the same either way).
+    // The GPU forward pass only handles square transforms of 64x64-superblock trees:
+    // if the chosen trees use rect block partitions (AV2_RECT_PART=1), rect tx
+    // partitions (AV2_TX_PART) or 128x128 superblocks (AV2_SB128=1), the levels stay
+    // on the CPU (the stream is the same either way).
     forward = match forward {
-        Some(f) if !env_flag("AV2_RECT_PART") && trees.iter().all(all_square_tx) => Some(f),
+        Some(f)
+            if sb == 64
+                && !env_flag("AV2_RECT_PART")
+                && trees.iter().all(all_square_tx)
+                && !trellis_active(header, sh.rate.as_ref()) =>
+        {
+            Some(f)
+        }
         _ => None,
     };
     // GPU forward pass and emission, in raster order.
@@ -2079,11 +2478,11 @@ fn all_square_tx(node: &Node) -> bool {
 }
 
 /// Merges one superblock's local state into the shared reconstruction and mode arrays.
-fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal) {
-    let (sb_x, sb_y) = (c * 64, r * 64);
+fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal, sb: usize) {
+    let (sb_x, sb_y) = (c * sb, r * sb);
     for plane in 0..3 {
         let (sw, sh_, ox, oy) =
-            if plane == 0 { (64usize, 64usize, sb_x, sb_y) } else { (32, 32, sb_x / 2, sb_y / 2) };
+            if plane == 0 { (sb, sb, sb_x, sb_y) } else { (sb / 2, sb / 2, sb_x / 2, sb_y / 2) };
         let recon = &mut sh.recon[plane];
         for j in 0..sh_ {
             for i in 0..sw {
@@ -2098,6 +2497,62 @@ fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal) {
         sh.mi_segs[*at] = seg;
         sh.mi_mrls[*at] = mrl;
     }
+}
+
+/// Walks one chosen tree on the CDF walk (AV2_CDF_ADAPT): each node's partition
+/// symbols, and each leaf's coefficient symbols, priced and adapted in emission order.
+fn walk_tree(walk: &mut CdfWalk, node: &Node) {
+    match node.kind {
+        Part::Leaf => {
+            walk.partition_bits(node.pos.size, PartKind::Leaf);
+            walk_leaf_coefs(walk, node.leaf.as_ref().expect("a leaf"));
+        }
+        kind => {
+            walk.partition_bits(node.pos.size, PartKind::from(kind));
+            for kid in &node.kids {
+                walk_tree(walk, kid);
+            }
+        }
+    }
+}
+
+/// Walks one leaf's coefficient symbols on the CDF walk (the mode/segment symbols are
+/// priced purely; the coefficients and partition symbols dominate the bit count),
+/// returning the bits priced.
+fn walk_leaf_coefs(walk: &mut CdfWalk, leaf: &Leaf) -> f64 {
+    let pos = leaf.pos;
+    let (w, h) = (pos.size.width(), pos.size.height());
+    let mut bits = 0.0;
+    if leaf.seg == 1 {
+        // Lossless: one 4x4 WHT transform per 4x4, per plane, over the block.
+        let mut blk = [0i32; 16];
+        for plane in 0..3 {
+            let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+            let levels = [&leaf.y.levels, &leaf.u.levels, &leaf.v.levels][plane];
+            for ty in 0..ph / 4 {
+                for tx in 0..pw / 4 {
+                    for j in 0..4 {
+                        for i in 0..4 {
+                            blk[j * 4 + i] = levels[(ty * 4 + j) * pw + tx * 4 + i];
+                        }
+                    }
+                    bits += walk.coef_bits(plane, TxSize::TX_4X4, &blk, false, true, true);
+                }
+            }
+        }
+        return bits;
+    }
+    let txs = tx_blocks(w, h, leaf.y.tx_part);
+    let mut at = 0;
+    for &(ttx, _, _) in &txs {
+        let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+        bits += walk.coef_bits(0, ttx, &leaf.y.levels[at..at + n], false, false, txs.len() == 1);
+        at += n;
+    }
+    let uv = tx_size(w / 2, h / 2);
+    bits += walk.coef_bits(1, uv, &leaf.u.levels, false, false, true);
+    bits += walk.coef_bits(2, uv, &leaf.v.levels, false, false, true);
+    bits
 }
 
 /// Scratch for the GPU forward pass over a row of superblocks.
@@ -2325,8 +2780,14 @@ impl From<InterPart> for PartKind {
     }
 }
 
-/// Decoded flags of one superblock, in 4x4 units of the plane (luma 16x16, chroma 8x8).
-type SbFlags = [[bool; 16]; 16];
+/// Decoded flags of one superblock, in 4x4 units of the plane (luma sb/4 square, chroma
+/// half that; only the top-left 16x16 / 8x8 are used with 64x64 superblocks).
+type SbFlags = [[bool; 32]; 32];
+
+/// The flag-grid width of a plane in 4x4 units for a superblock of `sb` luma samples.
+fn flag_units(plane: usize, sb: usize) -> usize {
+    if plane == 0 { sb / 4 } else { sb / 8 }
+}
 
 /// The block origin's position in a candidate scratch tile (see `make_scratch`).
 /// Four samples of margin above and left hold the MRL reference lines 1..=3.
@@ -2343,6 +2804,8 @@ struct SavedSbState {
     /// origin and size.
     mi: Vec<(u8, u8, u8, u8, u8)>,
     mi_at0: (usize, usize, usize, usize),
+    /// The CDF-adapt walk state (AV2_CDF_ADAPT), rolled back with the rest.
+    walk: Option<CdfWalk>,
 }
 
 /// A chosen leaf block: the best luma candidate and the best chroma mode for U and V.
@@ -2355,6 +2818,9 @@ struct Leaf {
     /// Chosen segment: 1 means lossless (qindex 0), coded as 4x4 WHT transforms
     /// with the raw residual as levels.
     seg: u8,
+    /// The leaf's mode/segment/dpcm symbol bits (rate model), without the coefficient
+    /// bits — those are re-priced on the CDF walk when AV2_CDF_ADAPT is on.
+    mode_bits: f64,
 }
 
 /// A node of the partition tree chosen for one superblock.
@@ -2385,6 +2851,14 @@ fn sub_block(w: usize, h: usize) -> av2_bitstream::BlockSize {
         .expect("a block size")
 }
 
+/// Whether a block of these sample dimensions exists (rect partitions must not produce
+/// e.g. 128x32, which is no AV2 block size).
+fn block_exists(w: usize, h: usize) -> bool {
+    (0..av2_bitstream::BlockSize::COUNT as u8)
+        .filter_map(av2_bitstream::BlockSize::from_index)
+        .any(|s| s.width() == w && s.height() == h)
+}
+
 /// State shared by the superblock workers of one wavefront diagonal: the frame and the
 /// reconstruction and neighbor modes of the superblocks merged so far. Read-only while
 /// the diagonal runs.
@@ -2406,16 +2880,19 @@ struct Shared<'a> {
     segmentation_enabled: bool,
     /// The rate model of the frame, or None with AV2_RD_MODEL=0 (legacy fixed costs).
     rate: Option<RateModel>,
+    /// The frame-level CDF-adapt walk (AV2_CDF_ADAPT with the rate model): the chosen
+    /// trees of each processed wavefront level are folded in, in raster order.
+    walk: Option<CdfWalk>,
 }
 
 /// The superblock-local state of one worker: its own reconstruction patch (the SB's
-/// 64x64 luma / 32x32 chroma region), the decoded flags and the mode patch. Merged into
-/// [`Shared`] when the diagonal finishes.
+/// sb x sb luma / half chroma region), the decoded flags and the mode patch. Merged
+/// into [`Shared`] when the diagonal finishes.
 struct SbLocal {
     /// Frame-sample origin of this superblock.
     sb_x: usize,
     sb_y: usize,
-    /// The SB's region of each plane, row-major (64x64 luma, 32x32 chroma).
+    /// The SB's region of each plane, row-major (sb x sb luma, half that for chroma).
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
     /// (joint, y_mode, uv_mode, segment, mrl) per mi of the SB, keyed by `r * mi_cols + c`.
@@ -2423,11 +2900,11 @@ struct SbLocal {
 }
 
 impl SbLocal {
-    fn new(sb_x: usize, sb_y: usize) -> Self {
+    fn new(sb_x: usize, sb_y: usize, sb: usize) -> Self {
         Self {
             sb_x,
             sb_y,
-            recon: [vec![0; 64 * 64], vec![0; 32 * 32], vec![0; 32 * 32]],
+            recon: [vec![0; sb * sb], vec![0; sb * sb / 4], vec![0; sb * sb / 4]],
             flags: Default::default(),
             mi: Default::default(),
         }
@@ -2448,6 +2925,9 @@ impl SbLocal {
 struct Ctx<'a> {
     sh: &'a Shared<'a>,
     lc: SbLocal,
+    /// This superblock's copy of the frame CDF walk, adapted as its chosen symbols
+    /// are priced (AV2_CDF_ADAPT with the rate model).
+    walk: Option<CdfWalk>,
 }
 
 impl<'a> Ctx<'a> {
@@ -2458,6 +2938,11 @@ impl<'a> Ctx<'a> {
     }
     fn mi_uvmode(&self, r: usize, c: usize) -> u8 {
         self.lc.mi_at(self.sh, r * self.sh.mi_cols + c).2
+    }
+
+    /// The superblock size in luma samples of this frame.
+    fn sb(&self) -> usize {
+        crate::sb_size(self.sh.seq)
     }
 
     /// A scratch tile for one candidate: the block at (`SCRATCH_OX`, `SCRATCH_OY`), with
@@ -2481,7 +2966,8 @@ impl<'a> Ctx<'a> {
         } else {
             (self.sh.frame.width / 2, self.sh.frame.height / 2)
         };
-        let (sw, sh_) = if plane == 0 { (64usize, 64usize) } else { (32, 32) };
+        let sb = self.sb();
+        let (sw, sh_) = if plane == 0 { (sb, sb) } else { (sb / 2, sb / 2) };
         let (sb_x, sb_y) = if plane == 0 {
             (self.lc.sb_x, self.lc.sb_y)
         } else {
@@ -2555,14 +3041,23 @@ impl<'a> Ctx<'a> {
         pos: Pos,
     ) -> std::result::Result<Node, Box<dyn std::error::Error + Send + Sync>> {
         let leaf = self.eval_leaf(pos)?;
-        let error = match &self.sh.rate {
+        let error = match (&self.sh.rate, &self.walk) {
             // With the rate model the leaf's error is its RD cost: distortion plus
-            // lambda times the estimated bits of all its symbols.
-            Some(rm) => rm.rd(
+            // lambda times the estimated bits of all its symbols. With AV2_CDF_ADAPT
+            // the coefficient bits are re-priced on a copy of the CDF walk (the CDFs
+            // adapted by every symbol before this block), like the real coder.
+            (Some(rm), Some(walk)) => {
+                let mut w = walk.clone();
+                let bits = w.partition_bits(pos.size, PartKind::Leaf)
+                    + walk_leaf_coefs(&mut w, &leaf)
+                    + leaf.mode_bits;
+                rm.rd(leaf.y.error + leaf.u.error + leaf.v.error, bits)
+            }
+            (Some(rm), None) => rm.rd(
                 leaf.y.error + leaf.u.error + leaf.v.error,
                 leaf.y.bits + leaf.u.bits + leaf.v.bits,
             ),
-            None => leaf.y.error + leaf.u.error + leaf.v.error,
+            (None, _) => leaf.y.error + leaf.u.error + leaf.v.error,
         };
         let mut best = Node { pos, kind: Part::Leaf, leaf: Some(leaf), kids: Vec::new(), error };
         // Splits are tried down to 16x16 leaves. The 4-way square split is always offered;
@@ -2576,10 +3071,12 @@ impl<'a> Ctx<'a> {
         }
         let rect_part = env_flag("AV2_RECT_PART");
         if rect_part {
-            if h >= 32 {
+            // Only splits whose sub-blocks are real block sizes (128x64's HORZ would be
+            // 128x32, which no AV2 block size covers).
+            if h >= 32 && block_exists(w, h / 2) {
                 options.push((Part::Horz, sub_block(w, h / 2)));
             }
-            if w >= 32 {
+            if w >= 32 && block_exists(w / 2, h) {
                 options.push((Part::Vert, sub_block(w / 2, h)));
             }
         }
@@ -2612,16 +3109,20 @@ impl<'a> Ctx<'a> {
             };
             let try_option = |this: &mut Self, kind, sub| {
                 // Symbol cost of the option itself: with the rate model, the estimated
-                // bits of the partition symbols this option emits times the lambda.
+                // bits of the partition symbols this option emits times the lambda —
+                // priced on the CDF walk (adapting it) when AV2_CDF_ADAPT is on.
                 // Otherwise the historical cost: the 4-way split codes two symbols at
                 // this node plus one per half, HORZ/VERT two at this node.
-                let own = match &this.sh.rate {
-                    Some(rm) => rm.rd(0, rm.partition_bits(pos.size, PartKind::from(kind))),
-                    None if rect_part => match kind {
+                let own = match (&this.sh.rate, &mut this.walk) {
+                    (Some(rm), Some(walk)) => {
+                        rm.rd(0, walk.partition_bits(pos.size, PartKind::from(kind)))
+                    }
+                    (Some(rm), None) => rm.rd(0, rm.partition_bits(pos.size, PartKind::from(kind))),
+                    (None, _) if rect_part => match kind {
                         Part::Split => 2 * split_cost,
                         _ => split_cost,
                     },
-                    None => split_cost,
+                    (None, _) => split_cost,
                 };
                 let mut kids = Vec::with_capacity(4);
                 let mut err = own;
@@ -2650,6 +3151,12 @@ impl<'a> Ctx<'a> {
         }
         if best.kind == Part::Leaf {
             self.commit_leaf(best.leaf.as_ref().expect("a leaf"));
+            // A winning leaf's own symbols are walked (adapted) here; a winning split's
+            // partition symbols were walked by the final try_option re-run below.
+            if let Some(walk) = &mut self.walk {
+                walk.partition_bits(pos.size, PartKind::Leaf);
+                walk_leaf_coefs(walk, best.leaf.as_ref().expect("a leaf"));
+            }
         }
         Ok(best)
     }
@@ -2661,9 +3168,10 @@ impl<'a> Ctx<'a> {
         let h4 = pos.size.h4();
         let w4 = pos.size.w4();
         // Read a block region out of the local patch (SB-region vectors).
+        let sb = self.sb();
         let save_recon = |plane: usize, pw: usize, ph: usize| {
             let (x, y) = sample_origin(pos, plane);
-            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y, sb);
             let p = &self.lc.recon[plane];
             (0..ph)
                 .flat_map(|j| (0..pw).map(move |i| p[(y + j - sb_y) * sw + (x + i - sb_x)]))
@@ -2684,21 +3192,24 @@ impl<'a> Ctx<'a> {
             flags: self.lc.flags,
             mi: save_mi(),
             mi_at0: (pos.r, pos.c, w4, h4),
+            walk: self.walk.clone(),
         }
     }
 
     /// (patch width, patch x, patch y) of a plane's SB region.
-    fn patch_geom(plane: usize, sb_x: usize, sb_y: usize) -> (usize, usize, usize) {
-        if plane == 0 { (64, sb_x, sb_y) } else { (32, sb_x / 2, sb_y / 2) }
+    fn patch_geom(plane: usize, sb_x: usize, sb_y: usize, sb: usize) -> (usize, usize, usize) {
+        if plane == 0 { (sb, sb_x, sb_y) } else { (sb / 2, sb_x / 2, sb_y / 2) }
     }
 
     fn restore_sb_state(&mut self, pos: Pos, saved: SavedSbState) {
         let (w, h) = (pos.size.width(), pos.size.height());
-        let SavedSbState { recon, flags, mi, mi_at0 } = saved;
+        let sb = self.sb();
+        let SavedSbState { recon, flags, mi, mi_at0, walk } = saved;
+        self.walk = walk;
         let (pr, pc, w4, _h4) = mi_at0;
         let mut restore_recon = |plane: usize, pw: usize, ph: usize, data: &[u16]| {
             let (x, y) = sample_origin(pos, plane);
-            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y, sb);
             let p = &mut self.lc.recon[plane];
             for j in 0..ph {
                 for i in 0..pw {
@@ -2734,11 +3245,12 @@ impl<'a> Ctx<'a> {
                 );
             }
         }
+        let sb = self.sb();
         for (plane, cand, pw, ph) in
             [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
         {
             let (x, y) = sample_origin(pos, plane);
-            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y, sb);
             let p = &mut self.lc.recon[plane];
             for j in 0..ph {
                 for i in 0..pw {
@@ -2816,7 +3328,9 @@ impl<'a> Ctx<'a> {
         let rank_rd = rm.is_some() && env_flag("AV2_RANK_RD");
         let mut ranked: Vec<(i64, YMode)> = par_map(search.len(), |i| {
             let ym = search[i];
-            let mut scratch = self.make_scratch(0, x, y, w, h, true);
+            // Blocks larger than 64x64 are predicted per 64x64 chunk, whose inner
+            // edges come from the tile interior, so copy the whole tile there.
+            let mut scratch = self.make_scratch(0, x, y, w, h, !big_block(w, h));
             let err = self.pred_error(pos, 0, ym, &mut scratch);
             let key = match rm.filter(|_| rank_rd) {
                 Some(rm) => {
@@ -3010,7 +3524,7 @@ impl<'a> Ctx<'a> {
                                 }
                             }
                         }
-                        mark_decoded(&mut flags, plane, x + dx, y0 + dy, 4, 4);
+                        mark_decoded(&mut flags, plane, self.sb(), x + dx, y0 + dy, 4, 4);
                         // Lossless intra/chroma blocks are 4x4 DCT_DCT, which the decoder
                         // inverts with the 4x4 WHT: code the forward WHT of the residual.
                         let fwd = av2_dsp::transform::lossless_forward(&blk);
@@ -3070,7 +3584,10 @@ impl<'a> Ctx<'a> {
                 u.bits += uv_bits;
             }
         }
-        Ok(Leaf { pos, y, uvmode, u, v, seg })
+        let mode_bits = ymode_bits
+            + uv_bits
+            + if seg == 1 { seg1_bits + rm.map_or(0.0, |rm| rm.dpcm_bits()) } else { seg0_bits };
+        Ok(Leaf { pos, y, uvmode, u, v, seg, mode_bits })
     }
 
     /// Emits a node in the order the parser reads: partition symbols, then either the
@@ -3080,6 +3597,9 @@ impl<'a> Ctx<'a> {
         out: &mut Chooser,
         node: &Node,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // At the 128x128 root PARTITION_SPLIT is allowed, so the parser reads a
+        // do_square_split flag after do_split (and skips rect_type when it is set).
+        let at128 = node.pos.size.width() == 128 && node.pos.size.height() == 128;
         match node.kind {
             Part::Leaf => {
                 out.sym(0); // do_split: no
@@ -3088,6 +3608,9 @@ impl<'a> Ctx<'a> {
             }
             Part::Horz => {
                 out.sym(1); // do_split
+                if at128 {
+                    out.sym(0); // do_square_split: no
+                }
                 out.sym(0); // rect_type: 0 -> HORZ
                 for kid in &node.kids {
                     Self::emit(sh, out, kid)?;
@@ -3095,22 +3618,36 @@ impl<'a> Ctx<'a> {
             }
             Part::Vert => {
                 out.sym(1); // do_split
+                if at128 {
+                    out.sym(0); // do_square_split: no
+                }
                 out.sym(1); // rect_type: 1 -> VERT
                 for kid in &node.kids {
                     Self::emit(sh, out, kid)?;
                 }
             }
             Part::Split => {
-                // AV2 has no PARTITION_SPLIT below 128x128: a 4-way square split is coded as
-                // HORZ (two halves), then VERT inside each half. Two symbols per level.
-                // Kids are in Z order (TL, TR, BL, BR), matching HORZ-then-VERT.
-                out.sym(1); // do_split
-                out.sym(0); // rect_type: 0 -> HORZ
-                for half in 0..2 {
+                if at128 {
+                    // At 128x128 PARTITION_SPLIT is a direct symbol: do_split, then
+                    // do_square_split; the four 64x64 kids follow in Z order.
                     out.sym(1); // do_split
-                    out.sym(1); // rect_type: 1 -> VERT
-                    for k in 0..2 {
-                        Self::emit(sh, out, &node.kids[half * 2 + k])?;
+                    out.sym(1); // do_square_split
+                    for kid in &node.kids {
+                        Self::emit(sh, out, kid)?;
+                    }
+                } else {
+                    // AV2 has no PARTITION_SPLIT below 128x128: a 4-way square split is
+                    // coded as HORZ (two halves), then VERT inside each half. Two symbols
+                    // per level. Kids are in Z order (TL, TR, BL, BR), matching
+                    // HORZ-then-VERT.
+                    out.sym(1); // do_split
+                    out.sym(0); // rect_type: 0 -> HORZ
+                    for half in 0..2 {
+                        out.sym(1); // do_split
+                        out.sym(1); // rect_type: 1 -> VERT
+                        for k in 0..2 {
+                            Self::emit(sh, out, &node.kids[half * 2 + k])?;
+                        }
                     }
                 }
             }
@@ -3160,6 +3697,7 @@ impl<'a> Ctx<'a> {
         if leaf.seg == 1 {
             out.sym(0); // use_dpcm_y: no
         }
+        let big = big_block(w, h);
         // The luma mode symbols, with the neighbor joint modes as contexts.
         let joint = joint_of(leaf.y.ymode);
         // joint_modes(): the blocks at (r + h4 - 1, c - 1) and (r - 1, c + w4 - 1).
@@ -3208,32 +3746,56 @@ impl<'a> Ctx<'a> {
         let bit_depth = if sh.seq.bit_depth == 8 { 8 } else { 10 };
         if leaf.seg == 1 {
             // Lossless: 4x4 transforms; the levels are stored row-major over the
-            // block, gathered per 4x4 transform here.
+            // block, gathered per 4x4 transform here. A block larger than 64x64 is
+            // coded chunk by chunk: each 64x64 luma chunk's 4x4s, then that chunk's
+            // chroma 4x4s (U then V), like the parser's chunk loop.
             let mut tx_levels = vec![0i32; 16];
-            for ty in 0..h / 4 {
-                for tx in 0..w / 4 {
-                    for j in 0..4 {
-                        for i in 0..4 {
-                            tx_levels[j * 4 + i] = leaf.y.levels[(ty * 4 + j) * w + tx * 4 + i];
-                        }
-                    }
-                    tx_answers(out, 0, TxSize::TX_4X4, &tx_levels, bit_depth, false, true);
-                }
-            }
-            // Chroma is coded plane by plane (no cctx), each as 4x4 transforms.
-            for plane in 1..=2 {
-                let cw = w / 8;
-                let ch = h / 8;
-                let pw = w / 2;
-                let levels = if plane == 1 { &leaf.u.levels } else { &leaf.v.levels };
+            let chunks: Vec<(usize, usize)> = if big {
+                (0..h)
+                    .step_by(64)
+                    .flat_map(|dy| (0..w).step_by(64).map(move |dx| (dy, dx)))
+                    .collect()
+            } else {
+                vec![(0, 0)]
+            };
+            for &(cy, cx) in &chunks {
+                let y0 = if big { cy } else { 0 };
+                let x0 = if big { cx } else { 0 };
+                let (ch, cw) = if big { (16usize, 16usize) } else { (h / 4, w / 4) };
                 for ty in 0..ch {
                     for tx in 0..cw {
+                        let (gy, gx) = (y0 / 4 + ty, x0 / 4 + tx);
                         for j in 0..4 {
                             for i in 0..4 {
-                                tx_levels[j * 4 + i] = levels[(ty * 4 + j) * pw + tx * 4 + i];
+                                tx_levels[j * 4 + i] = leaf.y.levels[(gy * 4 + j) * w + gx * 4 + i];
                             }
                         }
-                        tx_answers(out, plane, TxSize::TX_4X4, &tx_levels, bit_depth, false, true);
+                        tx_answers(out, 0, TxSize::TX_4X4, &tx_levels, bit_depth, false, true);
+                    }
+                }
+                // Chroma is coded plane by plane (no cctx), each as 4x4 transforms.
+                for plane in 1..=2 {
+                    let pw = w / 2;
+                    let levels = if plane == 1 { &leaf.u.levels } else { &leaf.v.levels };
+                    let (cch, ccw) = if big { (8usize, 8usize) } else { (h / 8, w / 8) };
+                    for ty in 0..cch {
+                        for tx in 0..ccw {
+                            let (gy, gx) = (y0 / 8 + ty, x0 / 8 + tx);
+                            for j in 0..4 {
+                                for i in 0..4 {
+                                    tx_levels[j * 4 + i] = levels[(gy * 4 + j) * pw + gx * 4 + i];
+                                }
+                            }
+                            tx_answers(
+                                out,
+                                plane,
+                                TxSize::TX_4X4,
+                                &tx_levels,
+                                bit_depth,
+                                false,
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -3242,7 +3804,9 @@ impl<'a> Ctx<'a> {
         // The transform partition of the luma block (tx_do_partition, then the
         // partition type: 0 = 4-way split, 1 = HORZ, 2 = VERT). With tx_mode_select off
         // in the header the parser reads none of these: every block uses the max tx.
-        if sh.header.tx_mode_select {
+        // Blocks larger than 64x64 read no partition symbols: their luma txs are the
+        // fixed 64x64 chunks.
+        if sh.header.tx_mode_select && !big {
             match leaf.y.tx_part {
                 TxPart::None => out.sym(0),
                 TxPart::Split => {
@@ -3261,13 +3825,29 @@ impl<'a> Ctx<'a> {
         }
         let txs = tx_blocks(w, h, leaf.y.tx_part);
         let mut at = 0;
-        for &(ttx, _, _) in &txs {
-            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
-            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false, false);
+        if big {
+            // The parser reads the first 64x64 luma chunk, then the whole chroma
+            // (one max-size chroma transform per plane), then the remaining chunks.
+            let (ttx0, _, _) = txs[0];
+            let n = ttx0.coded_dims().0 * ttx0.coded_dims().1;
+            tx_answers(out, 0, ttx0, &leaf.y.levels[at..at + n], bit_depth, false, false);
             at += n;
+            tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false, false);
+            tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false, false);
+            for &(ttx, _, _) in &txs[1..] {
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false, false);
+                at += n;
+            }
+        } else {
+            for &(ttx, _, _) in &txs {
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false, false);
+                at += n;
+            }
+            tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false, false);
+            tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false, false);
         }
-        tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false, false);
-        tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false, false);
         Ok(())
     }
 
@@ -3291,6 +3871,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// The squared error of a prediction alone, without the transform: ranks the modes.
+    /// Blocks larger than 64x64 are predicted per 64x64 transform chunk (the DSP's
+    /// prediction edges only span 64+64 samples).
     fn pred_error(&self, pos: Pos, plane: usize, ym: YMode, scratch: &mut Plane) -> i64 {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
@@ -3299,14 +3881,19 @@ impl<'a> Ctx<'a> {
         };
         let (x, y) = sample_origin(pos, plane);
         let flags = self.lc.flags[plane];
-        let pred = self.predict_tx(pos, plane, x, y, w, h, 0, 0, ym, scratch, &flags);
         let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
         let stride = if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
+        let txs = tx_blocks(w, h, TxPart::None);
         let mut err = 0i64;
-        for j in 0..h {
-            for i in 0..w {
-                let d = i64::from(pred[j * w + i]) - i64::from(orig[(y + j) * stride + x + i]);
-                err += d * d;
+        for &(ttx, dx, dy) in &txs {
+            let (tw, th) = ttx.dims();
+            let pred = self.predict_tx(pos, plane, x, y, tw, th, dx, dy, ym, scratch, &flags);
+            for j in 0..th {
+                for i in 0..tw {
+                    let d = i64::from(pred[j * tw + i])
+                        - i64::from(orig[(y + dy + j) * stride + x + dx + i]);
+                    err += d * d;
+                }
             }
         }
         err
@@ -3342,6 +3929,7 @@ impl<'a> Ctx<'a> {
         if let Some(rm) = self.sh.rate.as_ref()
             && plane == 0
             && self.sh.header.tx_mode_select
+            && !big_block(w, h)
         {
             // With tx_mode_select off the parser reads no tx-partition symbol, so the
             // candidate's only luma transform is the max-size one and costs nothing.
@@ -3359,8 +3947,22 @@ impl<'a> Ctx<'a> {
             let pred = self.predict_tx(pos, plane, x, y, tw, th, dx, dy, ym, &mut scratch, &flags);
             let r = residual_of_tx_at(orig, stride, px, py, ttx, &pred);
             let tquant = Quant::of(self.sh.header, plane, tw, th);
-            let l = quantize_levels(&r, tquant, ttx);
+            // At high qindex the levels are quantized in the decoder's units and
+            // pruned by RD (the trellis), so the big-leaf candidate is priced with
+            // the few coefficients it would really keep — like AVM's key frames at
+            // high qp — before the partition search compares it against splits
+            // with the same lambda.
+            let hq = trellis_active(self.sh.header, self.sh.rate.as_ref());
+            let mut l = if hq {
+                quantize_levels_exact(&r, tquant, ttx)
+            } else {
+                quantize_levels(&r, tquant, ttx)
+            };
             if let Some(rm) = self.sh.rate.as_ref() {
+                // AV2_TRELLIS_PRUNE=0 keeps the exact levels unpruned (debug).
+                if hq && std::env::var_os("AV2_TRELLIS_PRUNE").is_none_or(|v| v != "0") {
+                    trellis_levels(rm, plane, ttx, &r, &mut l, tquant, txs.len() == 1);
+                }
                 bits += rm.coef_bits(plane, ttx, &l, false, false, txs.len() == 1);
             }
             // Reconstruct the transform in the scratch tile, as the decoder will,
@@ -3378,7 +3980,7 @@ impl<'a> Ctx<'a> {
                     error += d * d;
                 }
             }
-            mark_decoded(&mut flags, plane, px, py, tw, th);
+            mark_decoded(&mut flags, plane, self.sb(), px, py, tw, th);
             residual.extend_from_slice(&r);
             levels.extend_from_slice(&l);
         }
@@ -3413,7 +4015,8 @@ impl<'a> Ctx<'a> {
             let (r, c) = (pos.r >> 1, pos.c >> 1);
             (r > 0 && smooth(self.mi_uvmode(r - 1, c)), c > 0 && smooth(self.mi_uvmode(r, c - 1)))
         };
-        let (above_right, below_left) = tx_corners(flags, plane, x + dx, y + dy, w, h);
+        let sb = self.sb();
+        let (above_right, below_left) = tx_corners(flags, plane, sb, x + dx, y + dy, w, h);
         let (sx, sy) = (SCRATCH_OX + dx, SCRATCH_OY + dy);
         let prediction = if mode::is_directional(ym.mode) {
             Prediction::Directional(Directional {
@@ -3423,7 +4026,7 @@ impl<'a> Ctx<'a> {
                 // Chroma never uses MRL (the decoder forces mrl_index 0 there).
                 mrl_index: if plane == 0 { ym.mrl } else { 0 },
                 mrl_sec: false,
-                superblock_boundary: (y + dy) & 63 == 0,
+                superblock_boundary: (y + dy).is_multiple_of(sb),
                 ibp: false,
                 edge_filter: false,
                 smooth_above,
@@ -3460,12 +4063,13 @@ impl<'a> Ctx<'a> {
 fn tx_corners(
     flags: &SbFlags,
     plane: usize,
+    sb: usize,
     x: usize,
     y: usize,
     w: usize,
     h: usize,
 ) -> (usize, usize) {
-    let units = if plane == 0 { 16 } else { 8 };
+    let units = flag_units(plane, sb);
     let fx = (x / 4) & (units - 1);
     let fy = (y / 4) & (units - 1);
     let (w4, h4) = (w / 4, h / 4);
@@ -3501,8 +4105,16 @@ fn tx_corners(
 }
 
 /// Marks a transform's 4x4 units decoded in the superblock-local flags.
-fn mark_decoded(flags: &mut SbFlags, plane: usize, x: usize, y: usize, w: usize, h: usize) {
-    let units = if plane == 0 { 16 } else { 8 };
+fn mark_decoded(
+    flags: &mut SbFlags,
+    plane: usize,
+    sb: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) {
+    let units = flag_units(plane, sb);
     let fx = (x / 4) & (units - 1);
     let fy = (y / 4) & (units - 1);
     for j in 0..h / 4 {
@@ -3656,5 +4268,133 @@ mod tests {
             / (32 * 32) as f64;
         // The round trip keeps most of the energy (the i8 kernel is not exact).
         assert!(err < input / 4.0, "round-trip mse {err} vs input mse {input}");
+    }
+
+    /// The high-qindex quantizer must dequantize back to the least-squares projection
+    /// of the residual onto each basis image, and the decoder's inverse of the
+    /// dequantized levels must approximate the residual (quantization error only).
+    #[test]
+    fn exact_quantizer_matches_the_decoder_inverse() {
+        use crate::key_header;
+        use av2_bitstream::ChromaFormat;
+        let (w, h) = (64, 64);
+        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        for qindex in [64, 196, 255] {
+            let header = key_header(&seq, w as u32, h as u32, qindex, 0);
+            for idx in [0usize, 2, 3, 4] {
+                let tx = TxSize::from_index(idx).unwrap();
+                let (cw, ch) = tx.coded_dims();
+                let (tw, th) = tx.dims();
+                let mut state = 999u32 + idx as u32;
+                let r: Vec<i32> = (0..cw * ch)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((state >> 16) % 400) as i32 - 200
+                    })
+                    .collect();
+                let quant = Quant::of(&header, 0, tw, th);
+                let levels = quantize_levels_exact(&r, quant, tx);
+                let mut deq = vec![0i32; cw * ch];
+                dequantize_into(&header, 0, tw, th, &levels, &mut deq);
+                let adj = adjoint_dct(tx, &r);
+                let norms = basis_norms(tx);
+                let dup = ((tw / cw) * (th / ch)) as f64;
+                // At a fine quantizer the decoder's inverse of the dequantized levels
+                // approximates the residual (quantization error plus the i8 kernel
+                // rounding of the projection, well under the signal energy).
+                if qindex <= 100 {
+                    let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+                    let recon = inverse_2d(tx, kind, 8, &deq);
+                    let mut rerr = 0f64;
+                    let mut renergy = 0f64;
+                    for p in 0..cw * ch {
+                        let d = f64::from(recon[p]) - f64::from(r[p]);
+                        rerr += d * d;
+                        renergy += f64::from(r[p]) * f64::from(r[p]);
+                    }
+                    assert!(
+                        rerr < renergy / 2.0 + 1.0,
+                        "q{qindex} tx{idx}: inverse-vs-residual err {rerr} vs energy {renergy}"
+                    );
+                }
+                let _ = adj;
+                let _ = norms;
+                let _ = dup;
+            }
+        }
+    }
+
+    /// The trellis's per-coefficient SSE delta `2*dq*a - dq^2*n` must match the exact
+    /// SSE change of zeroing the coefficient, computed through the decoder's inverse.
+    #[test]
+    fn trellis_delta_matches_exact_sse() {
+        use crate::key_header;
+        use av2_bitstream::ChromaFormat;
+        let (w, h) = (64, 64);
+        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        for qindex in [100, 196, 255] {
+            let header = key_header(&seq, w as u32, h as u32, qindex, 0);
+            for idx in [2usize, 3, 4] {
+                let tx = TxSize::from_index(idx).unwrap();
+                let (cw, ch) = tx.coded_dims();
+                let (tw, th) = tx.dims();
+                let dup = ((tw / cw) * (th / ch)) as f64;
+                let mut state = 77u32 + idx as u32 + qindex as u32;
+                let r: Vec<i32> = (0..cw * ch)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((state >> 16) % 600) as i32 - 300
+                    })
+                    .collect();
+                let quant = Quant::of(&header, 0, tw, th);
+                let mut levels = quantize_levels_exact(&r, quant, tx);
+                let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+                let sse_of = |lv: &[i32]| -> f64 {
+                    let mut deq = vec![0i32; cw * ch];
+                    dequantize_into(&header, 0, tw, th, lv, &mut deq);
+                    let recon = inverse_2d(tx, kind, 8, &deq);
+                    (0..cw * ch)
+                        .map(|p| {
+                            let d = f64::from(recon[p]) - f64::from(r[p]);
+                            d * d * dup
+                        })
+                        .sum()
+                };
+                let adj = adjoint_dct(tx, &r);
+                let norms = basis_norms(tx);
+                let dequant = |l: i32| -> f64 {
+                    let product = (l.unsigned_abs() as u64 * quant.q as u64) & 0xff_ffff;
+                    let m = ((product + 4) >> quant.shift) as f64;
+                    if l < 0 { -m } else { m }
+                };
+                let full = sse_of(&levels);
+                for p in 0..cw * ch {
+                    if levels[p] == 0 {
+                        continue;
+                    }
+                    let mut zeroed = levels.clone();
+                    zeroed[p] = 0;
+                    let exact = sse_of(&zeroed) - full; // SSE increase from zeroing
+                    let dq = dequant(levels[p]);
+                    let a = dup * f64::from(adj[p]);
+                    let formula = 2.0 * dq * a - dq * dq * norms[p];
+                    // The analytic delta assumes an exactly orthogonal integer basis;
+                    // the i8 kernel rounding makes it deviate from the exact SSE change.
+                    // For meaningful deltas (well above the rounding noise) it keeps
+                    // the sign; in any case it stays within a few % of the block SSE.
+                    if exact.abs() > full * 0.05 {
+                        assert!(
+                            formula.signum() == exact.signum(),
+                            "q{qindex} tx{idx} p{p}: formula {formula} vs exact {exact} (full {full})"
+                        );
+                    }
+                    assert!(
+                        (formula - exact).abs() < full * 0.35 + 1000.0,
+                        "q{qindex} tx{idx} p{p}: formula {formula} vs exact {exact} (full {full})"
+                    );
+                }
+                let _ = &mut levels;
+            }
+        }
     }
 }

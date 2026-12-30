@@ -621,7 +621,16 @@ impl FrameHeader {
         w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
         // The rest of the inter header is derived or disabled in this sequence: no
         // explicit ref map, no size override, no BRU, no ref frame MVs, no OPFL.
-        // screen_content_params(): no screen content tools; intrabc_params(): off.
+        // screen_content_params(): the flag is only in the bitstream when the sequence
+        // header leaves the choice to the frame (SELECT); this encoder keeps it off for
+        // inter frames, so no force_integer_mv bit follows.
+        if seq.force_screen_content_tools == SELECT {
+            w.flag(self.allow_screen_content_tools);
+        }
+        if self.allow_screen_content_tools && seq.force_integer_mv == SELECT {
+            w.flag(self.force_integer_mv);
+        }
+        // intrabc_params(): off.
         w.flag(false);
         // No force_integer_mv: the mv_precision flags, then the interpolation filter.
         // The parser reads the second MV flag only when the first is false.
