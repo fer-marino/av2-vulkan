@@ -194,7 +194,7 @@ struct Passes {
 
 /// How many frames can have a plan on the device at the same time. While it works for one, the host
 /// brings it the pictures of the next one and reads the results of the last one.
-const PLANS: usize = 2;
+const PLANS: usize = 3;
 
 /// The same for the choice of the filters
 const FILTERS: usize = 2;

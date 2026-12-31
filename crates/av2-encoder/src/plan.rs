@@ -22,6 +22,10 @@ const DIVIDED_BITS: f32 = 160.0;
 const DIVISIONS: usize = 2;
 /// Kinds of motion whose costs exceed the least by up to this part of it are tried.
 const KIND_MARGIN: f32 = 0.2;
+/// The same for fast encoding, which trusts the estimates more
+const FAST_KIND_MARGIN: f32 = 0.05;
+/// No warps are looked for if the error that motion leaves is worth fewer bits than this.
+const WARP_BITS: f32 = 30.0;
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
@@ -373,12 +377,13 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     numbers.divided_bits = DIVIDED_BITS;
+    numbers.warp_bits = WARP_BITS;
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;
     let parts: Vec<_> = (0..count_parts).map(|part| first(part)..first(part + 1)).collect();
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let margin = if fast { 0.0 } else { MARGIN };
+    let margins = if fast { [0.0, FAST_KIND_MARGIN] } else { [MARGIN, KIND_MARGIN] };
     let input = PlanInput {
         pictures: &pictures,
         names: &names,
@@ -391,7 +396,7 @@ pub fn superblocks(
         only_vectors: false,
         parts: &parts,
     };
-    let limits = (quant.lambda, margin);
+    let limits = (quant.lambda, margins);
     // This has the pass, so it must not wait for threads of rayon.
     let finish = |part: std::ops::Range<usize>, output: PlanOutput| {
         for (i, superblock) in part.enumerate() {
@@ -403,14 +408,15 @@ pub fn superblocks(
 }
 
 /// What is known about a superblock, which has the number `superblock` in its part. `single_costs`
-/// are those of each reference. Ways to divide areas are kept up to `margin`.
+/// are those of each reference. Ways to divide areas and kinds of motion are kept
+/// up to the two `margins`.
 fn known(
     areas: &Areas,
     output: &PlanOutput,
     superblock: usize,
     (x, y): (usize, usize),
     single_costs: &[f32],
-    (lambda, margin): (f32, f32),
+    (lambda, [margin, kind_margin]): (f32, [f32; 2]),
 ) -> Known {
     let count = areas.list.len();
     let references = output.found.len() / output.pairs.len();
@@ -456,7 +462,7 @@ fn known(
     for i in (0..count).filter(|&i| is_reached[i]) {
         let kinds = costs[i];
         if least(&kinds) < UNKNOWN {
-            let most = least(&kinds) * (1.0 + KIND_MARGIN);
+            let most = least(&kinds) * (1.0 + kind_margin);
             known.kinds.insert(area(i), kinds.map(|cost| cost <= most));
         }
         if intra_cost(intra[i], lambda) > least(&kinds) * (1.0 + INTRA_MARGIN) {

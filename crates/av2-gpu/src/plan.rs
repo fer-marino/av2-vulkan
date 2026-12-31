@@ -107,6 +107,8 @@ pub struct PlanNumbers {
     pub intra_most: f32,
     /// The fewest bits that it takes to divide an area
     pub divided_bits: f32,
+    /// Areas get no warp if their squared error without one is worth fewer bits.
+    pub warp_bits: f32,
 }
 
 pub struct PlanInput<'a> {

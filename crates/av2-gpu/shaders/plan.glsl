@@ -36,6 +36,7 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float intra_bits; // besides the coefficients
     float intra_most; // compared to the cost of motion
     float divided_bits; // the fewest that it takes to divide an area
+    float warp_bits;    // the fewest that a warp has to save
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };

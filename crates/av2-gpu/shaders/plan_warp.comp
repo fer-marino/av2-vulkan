@@ -214,6 +214,10 @@ void main() {
     reference = best_references(superblock, index)[which];
     Warp result = Warp(reference, 0.0, vec2(0.0), vec4(0.0));
     if (reference >= 0) {
+        float error = found[found_at(superblock, index, reference)].error;
+        if (weights[0] * error < lambda * warp_bits) result.reference = reference = -1;
+    }
+    if (reference >= 0) {
         starts_of(superblock, index, reference, near);
         ivec2 mv = unpack_mv(found[found_at(superblock, index, reference)].mv);
         Model best = Model(vec2(mv.yx) / 8.0, vec4(0.0));
