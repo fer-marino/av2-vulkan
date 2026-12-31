@@ -154,15 +154,31 @@ fn filter_index(filter: u8, n: usize) -> usize {
 /// Sums the products of eight inputs with the taps of a filter.
 #[inline(always)]
 fn filter_row<T: Copy + Into<i32>>(rows: [&[T]; 8], taps: &[i32; 8], round: u32, out: &mut [i32]) {
+    // Only sharp filters use the first and the last input.
+    if taps[0] == 0 && taps[7] == 0 {
+        filter_row_with::<T, 1, 7>(rows, taps, round, out);
+    } else {
+        filter_row_with::<T, 0, 8>(rows, taps, round, out);
+    }
+}
+
+/// [`filter_row`] if the taps before `FIRST` and from `END` on are 0
+#[inline(always)]
+fn filter_row_with<T: Copy + Into<i32>, const FIRST: usize, const END: usize>(
+    rows: [&[T]; 8],
+    taps: &[i32; 8],
+    round: u32,
+    out: &mut [i32],
+) {
     #[inline(always)]
-    fn part<T: Copy + Into<i32>, const N: usize>(
+    fn part<T: Copy + Into<i32>, const N: usize, const FIRST: usize, const END: usize>(
         rows: [&[T; N]; 8],
         taps: &[i32; 8],
         round: u32,
         out: &mut [i32; N],
     ) {
         let mut sums = [1 << (round - 1); N];
-        for (row, tap) in rows.iter().zip(taps) {
+        for (row, tap) in rows[FIRST..END].iter().zip(&taps[FIRST..END]) {
             for i in 0..N {
                 sums[i] += tap * row[i].into();
             }
@@ -173,14 +189,14 @@ fn filter_row<T: Copy + Into<i32>>(rows: [&[T]; 8], taps: &[i32; 8], round: u32,
     let end = chunks.len() * 8;
     let chunks_of_rows = rows.map(|row| row.as_chunks::<8>().0);
     for (x, out) in chunks.iter_mut().enumerate() {
-        part(chunks_of_rows.map(|row| &row[x]), taps, round, out);
+        part::<T, 8, FIRST, END>(chunks_of_rows.map(|row| &row[x]), taps, round, out);
     }
     // Blocks have 4 columns or a multiple of 8.
     let (chunks, rest) = rest.as_chunks_mut::<4>();
     for out in chunks {
         let row = |row: &'_ [T]| -> [T; 4] { std::array::from_fn(|i| row[end + i]) };
         let rows = rows.map(row);
-        part(rows.each_ref(), taps, round, out);
+        part::<T, 4, FIRST, END>(rows.each_ref(), taps, round, out);
     }
     for (i, out) in (rows[0].len() - rest.len()..).zip(rest) {
         *out = round2(rows.iter().zip(taps).map(|(row, tap)| tap * row[i].into()).sum(), round);

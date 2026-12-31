@@ -145,6 +145,9 @@ fn filter(phase: usize) -> [i32; 8] {
     SUBPEL_FILTERS[0][16 / PHASES * phase].map(i32::from)
 }
 
+/// Regular filters do not use the first and the last of eight samples.
+const USED_TAPS: std::ops::Range<usize> = 1..7;
+
 /// How many samples are filtered at the same time. Widths are multiples of this.
 const LANES: usize = 8;
 
@@ -153,7 +156,8 @@ fn filter_row(samples: &[u16], taps: &[i32; 8], out: &mut [i16]) {
     for (x, out) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
         let samples: &[u16; LANES + 7] = samples[x * LANES..].first_chunk().expect("seven more");
         let mut sums = [4i32; LANES];
-        for (t, tap) in taps.iter().enumerate() {
+        for t in USED_TAPS {
+            let tap = taps[t];
             for i in 0..LANES {
                 sums[i] += tap * i32::from(samples[t + i]);
             }
@@ -167,8 +171,8 @@ fn filter_columns(rows: [&[i16]; 8], taps: &[i32; 8], max: i32, out: &mut [u16])
     let rows = rows.map(|row| row.as_chunks::<LANES>().0);
     for (x, out) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
         let mut sums = [1i32 << 10; LANES];
-        for (row, tap) in rows.iter().zip(taps) {
-            let row = &row[x];
+        for t in USED_TAPS {
+            let (row, tap) = (&rows[t][x], taps[t]);
             for i in 0..LANES {
                 sums[i] += tap * i32::from(row[i]);
             }
