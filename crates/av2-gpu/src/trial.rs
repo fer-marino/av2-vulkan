@@ -290,6 +290,7 @@ impl TrialPass {
             TrialOutput { chosen: vec![[0; 2]; count], totals: vec![0.0; total_count] };
         for (part, point) in parts.windows(2).zip(points) {
             context.wait(point)?;
+            crate::timers::span("trialpart", 0.0);
             let [blocks, nodes] = finished(part);
             let nodes = count + nodes.start..count + nodes.end;
             // The device can still write other parts of these buffers.

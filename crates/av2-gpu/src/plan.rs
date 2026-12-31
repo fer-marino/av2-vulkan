@@ -298,6 +298,7 @@ impl PlanPass {
         input: &PlanInput,
         mut finish: impl FnMut(Range<usize>, PlanOutput),
     ) -> Result<()> {
+        let t = crate::timers::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
@@ -396,6 +397,7 @@ impl PlanPass {
             part.start * areas.len() * each..part.end * areas.len() * each
         };
         let starts_of = |part: &Range<usize>| part.start * references..part.end * references;
+        crate::timers::span("plan-upload", t);
         self.submission.reset()?;
         let mut points = Vec::new();
         for (i, part) in input.parts.iter().enumerate() {
@@ -497,6 +499,7 @@ impl PlanPass {
         }
         for (part, point) in input.parts.iter().zip(points) {
             context.wait(point)?;
+            crate::timers::span("part", t);
             let results = if has_all { values(part, 1) } else { 0..0 };
             let from = starts.host.slice_range(starts_of(part))?;
             let is_first = part.start == input.parts[0].start;

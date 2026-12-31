@@ -836,6 +836,7 @@ type Way = ((usize, usize), usize, Known);
 
 /// How far the superblocks of a frame are
 struct Progress {
+    busy: (f64, f64),
     /// What is known about those that have not started
     waiting: Vec<Option<Known>>,
     /// By their order: those that most others wait for come first
@@ -966,6 +967,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
             found: vec![None; rows * columns],
             done: Vec::with_capacity(rows * columns),
             states: Vec::new(),
+            busy: (0.0, 0.0),
         });
         ANALYSIS.scope(|scope| {
             let start = |index: usize, known: Known| {
@@ -983,6 +985,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
         let used = progress.states.drain(..).map(|(state, _)| state.planes);
         self.scratch.lock().unwrap_or_else(|e| e.into_inner()).extend(used);
+        eprintln!("B {} {:.1} {:.1}", av2_gpu::timers::HINT.get(), progress.busy.0, progress.busy.1);
         let mut planes = self.empty();
         progress.done.sort_by_key(|done| (done.at.1, done.at.0));
         for done in &progress.done {
@@ -1024,12 +1027,16 @@ impl<'a, 'b> Analysis<'a, 'b> {
         }
         let count = state.count();
         state.start_superblock(at);
+        let t = av2_gpu::timers::now();
         let (cost, tree) = self.superblock(&mut state, &mut known, at);
+        let took = av2_gpu::timers::now() - t;
         let samples = copy(&state.planes, at, BlockSize::B64X64);
         state.forget(count, at, BlockSize::B64X64);
 
         let count = {
             let mut progress = lock();
+            progress.busy.0 += took;
+            progress.busy.1 = progress.busy.1.max(took);
             progress.states.push((state, position + news.len()));
             let (column, row) = (at.0 / SUPERBLOCK, at.1 / SUPERBLOCK);
             let (left, best) = &mut progress.tried[row * columns + column];
