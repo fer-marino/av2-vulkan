@@ -2,7 +2,7 @@
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
 use crate::threads::ANALYSIS;
-use crate::transform::satd;
+use crate::transform::{satd, satd_between};
 use crate::trial::Planned;
 use crate::warp::{self, Fitted};
 use crate::{Error, SUPERBLOCK};
@@ -574,15 +574,8 @@ impl Inter<'_> {
     ) -> Vec<f32> {
         let ss = usize::from(plane > 0);
         let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
-        let source = &source[plane];
-        let rows = source.data[y * source.stride + x..].chunks(source.stride).take(h);
         let samples = self.prediction(plane, bit_depth, ((x, y), (w, h)), vectors);
-        let mut residual = Vec::with_capacity(w * h);
-        for (a, b) in rows.zip(samples.chunks(w)) {
-            let pairs = a[..w].iter().zip(b);
-            residual.extend(pairs.map(|(&a, &b)| f32::from(a) - f32::from(b)));
-        }
-        residual
+        difference(&source[plane], (x, y), &samples, w)
     }
 
     /// The interpolation between the nearest references, for a block with the vector `mv`
@@ -727,6 +720,16 @@ impl Inter<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// What a block of `source` with `w` columns differs from other samples
+fn difference(source: &Plane, (x, y): (usize, usize), samples: &[u16], w: usize) -> Vec<f32> {
+    let rows = source.data[y * source.stride + x..].chunks(source.stride);
+    let mut residual = Vec::with_capacity(samples.len());
+    for (a, b) in rows.zip(samples.chunks_exact(w)) {
+        residual.extend(a[..w].iter().zip(b).map(|(&a, &b)| f32::from(a) - f32::from(b)));
+    }
+    residual
 }
 
 /// The columns and rows of a block that come from the inside of a reference
@@ -1567,11 +1570,13 @@ impl<'a, 'b> Analysis<'a, 'b> {
         }
         // Only the best by a rough estimate are worth a trial.
         let mut order: Vec<(f32, usize)> = Vec::with_capacity(found.len());
-        let mut residuals = vec![None; found.len()];
+        let mut predictions = vec![None; found.len()];
+        let source = &self.source[0];
+        let own = (&source.data[at.1 * source.stride + at.0..], source.stride);
         for (i, (vectors, _, bits)) in found.iter().enumerate() {
             let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
-                let residual = inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
-                satd(residuals[i].insert(residual), dims.0)
+                let predicted = inter.prediction(0, self.bit_depth, (at, dims), vectors);
+                satd_between(own, (predictions[i].insert(predicted), dims.0), dims)
             });
             order.push((estimate + lambda * bits, i));
         }
@@ -1584,7 +1589,9 @@ impl<'a, 'b> Analysis<'a, 'b> {
             let key = ((at, size), vectors);
             let mut trial = trials.get(&key).cloned();
             if trial.as_ref().is_none_or(|trial| !trial.is_whole && trial.cost < limit) {
-                let residual = residuals[i].take();
+                let residual = predictions[i]
+                    .take()
+                    .map(|predicted: Vec<u16>| difference(source, at, &predicted, dims.0));
                 let new = self.with_vectors(inter, (at, size), &vectors, residual, limit);
                 trials.insert(key, new.clone());
                 trial = Some(new);

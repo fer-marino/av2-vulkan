@@ -1,7 +1,7 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
 //! are rows and columns in units of 1/8 sample.
 use crate::SUPERBLOCK;
-use crate::transform::satd;
+use crate::transform::satd_between;
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
@@ -497,18 +497,12 @@ impl<'a> Search<'a> {
         best: Mv,
     ) -> (f32, Mv) {
         let source = &self.source.data[at.1 * self.source.stride + at.0..];
-        let mut residual = vec![0.0; size.0 * size.1];
         let mut scratch = Scratch::default();
         let mut cost = |mv: Mv| {
             let (reference, stride) = self.reference.block(at, mv, size, &mut scratch);
-            let rows = source.chunks(self.source.stride).zip(reference.chunks(stride));
-            for (out, (a, b)) in residual.chunks_mut(size.0).zip(rows) {
-                for (out, (a, b)) in out.iter_mut().zip(a.iter().zip(b)) {
-                    *out = f32::from(*a) - f32::from(*b);
-                }
-            }
             let difference = [0, 1].map(|c| mv[c] - starts[0][c]);
-            satd(&residual, size.0) + self.lambda * bits(difference, self.step)
+            satd_between((source, self.source.stride), (reference, stride), size)
+                + self.lambda * bits(difference, self.step)
         };
         let mut known: Vec<Mv> = Vec::new();
         let mut best = (f32::INFINITY, best);

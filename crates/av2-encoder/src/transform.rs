@@ -213,9 +213,13 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
             averages.push(of_parts[0]);
         }
     }
-    let (w, h) = (w / 4, residual.len() / w / 4);
-    let of_averages = match (w, h) {
-        (4.., 4..) => satd(&averages, w),
+    sum / 4.0 + of_averages(&averages, w / 4)
+}
+
+/// What the averages of the 4x4 parts add to [`satd`]. There are `w` in a row.
+fn of_averages(averages: &[f32], w: usize) -> f32 {
+    match (w, averages.len() / w) {
+        (4.., 4..) => satd(averages, w),
         (2.., 2..) => {
             let mut sum = 0.0;
             for rows in averages.chunks_exact(2 * w) {
@@ -228,8 +232,90 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
             sum / 2.0
         }
         _ => averages.iter().map(|v| v.abs()).sum(),
+    }
+}
+
+/// How many samples [`satd_between`] transforms at the same time
+const LANES: usize = 16;
+
+/// [`hadamard`] for differences of samples with up to 10 bits, whose sums have 15
+#[inline(always)]
+fn hadamard_of_samples(rows: [[i16; LANES]; 4]) -> (i32, [i16; LANES / 4]) {
+    #[inline(always)]
+    fn pair(a: [i16; LANES], b: [i16; LANES]) -> [[i16; LANES]; 2] {
+        let mut result = [[0; LANES]; 2];
+        for i in 0..LANES {
+            result[0][i] = a[i].wrapping_add(b[i]);
+            result[1][i] = a[i].wrapping_sub(b[i]);
+        }
+        result
+    }
+    let ([a, b], [c, d]) = (pair(rows[0], rows[1]), pair(rows[2], rows[3]));
+    let ([first, third], [second, fourth]) = (pair(a, c), pair(b, d));
+    // Four of the largest ones still have 16 bits.
+    let mut sums = [0u16; LANES];
+    let mut averages = [0; LANES / 4];
+    for (y, m) in [first, second, third, fourth].into_iter().enumerate() {
+        let mut half = [0i16; LANES];
+        for i in 0..LANES / 2 {
+            half[2 * i] = m[2 * i].wrapping_add(m[2 * i + 1]);
+            half[2 * i + 1] = m[2 * i].wrapping_sub(m[2 * i + 1]);
+        }
+        if y == 0 {
+            for (i, average) in averages.iter_mut().enumerate() {
+                *average = half[4 * i].wrapping_add(half[4 * i + 2]);
+            }
+        }
+        // The last sums are not needed: |a + b| + |a - b| is twice the larger one of |a| and |b|.
+        let half = half.map(i16::unsigned_abs);
+        for i in 0..LANES {
+            sums[i] = sums[i].wrapping_add(half[i].max(half[i ^ 2]));
+        }
+    }
+    let sum = sums.iter().map(|&v| i32::from(v)).sum::<i32>();
+    let of_averages = averages.iter().map(|&v| i32::from(v).abs()).sum::<i32>();
+    (sum - of_averages, averages)
+}
+
+/// [`satd`] of the difference of two blocks with samples of up to 10 bits. They have 8 columns or a
+/// multiple of 16, and at least 8 rows. Each has its samples and the distance between rows.
+pub fn satd_between(a: (&[u16], usize), b: (&[u16], usize), (w, h): (usize, usize)) -> f32 {
+    #[inline(always)]
+    fn differences<const N: usize>(a: &[u16], b: &[u16]) -> [i16; N] {
+        let (a, b): (&[u16; N], &[u16; N]) =
+            (a[..N].try_into().expect("N samples"), b[..N].try_into().expect("N samples"));
+        std::array::from_fn(|i| a[i].wrapping_sub(b[i]) as i16)
+    }
+    const MOST: usize = 16 * 16;
+    let mut averages = [0.0; MOST];
+    let (chunks, _) = averages.as_chunks_mut::<{ LANES / 4 }>();
+    let mut chunks = chunks.iter_mut();
+    let mut sum = 0;
+    let mut add = |rows: [[i16; LANES]; 4]| {
+        let (found, of_parts) = hadamard_of_samples(rows);
+        sum += found;
+        *chunks.next().expect("up to 64x64 samples") = of_parts.map(|v| f32::from(v) * 0.25);
     };
-    sum / 4.0 + of_averages
+    if w == LANES / 2 {
+        // Two rows of parts at the same time
+        for y in (0..h).step_by(8) {
+            add(std::array::from_fn(|i| {
+                let row = |y: usize| differences::<{ LANES / 2 }>(&a.0[y * a.1..], &b.0[y * b.1..]);
+                let (first, second) = (row(y + i), row(y + i + 4));
+                std::array::from_fn(|x| if x < 8 { first[x] } else { second[x - 8] })
+            }));
+        }
+    } else {
+        assert!(w.is_multiple_of(LANES));
+        for y in (0..h).step_by(4) {
+            let a: [&[u16]; 4] = std::array::from_fn(|i| &a.0[(y + i) * a.1..][..w]);
+            let b: [&[u16]; 4] = std::array::from_fn(|i| &b.0[(y + i) * b.1..][..w]);
+            for x in (0..w).step_by(LANES) {
+                add(std::array::from_fn(|i| differences(&a[i][x..], &b[i][x..])));
+            }
+        }
+    }
+    sum as f32 / 4.0 + of_averages(&averages[..w * h / 16], w / 4)
 }
 
 #[cfg(test)]
@@ -261,6 +347,26 @@ mod tests {
                     let error = (actual - expected).abs();
                     assert!(error <= limit, "{size:?} {kind:?}: {actual} for {expected}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn samples_and_residuals_have_the_same_sums() {
+        let mut state = 1u32;
+        for (w, h) in [(8, 8), (8, 32), (16, 8), (16, 16), (32, 48), (64, 16), (64, 64)] {
+            for extreme in [false, true] {
+                let mut samples = || -> Vec<u16> {
+                    let random = |_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        if extreme { (state >> 31) as u16 * 1023 } else { (state >> 22) as u16 }
+                    };
+                    (0..w * h).map(random).collect()
+                };
+                let (a, b) = (samples(), samples());
+                let residual: Vec<f32> =
+                    a.iter().zip(&b).map(|(&a, &b)| f32::from(a) - f32::from(b)).collect();
+                assert_eq!(satd_between((&a, w), (&b, w), (w, h)), satd(&residual, w), "{w}x{h}");
             }
         }
     }
