@@ -116,6 +116,8 @@ impl Group {
         if !self.has_filter() {
             return Ok(());
         }
+        av2_gpu::timers::HINT.set(1000 + self.first);
+        let t = av2_gpu::timers::now();
         let (sequence, device) = (&past.sequence, past.device.as_deref());
         let q_index = self.settings.q_index;
         let header = FrameHeader::simple_key_frame(sequence, q_index)?;
@@ -125,12 +127,14 @@ impl Group {
         let luma: Vec<&Plane> = pictures.iter().map(|planes| &planes[0]).collect();
         let weights = importance::weights(&luma, &self.steps.concat(), bit_depth, step, device)?;
         let _ = self.weights.set(Some(weights));
+        av2_gpu::timers::span("weights", t);
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
         for offset in offsets {
             let range = if offset == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
             let clean = denoise::filter(&pictures, offset, range, bit_depth, step, device)?;
             let _ = self.sources[offset].set(Some(Arc::new(clean)));
+            av2_gpu::timers::span("clean", t);
         }
         Ok(())
     }
@@ -383,7 +387,10 @@ impl Schedule {
             let Some(Job { group, step, place, .. }) = self.jobs.pop_front() else { break };
             let past = Arc::make_mut(&mut self.past);
             let order_hint = group.order_hint(&step);
+            let t = av2_gpu::timers::now();
             encoded.push(past.finish_frame(order_hint, step.is_reference, &place, *coded)?);
+            av2_gpu::timers::HINT.set(order_hint);
+            av2_gpu::timers::span("finish", t);
             self.done += 1;
         }
         let mut snapshots = std::mem::take(&mut self.snapshots);
