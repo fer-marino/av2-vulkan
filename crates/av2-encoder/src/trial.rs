@@ -142,6 +142,9 @@ impl Order {
                     let (at, size) = ((x >> ss, y >> ss), (w >> ss, h >> ss));
                     let Site { above_right, below_left, .. } =
                         site(&planes[ss], ss > 0, at, size, 8, is_coded(ss));
+                    // The superblock above and to the right can still be missing.
+                    let is_corner = y % SUPERBLOCK == 0 && (x + w) % SUPERBLOCK == 0;
+                    let above_right = if is_corner { 0 } else { above_right };
                     (above_right | below_left << 16) as u32
                 });
                 let number = self.blocks.len();
@@ -286,15 +289,13 @@ impl Schedule {
         };
         let orders: Vec<_> = shapes.par_iter().enumerate().map(order).collect();
 
-        // A superblock starts when those to the left, above, and above to the right are complete.
+        // A superblock starts when those to the left and above are complete. Waiting for the one
+        // above to the right too would take a third longer.
         let mut ends = vec![0; shapes.len()];
         let mut starts = Vec::with_capacity(shapes.len());
         for (i, (_, _, len)) in orders.iter().enumerate() {
             let left = if i % columns > 0 { ends[i - 1] } else { 0 };
-            let above = i.checked_sub(columns).map_or(0, |above| {
-                let right = if i % columns + 1 < columns { ends[above + 1] } else { 0 };
-                right.max(ends[above])
-            });
+            let above = i.checked_sub(columns).map_or(0, |above| ends[above]);
             starts.push(left.max(above));
             ends[i] = left.max(above) + len;
         }

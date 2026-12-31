@@ -83,7 +83,9 @@ still run on the CPU.
    these, blocks of 32x32 samples that are coded without prediction stand for the decoded ones around
    each area, because they have about the same noise. Estimates next to source samples led to up to
    10% more data at low quality. The CPU gets the best four modes and three ways and compares only these, with the
-   exact costs. It begins as soon as the first superblocks are decoded. Without that last comparison key frames take 10% more luma data than those of the
+   exact costs. It begins as soon as the first superblocks are decoded.
+   The device does not wait for the superblock above and to the right, which takes a quarter less time
+   and 0.2% more data. Without that last comparison key frames take 10% more luma data than those of the
    CPU, and with it about 4%.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
