@@ -196,6 +196,9 @@ struct Passes {
 /// brings it the pictures of the next one and reads the results of the last one.
 const PLANS: usize = 3;
 
+/// Frames are not replaced by an interpolation if a rough one costs more than this times as much.
+const TIP_LOSS: f32 = 1.4;
+
 /// The same for the choice of the filters
 const FILTERS: usize = 2;
 
@@ -636,9 +639,16 @@ impl Past {
         let kind = if is_key { ObuType::ClosedLoopKey } else { ObuType::RegularTileGroup };
         data.extend(write_obu(kind, &group));
         let mut planes = planes;
+        // The interpolation for predictions is close to what a decoder shows.
+        let cost = quant.frame_cost(errors, data.len());
+        let is_hopeless = tip_planes.as_ref().is_some_and(|tip| {
+            let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
+            quant.frame_cost(errors, 0) > TIP_LOSS * cost
+        });
         if !task.is_reference
+            && !is_hopeless
             && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
-            && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
+            && quant.frame_cost(tip_errors, tip.len()) < cost
         {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
