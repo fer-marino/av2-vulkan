@@ -170,6 +170,7 @@ impl Group {
             q_index: (self.settings.q_index - boost).max(1),
             order_hint: self.order_hint(step),
             is_reference: step.is_reference,
+            level: step.level,
         };
         let coded = past.code(&task, place)?;
         let encoded = past.finish_frame(task.order_hint, task.is_reference, place, coded)?;

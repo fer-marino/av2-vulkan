@@ -177,7 +177,9 @@ fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
 /// The results if the input has a single part
 fn run_whole(device: &Passes, input: &PlanInput) -> Result<PlanOutput, Error> {
     let mut whole = None;
-    device.plans.with(|pass| pass.run(input, |_, output| whole = Some(output)))?;
+    // Frames need this soon, but not as soon as those of level 0.
+    let level = usize::from(input.only_vectors);
+    device.plans.with(level, |pass| pass.run(input, |_, output| whole = Some(output)))?;
     whole.ok_or(Error::Unsupported("a plan without parts"))
 }
 
@@ -344,7 +346,7 @@ pub fn superblocks(
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
-    (tip, fast): (Option<&[Plane; 3]>, bool),
+    (tip, fast, level): (Option<&[Plane; 3]>, bool, usize),
     finish: &dyn Fn(usize, Known),
 ) -> Result<(), Error> {
     let areas = Areas::get();
@@ -397,7 +399,7 @@ pub fn superblocks(
             finish(superblock, known(areas, &output, i, at, &single_costs, limits));
         }
     };
-    Ok(device.plans.with(|pass| pass.run(&input, finish))?)
+    Ok(device.plans.with(level, |pass| pass.run(&input, finish))?)
 }
 
 /// What is known about a superblock, which has the number `superblock` in its part. `single_costs`

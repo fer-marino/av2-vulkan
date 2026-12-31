@@ -37,6 +37,7 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -168,6 +169,8 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
+    /// See [`schedule::Step`]
+    level: usize,
 }
 
 /// What the frames before a frame in the stream mean for it
@@ -184,47 +187,69 @@ struct Place {
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
     denoise: Mutex<DenoisePass>,
-    plans: Plans,
+    plans: Shared<PlanPass>,
     trial: Mutex<TrialPass>,
-    filter: Mutex<FilterTrials>,
+    filters: Shared<FilterTrials>,
 }
 
 /// How many frames can have a plan on the device at the same time. While it works for one, the host
 /// brings it the pictures of the next one and reads the results of the last one.
-const PLANS: usize = 3;
+const PLANS: usize = 2;
 
-/// Passes that plan frames. Each frame gets one that no other has at the time.
-struct Plans {
-    free: Mutex<Vec<PlanPass>>,
-    freed: Condvar,
+/// The same for the choice of the filters
+const FILTERS: usize = 2;
+
+/// Passes that do the same. Each frame gets one that no other has at the time.
+struct Shared<T> {
+    queue: Mutex<Queue<T>>,
+    /// Whenever the queue changes
+    changed: Condvar,
 }
 
-impl Plans {
-    fn new(context: &Arc<Context>) -> Result<Self> {
-        let passes = (0..PLANS).map(|_| PlanPass::new(context));
-        let free = Mutex::new(passes.collect::<std::result::Result<_, _>>()?);
-        Ok(Self { free, freed: Condvar::new() })
+struct Queue<T> {
+    free: Vec<T>,
+    /// The level of each frame that waits, and its number
+    waiting: BTreeSet<(usize, u64)>,
+    /// How many frames came
+    count: u64,
+}
+
+impl<T> Shared<T> {
+    fn new(
+        count: usize,
+        pass: impl Fn() -> std::result::Result<T, av2_gpu::Error>,
+    ) -> Result<Self> {
+        let passes: std::result::Result<_, _> = (0..count).map(|_| pass()).collect();
+        let queue = Queue { free: passes?, waiting: BTreeSet::new(), count: 0 };
+        Ok(Self { queue: Mutex::new(queue), changed: Condvar::new() })
     }
 
-    /// Runs `work` with a pass. It must not wait for threads that could wait for a pass.
-    fn with<R>(&self, work: impl FnOnce(&mut PlanPass) -> R) -> R {
+    /// Runs `work` with a pass. It must not wait for threads that could wait for a pass. Those with a
+    /// lower `level` come first: more frames wait for them.
+    fn with<R>(&self, level: usize, work: impl FnOnce(&mut T) -> R) -> R {
         /// Returns the pass even after a panic.
-        struct Used<'a>(&'a Plans, Option<PlanPass>);
-        impl Drop for Used<'_> {
+        struct Used<'a, T>(&'a Shared<T>, Option<T>);
+        impl<T> Drop for Used<'_, T> {
             fn drop(&mut self) {
-                lock(&self.0.free).extend(self.1.take());
-                self.0.freed.notify_one();
+                lock(&self.0.queue).free.extend(self.1.take());
+                self.0.changed.notify_all();
             }
         }
         // The one that was used last has room for the pictures.
-        let mut free = lock(&self.free);
+        let mut queue = lock(&self.queue);
+        let own = (level, queue.count);
+        queue.count += 1;
+        queue.waiting.insert(own);
         let pass = loop {
-            match free.pop() {
-                Some(pass) => break pass,
-                None => free = self.freed.wait(free).unwrap_or_else(|error| error.into_inner()),
+            let is_next = queue.waiting.first() == Some(&own);
+            if let Some(pass) = is_next.then(|| queue.free.pop()).flatten() {
+                break pass;
             }
+            queue = self.changed.wait(queue).unwrap_or_else(|error| error.into_inner());
         };
-        drop(free);
+        queue.waiting.remove(&own);
+        drop(queue);
+        self.changed.notify_all();
         let mut used = Used(self, Some(pass));
         work(used.1.as_mut().expect("it is returned at the end"))
     }
@@ -352,9 +377,9 @@ impl Encoder {
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         let passes = Passes {
             denoise: Mutex::new(DenoisePass::new(context)?),
-            plans: Plans::new(context)?,
+            plans: Shared::new(PLANS, || PlanPass::new(context))?,
             trial: Mutex::new(TrialPass::new(context)?),
-            filter: Mutex::new(FilterTrials::new(context)?),
+            filters: Shared::new(FILTERS, || FilterTrials::new(context))?,
         };
         self.schedule.use_device(context, passes);
         Ok(())
@@ -571,7 +596,7 @@ impl Past {
             Some(device) if is_key => Some(plan::Key::new(device, source, bit_depth, &quant)?),
             _ => None,
         };
-        let options = (tip_planes.as_ref(), task.fast);
+        let options = (tip_planes.as_ref(), task.fast, task.level);
         let (trees, planes) =
             analysis.frame(|finish| match (self.device.as_deref(), &inter, &key) {
                 (Some(device), Some(inter), _) => {
@@ -590,10 +615,12 @@ impl Past {
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let (header, mut filtered, errors) = {
-            let mut pass = self.device.as_ref().map(|passes| lock(&passes.filter));
-            filters::choose(pass.as_deref_mut(), &frame, &planes, source)?
-        };
+        let choose =
+            |pass: Option<&mut FilterTrials>| filters::choose(pass, &frame, &planes, source);
+        let (header, mut filtered, errors) = match &self.device {
+            Some(passes) => passes.filters.with(task.level, |pass| choose(Some(pass))),
+            None => choose(None),
+        }?;
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 
