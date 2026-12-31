@@ -20,8 +20,8 @@ pub const UNKNOWN: f32 = 1e30;
 
 const SUPERBLOCK: usize = 64;
 
-/// How many samples around each plane are copies of the nearest ones, as in shaders/plan.glsl
-const BORDER: usize = 96;
+/// How many samples around each plane are copies of the nearest ones, as in shaders/prediction.glsl
+pub(crate) const BORDER: usize = 96;
 
 /// A block in a superblock
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +70,7 @@ fn unpack(vector: i32) -> [i32; 2] {
     [(vector as i16).into(), vector >> 16]
 }
 
-fn pack([row, column]: [i32; 2]) -> i32 {
+pub(crate) fn pack([row, column]: [i32; 2]) -> i32 {
     row & 0xffff | column << 16
 }
 
@@ -144,6 +144,16 @@ pub struct PlanOutput {
     pub warps: Vec<[Warp; 2]>,
     /// Of luma and of chroma
     pub intra_costs: Vec<[f32; 2]>,
+}
+
+/// Copies of planes with their borders. The threads are not those of rayon: the caller has a pass, and
+/// other tasks of these could wait for it.
+pub(crate) fn with_borders(planes: &[&Plane]) -> Vec<Vec<u16>> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            planes.iter().map(|&plane| scope.spawn(move || with_border(plane))).collect();
+        threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
+    })
 }
 
 fn with_border(plane: &Plane) -> Vec<u16> {
@@ -303,14 +313,8 @@ impl PlanPass {
             // The shaders expect three.
             layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
         }
-        // Not on threads of rayon: this has the pass, and other tasks of these could wait for it.
-        let copies: Vec<Vec<u16>> = std::thread::scope(|scope| {
-            let mut threads = Vec::new();
-            for &(plane, _) in &new {
-                threads.push(scope.spawn(move || with_border(plane)));
-            }
-            threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
-        });
+        let planes: Vec<&Plane> = new.iter().map(|&(plane, _)| plane).collect();
+        let copies = with_borders(&planes);
         let count_new = copies.iter().map(Vec::len).sum();
         let upload =
             Buffer::reserve(&mut buffers.new_samples, &context, count_new, MemoryUse::Upload)?;

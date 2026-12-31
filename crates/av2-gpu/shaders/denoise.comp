@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+// Averages a picture with the same content in other pictures, which come one after the other. Each
+// step is a pipeline of its own.
+#include "prediction.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint STEP = 0;
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
+
+const uint MOVE = 0;  // moves the blocks of the other picture
+const uint COUNT = 1; // counts how many differences have about each size
+const uint NOISE = 2; // finds from this how much noise there is
+const uint SUM = 3;   // adds the other picture to the sums
+const uint END = 4;   // divides the sums
+
+// For each other picture and block of 16x16 samples
+layout(std430, binding = 2) readonly buffer Vectors { int vectors[]; };
+// The other picture with its blocks moved
+layout(std430, binding = 3) buffer Moved { float moved[]; };
+// The sum of the weighted samples, and that of the weights
+layout(std430, binding = 4) buffer Sums { vec2 sums[]; };
+const int BINS = 1024;
+layout(std430, binding = 5) buffer Counts {
+    float noise[4]; // the variance in both pictures, for each plane
+    uint counts[];  // for each plane and bin
+};
+// Two samples in each word, without borders
+layout(std430, binding = 6) writeonly buffer Results { uint results[]; };
+
+layout(push_constant) uniform Push {
+    int plane;
+    int other; // from 0
+};
+
+// Bins for each doubling of the difference, and the difference of the first one
+const float BINS_PER_OCTAVE = 32.0;
+const float FIRST = 1.0 / 64.0;
+// Every how many samples one counts
+const int DISTANCE = 7;
+// The share of these whose differences are noise alone
+const float QUIET = 0.4;
+// The weight of a picture that differs by noise alone. More than 1 makes up for the noise that is
+// estimated too low.
+const float SHARE = 1.5;
+// How many times the noise a difference has to exceed it to lower the weight to 1/e
+const float TOLERANCE = 3.0;
+
+PlaneLayout source_plane, other_plane;
+int first; // of the plane in buffers without borders
+
+uint source_at(ivec2 at) {
+    uint i = source_plane.offset + at.y * source_plane.stride + at.x;
+    return samples[i >> 1] >> 16 * (i & 1) & 0xffff;
+}
+
+// The mean squared difference in the 5x5 samples around one
+float difference_at(ivec2 at) {
+    ivec2 low = max(at - 2, ivec2(0));
+    ivec2 high = min(at + 2, ivec2(source_plane.width, source_plane.height) - 1);
+    float sum = 0.0;
+    for (int y = low.y; y <= high.y; y++) {
+        for (int x = low.x; x <= high.x; x++) {
+            float d = float(source_at(ivec2(x, y))) - moved[first + y * source_plane.width + x];
+            sum += d * d;
+        }
+    }
+    ivec2 size = high - low + 1;
+    return sum / float(size.x * size.y);
+}
+
+void move_unit(ivec2 at) {
+    int shift = plane == 0 ? 0 : 1;
+    int columns = source_plane.width << shift >> 4, rows = source_plane.height << shift >> 4;
+    ivec2 block = at << shift >> 4;
+    int packed = vectors[(other * rows + block.y) * columns + block.x];
+    ivec2 mv = ivec2(packed >> 16, bitfieldExtract(packed, 0, 16));
+    predict_unit(other_plane, 16 * at + (2 * mv >> shift), 0);
+    int to = first + at.y * source_plane.width + at.x;
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        [[unroll]] for (int x = 0; x < 4; x++) moved[to + y * source_plane.width + x] = unit[y][x];
+    }
+}
+
+void find_noise() {
+    int start = plane * BINS;
+    uint sum = 0;
+    for (int i = 0; i < BINS; i++) sum += counts[start + i];
+    uint quiet = uint(float(sum) * QUIET);
+    int bin = 0;
+    for (uint below = counts[start]; below <= quiet && bin < BINS - 1; below += counts[start + bin]) {
+        bin++;
+    }
+    noise[plane] = max(FIRST * exp2((float(bin) + 0.5) / BINS_PER_OCTAVE), 0.1);
+}
+
+void main() {
+    max_sample = float((1 << BIT_DEPTH) - 1);
+    source_plane = layouts[plane];
+    other_plane = layouts[3 * (other + 1) + plane];
+    ivec2 size = ivec2(source_plane.width, source_plane.height);
+    first = plane == 0 ? 0 : (3 + plane) * size.x * size.y;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    int i = first + at.y * size.x + at.x;
+    if (STEP == MOVE) {
+        if (all(lessThan(4 * at, size))) move_unit(4 * at);
+    } else if (STEP == COUNT) {
+        // Rows of samples that count
+        int index = (at.y * ((size.x + DISTANCE - 1) / DISTANCE) + at.x) * DISTANCE;
+        if (at.x * DISTANCE >= size.x || index >= size.x * size.y) return;
+        float d = difference_at(ivec2(index % size.x, index / size.x));
+        int bin = d > FIRST ? int(log2(d / FIRST) * BINS_PER_OCTAVE) : 0;
+        // The scope of the whole device is an optional feature.
+        atomicAdd(counts[plane * BINS + clamp(bin, 0, BINS - 1)], 1, gl_ScopeQueueFamily,
+            gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    } else if (STEP == NOISE) {
+        if (at == ivec2(0)) find_noise();
+    } else if (STEP == SUM) {
+        if (any(greaterThanEqual(at, size))) return;
+        // Differences like those of noise do not matter.
+        float excess = max(difference_at(at) / noise[plane] - 1.0, 0.0);
+        float weight = SHARE * exp(-excess / TOLERANCE);
+        vec2 sum = other == 0 ? vec2(source_at(at), 1.0) : sums[i];
+        sums[i] = sum + vec2(weight * moved[i], weight);
+    } else {
+        at.x *= 2;
+        if (any(greaterThanEqual(at, size))) return;
+        i = first + at.y * size.x + at.x;
+        vec2 a = sums[i], b = sums[i + 1];
+        results[i >> 1] = uint(a.x / a.y + 0.5) | uint(b.x / b.y + 0.5) << 16;
+    }
+}

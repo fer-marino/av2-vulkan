@@ -2,10 +2,11 @@
 //! not share. References without noise are smaller, and give better predictions.
 use crate::motion::{Mv, Reference, Search};
 use crate::threads::PREPARING;
-use crate::{Error, Passes, plan};
+use crate::{Error, Passes, lock, plan};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
+use av2_gpu::DenoiseInput;
 use rayon::prelude::*;
 
 const BLOCK: usize = 16;
@@ -21,7 +22,7 @@ const TOLERANCE: f32 = 3.0;
 const QUIET: f32 = 0.4;
 
 /// Filters one of `pictures` with those up to `range` before and after it. `step` is the distance
-/// between levels. `device` searches.
+/// between levels. A device does the same with floating point numbers of less precision.
 pub fn filter(
     pictures: &[&[Plane; 3]],
     index: usize,
@@ -46,30 +47,39 @@ pub fn filter(
     let pass = device.map(|passes| &passes.motion);
     let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass);
     let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
-    let vectors: Vec<Vec<Mv>> = match device {
-        Some(device) => {
-            let pictures: Vec<&Plane> = others.iter().map(|&other| &pictures[other][0]).collect();
-            plan::vectors(device, &source[0], &searches, &pictures, bit_depth)?
-        }
-        None => {
-            let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
-            PREPARING.run(|| searches.iter().map(|search| blocks(search).collect()).collect())
-        }
-    };
+    let near: Vec<&[Plane; 3]> = others.iter().map(|&other| pictures[other]).collect();
+    if near.is_empty() {
+        return Ok(source.clone());
+    }
+    if let Some(device) = device {
+        let luma: Vec<&Plane> = near.iter().map(|planes| &planes[0]).collect();
+        let vectors = &plan::vectors(device, &source[0], &searches, &luma, bit_depth)?;
+        let input = DenoiseInput { source, others: &near, vectors, bit_depth };
+        return Ok(lock(&device.denoise).run(&input)?);
+    }
+    let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
+    let vectors: Vec<Vec<Mv>> =
+        PREPARING.run(|| searches.iter().map(|search| blocks(search).collect()).collect());
+    Ok(average(&DenoiseInput { source, others: &near, vectors: &vectors, bit_depth }))
+}
 
+/// The averages of a picture and others whose blocks are moved
+fn average(input: &DenoiseInput) -> [Plane; 3] {
+    let &DenoiseInput { source, others, vectors, bit_depth } = input;
+    let columns = source[0].width / BLOCK;
     // What each picture has for this one, and how much it differs
-    let moved = |(&other, vectors): (&usize, &Vec<Mv>)| {
+    let moved = |(other, vectors): (&&[Plane; 3], &Vec<Mv>)| {
         let planes = (0..3).into_par_iter().map(|i| {
-            let predicted = moved(&pictures[other][i], i, vectors, columns, bit_depth);
+            let predicted = moved(&other[i], i, vectors, columns, bit_depth);
             let differences = around_each(&source[i], &predicted);
             (predicted, differences)
         });
         planes.collect()
     };
     let moved: Vec<Vec<(Vec<f32>, Vec<f32>)>> =
-        PREPARING.run(|| others.par_iter().zip(&vectors).map(moved).collect());
+        PREPARING.run(|| others.par_iter().zip(vectors).map(moved).collect());
 
-    Ok(std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         let mut plane = source[i].clone();
         let Some(nearest) = moved.first() else { return plane };
         // The variance of the noise in both pictures
@@ -98,7 +108,7 @@ pub fn filter(
         };
         PREPARING.run(|| rows.enumerate().for_each(average));
         plane
-    }))
+    })
 }
 
 /// A picture with its blocks moved to where another one has them
@@ -149,4 +159,62 @@ fn around_each(source: &Plane, predicted: &[f32]) -> Vec<f32> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use av2_gpu::{Context, DenoisePass};
+
+    #[test]
+    fn a_device_averages_like_the_cpu() {
+        let Ok(context) = Context::new() else { return };
+        let mut pass = DenoisePass::new(&context).unwrap();
+        let mut random = 1u32;
+        for bit_depth in [8, 10] {
+            let one = 1 << (bit_depth - 8);
+            // The same waves with noise, which differ in a part of the picture
+            let mut picture = |shift: usize| {
+                [(128, 64), (64, 32), (64, 32)].map(|(width, height)| {
+                    let mut plane = Plane::new(width, height);
+                    for y in 0..height {
+                        for x in 0..width {
+                            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            let wave = ((x + shift) as f32 / 5.0).sin() * (y as f32 / 9.0).cos();
+                            let extra = if x < 40 { 7.0 * shift as f32 } else { 0.0 };
+                            let value = 128.0 + 60.0 * wave + extra + (random >> 29) as f32;
+                            plane.data[y * plane.stride + x] = value as u16 * one;
+                        }
+                    }
+                    plane
+                })
+            };
+            let source = picture(0);
+            let others = [picture(1), picture(4), picture(6)];
+            let vectors: Vec<Vec<Mv>> = [8, 37, 50]
+                .iter()
+                .map(|&mv| (0..32).map(|i| [i % 5 - 2, i % 7 - mv]).collect())
+                .collect();
+            let input = DenoiseInput {
+                source: &source,
+                others: &others.each_ref(),
+                vectors: &vectors,
+                bit_depth,
+            };
+            let (expected, found) = (average(&input), pass.run(&input).unwrap());
+            let mut changed = 0;
+            for ((expected, found), source) in expected.iter().zip(&found).zip(&source) {
+                for y in 0..expected.height {
+                    for ((&a, &b), &c) in
+                        expected.row(y).iter().zip(found.row(y)).zip(source.row(y))
+                    {
+                        assert!(a.abs_diff(b) <= one, "{a} and {b}");
+                        changed += usize::from(a != c);
+                    }
+                }
+            }
+            assert!(changed > 4000, "{changed}");
+        }
+        assert_eq!(context.validation_errors(), 0);
+    }
 }

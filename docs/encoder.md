@@ -33,7 +33,7 @@ still run on the CPU.
    average: if errors count twice as much, its index is 13 lower. Doing the same for each
    superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
-   up to 8 pictures around or after them, along their motion. At high quality this saves about
+   up to 8 pictures around or after them, along their motion (`DenoisePass` does this on the device). At high quality this saves about
    10% of the data. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
 1. `motion.rs` interpolates each reference between its samples, and finds two
@@ -138,7 +138,7 @@ With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2026-12-31: 33 p
 same film with 1920x856 samples (`q` 140, groups of 8) take 6.8 seconds, or 4.9 pictures per
 second, and 1.8 GB of memory. The CPU still does most of the work after the plan of the GPU, but
 about half of its threads are idle on average. With `fast`, they take 3.8 seconds, or 8.7 pictures per
-second, 4.2% more data and 0.1 dB less luma PSNR. The first second and a half goes to the key frame.
+second, 4.2% more data and 0.1 dB less luma PSNR. The first 1.2 seconds go to the key frame.
 
 ## What is missing
 
@@ -147,7 +147,7 @@ second, 4.2% more data and 0.1 dB less luma PSNR. The first second and a half go
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: the reconstruction of inter frames, and the averages of the noise filter
+- on the GPU: the reconstruction of inter frames
 - not tried here yet: superblocks of 128x128 samples (with AVM at 320x192 they made one of three
   clips better, one worse, and one the same), and palettes for screen recordings
 - speed: without a GPU, a 320x192 picture takes about a second of CPU time

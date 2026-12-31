@@ -34,7 +34,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
+use av2_gpu::{Context, DenoisePass, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +184,7 @@ struct Place {
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
     motion: Mutex<MotionPass>,
+    denoise: Mutex<DenoisePass>,
     /// While the device works for one frame, the host prepares another.
     plans: [Mutex<PlanPass>; 2],
     trial: Mutex<TrialPass>,
@@ -320,6 +321,7 @@ impl Encoder {
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         let passes = Passes {
             motion: Mutex::new(MotionPass::new(context)?),
+            denoise: Mutex::new(DenoisePass::new(context)?),
             plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
             trial: Mutex::new(TrialPass::new(context)?),
             filter: Mutex::new(FilterTrials::new(context)?),

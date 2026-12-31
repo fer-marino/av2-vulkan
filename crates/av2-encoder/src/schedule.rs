@@ -12,7 +12,7 @@ use crate::{
 };
 use av2_bitstream::FrameHeader;
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, PlanPass, TrialPass};
+use av2_gpu::{Context, DenoisePass, PlanPass, TrialPass};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -282,7 +282,7 @@ impl Schedule {
         Arc::make_mut(&mut self.base).device = Some(Arc::new(passes));
         // While the first pictures are prepared. If this fails, the first frame fails too.
         let depth = self.base.sequence.bit_depth.into();
-        for load in [PlanPass::load, TrialPass::load] {
+        for load in [PlanPass::load, TrialPass::load, DenoisePass::load] {
             let context = context.clone();
             self.spawn(move |_| drop(load(&context, depth)));
         }
