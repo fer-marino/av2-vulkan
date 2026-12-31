@@ -298,6 +298,7 @@ impl PlanPass {
         input: &PlanInput,
         mut finish: impl FnMut(Range<usize>, PlanOutput),
     ) -> Result<()> {
+        let t = crate::timers::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
@@ -396,8 +397,10 @@ impl PlanPass {
             part.start * areas.len() * each..part.end * areas.len() * each
         };
         let starts_of = |part: &Range<usize>| part.start * references..part.end * references;
+        crate::timers::span("plan-upload", t);
         self.submission.reset()?;
         let mut points = Vec::new();
+        let names = std::cell::RefCell::new(Vec::<String>::new());
         for (i, part) in input.parts.iter().enumerate() {
             let after = if i == 0 { &loaded.after[..] } else { &[] }.iter().copied();
             let point = self.submission.submit(0, after, |commands: Commands| {
@@ -411,6 +414,12 @@ impl PlanPass {
                     if input.decoded.is_some() { 3 * count_pictures as i32 } else { 0 },
                 ];
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                let mark = |name: &str| {
+                    let mut names = names.borrow_mut();
+                    context.write_timestamp(commands, 16 + names.len() as u32);
+                    names.push(name.into());
+                };
+                mark("begin");
                 if i == 0 {
                     loaded.record(&context, commands);
                     layouts.to_device(&context, commands);
@@ -419,6 +428,7 @@ impl PlanPass {
                     projected.to_device(&context, commands);
                 }
                 program.push(commands, 0, &push);
+                mark("load");
                 if let Some(tip) = input.tip.filter(|_| i == 0) {
                     let [a, b] = tip.references;
                     for step in 0..2 {
@@ -440,6 +450,7 @@ impl PlanPass {
                     context.copy_regions(commands, loaded.samples, tip_host.raw, &region);
                     barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
                 }
+                mark("tip");
                 if i == 0 && references > 0 {
                     program.bind(commands, 5);
                     for picture in 0..count_pictures {
@@ -448,6 +459,7 @@ impl PlanPass {
                     }
                     wait();
                 }
+                mark("small");
                 let run = |shader: usize, first: usize, count: usize| {
                     program.push(commands, 0, &[first as i32]);
                     program.bind(commands, shader);
@@ -459,6 +471,7 @@ impl PlanPass {
                     for len in &levels {
                         run(shader, first, len * each);
                         wait();
+                        mark(&format!("level{shader}of{len}"));
                         first += len;
                     }
                 };
@@ -466,6 +479,7 @@ impl PlanPass {
                     run(6, 0, references);
                     run(7, 0, references);
                     wait();
+                    mark("starts");
                     starts.range_to_host(&context, commands, starts_of(part));
                     by_level(0, references);
                     found.range_to_host(&context, commands, values(part, references));
@@ -473,9 +487,12 @@ impl PlanPass {
                 if has_all {
                     // The warps do not need the pairs, so these run at the same time.
                     run(1, 0, areas.len());
+                    wait();
+                    mark("pairs");
                     by_level(2, 2);
                     run(3, 0, areas.len() * KINDS);
                     wait();
+                    mark("costs");
                 }
                 if has_needs {
                     // A workgroup looks at four areas.
@@ -492,11 +509,13 @@ impl PlanPass {
                     costs.range_to_host(&context, commands, values(part, 1));
                     warps.range_to_host(&context, commands, values(part, 1));
                 }
+                mark("intra");
             })?;
             points.push(point);
         }
         for (part, point) in input.parts.iter().zip(points) {
             context.wait(point)?;
+            crate::timers::span("part", t);
             let results = if has_all { values(part, 1) } else { 0..0 };
             let from = starts.host.slice_range(starts_of(part))?;
             let is_first = part.start == input.parts[0].start;
@@ -527,6 +546,7 @@ impl PlanPass {
             finish(part.clone(), output);
         }
         self.submission.wait()?;
+        self.submission.print_marks("plan", &names.borrow())?;
         Ok(())
     }
 }

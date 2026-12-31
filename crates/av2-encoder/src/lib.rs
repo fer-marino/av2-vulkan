@@ -580,6 +580,9 @@ impl Past {
 
     /// Finds the best way to code a frame.
     fn code(&self, task: &Task, place: &Place) -> Result<Coded> {
+        av2_gpu::timers::HINT.set(task.order_hint);
+        let last = std::cell::Cell::new(av2_gpu::timers::now());
+        let mark = |name: &str| { av2_gpu::timers::span(name, last.get()); last.set(av2_gpu::timers::now()); };
         let seq = self.sequence.clone();
         let bit_depth = seq.bit_depth.into();
         let source = task.source;
@@ -600,6 +603,7 @@ impl Past {
         let lambda = quant.lambda.sqrt();
         let has_device = self.device.is_some();
         let (tip_reference, tip_planes) = (OnceLock::new(), OnceLock::new());
+        mark("header");
         let inter = match &header.inter {
             Some(inter) => {
                 let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
@@ -636,6 +640,7 @@ impl Past {
             None => None,
         };
 
+        mark("search");
         let set_tip = |luma: &Plane| {
             let Some(inter) = &inter else { return };
             let reference = tip_reference.get_or_init(|| self.motion_reference(luma));
@@ -646,8 +651,10 @@ impl Past {
         if let Some(inter) = inter.as_ref().filter(|inter| inter.has_tip && !has_device) {
             set_tip(&inter.interpolated(0, &source[0], bit_depth));
         }
+        mark("tipsearch");
         let analysis =
             analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.scratch);
+        mark("tip");
         let key = match self.device.as_deref() {
             Some(device) if is_key => {
                 Some(plan::Key::new(device, source, bit_depth, &quant, task.fast)?)
@@ -681,11 +688,13 @@ impl Past {
             }
             tests::COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        mark("analysis");
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, &header);
         trees.iter().for_each(|tree| coder.superblock(tree));
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
+        mark("symbols");
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
         let choose =
             |pass: Option<&mut FilterTrials>| filters::choose(pass, &frame, &planes, source);
@@ -693,6 +702,7 @@ impl Past {
             Some(passes) => passes.filters.with(task.level, |pass| choose(Some(pass))),
             None => choose(None),
         }?;
+        mark("filters");
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 
@@ -719,6 +729,7 @@ impl Past {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
         }
+        mark("rest");
         Ok(Coded { data, planes, filtered })
     }
 

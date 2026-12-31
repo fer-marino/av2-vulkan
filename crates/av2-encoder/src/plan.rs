@@ -15,6 +15,10 @@ use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+fn knob(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// How far the CPU trusts the costs of the device, which are only estimates
 struct Trust {
     /// Ways to divide an area whose costs exceed the least by up to this part of it are tried.
@@ -458,6 +462,11 @@ pub fn superblocks(
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + intra_margin);
     [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
         if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
+    if is_rough {
+        numbers.divided_bits = knob("L_DIV", numbers.divided_bits);
+        numbers.warp_bits = knob("L_WARP", numbers.warp_bits);
+        numbers.most_loss = knob("L_LOSS", numbers.most_loss);
+    }
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;
