@@ -2,6 +2,7 @@
 use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
+use crate::threads::ANALYSIS;
 use crate::transform::satd;
 use crate::trial::Planned;
 use crate::warp::{self, Fitted};
@@ -16,7 +17,7 @@ use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
-use rayon::Scope;
+use rayon::{Scope, prelude::*};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -611,14 +612,16 @@ impl Inter<'_> {
     pub fn interpolated(&self, index: usize, like: &Plane, bit_depth: u32) -> Plane {
         let mut plane = Plane::new(like.width, like.height);
         let size = SUPERBLOCK >> usize::from(index > 0);
-        for y in (0..like.height).step_by(size) {
+        let stride = plane.stride;
+        plane.data.par_chunks_mut(size * stride).enumerate().for_each(|(i, rows)| {
             for x in (0..like.width).step_by(size) {
-                let samples = self.interpolation(index, bit_depth, ((x, y), (size, size)), [0; 2]);
-                for (row, samples) in samples.chunks(size).enumerate() {
-                    plane.block_mut(x, y + row)[..size].copy_from_slice(samples);
+                let block = ((x, i * size), (size, size));
+                let samples = self.interpolation(index, bit_depth, block, [0; 2]);
+                for (row, samples) in rows.chunks_mut(stride).zip(samples.chunks(size)) {
+                    row[x..x + size].copy_from_slice(samples);
                 }
             }
-        }
+        });
         plane
     }
 
@@ -898,8 +901,10 @@ impl<'a> Analysis<'a> {
         };
         let count = progress.start((0, 0), (columns, rows));
         let progress = Mutex::new(progress);
-        rayon::scope(|scope| {
-            (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
+        ANALYSIS.run(|| {
+            rayon::scope(|scope| {
+                (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
+            });
         });
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut planes = first.planes;

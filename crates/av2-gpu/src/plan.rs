@@ -220,9 +220,17 @@ impl PlanPass {
         let samples = buffers.samples.reserve(&context, count_samples, MemoryUse::Upload)?;
         let mut layouts = Vec::new();
         let mut start = 0;
+        // Not on threads of rayon: this has the pass, and other tasks of these could wait for it.
+        let all: Vec<&Plane> = planes().collect();
+        let copies: Vec<Vec<u16>> = std::thread::scope(|scope| {
+            let copy = |plane| scope.spawn(move || with_border(plane));
+            let threads: Vec<_> = all.into_iter().map(copy).collect();
+            threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
+        });
+        let mut copies = copies.iter();
         for picture in input.pictures.iter().copied().chain(input.decoded) {
-            for plane in picture {
-                samples.host.write(start, &with_border(plane));
+            for (plane, copy) in picture.iter().zip(&mut copies) {
+                samples.host.write(start, copy);
                 let stride = plane.width + 2 * BORDER;
                 let offset = start + BORDER * stride + BORDER;
                 layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));

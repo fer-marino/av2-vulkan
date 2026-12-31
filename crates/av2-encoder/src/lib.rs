@@ -22,6 +22,7 @@ mod motion;
 mod plan;
 mod recon;
 mod schedule;
+mod threads;
 mod transform;
 mod trial;
 mod warp;
