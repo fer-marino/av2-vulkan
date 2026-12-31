@@ -34,7 +34,8 @@ pub struct TrialBlock {
     pub size: u32,
     /// Decoded samples above right | below left << 16, for luma and for chroma
     pub beyond: [u32; 2],
-    /// Where the samples of the squares of 16, 32 and 64 around the block are, or [`NO_PLACE`]
+    /// Where the samples of the squares of 16, 32 and 64 around the block are, or [`NO_PLACE`]. The
+    /// upper 8 bits have the position of the square in the superblock in units of 4 samples, x first.
     pub places: [u32; 3],
 }
 

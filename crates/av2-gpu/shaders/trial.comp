@@ -24,7 +24,8 @@ struct Trial {
     // Decoded samples above right | below left << 16, for luma and for chroma
     uint beyond[2];
     // Where the samples of the squares of 16, 32 and 64 around the block are, if they have a place
-    // of their own. Else NONE.
+    // of their own, else NONE. The upper 8 bits have the position of the square in the superblock
+    // in units of 4 samples, x first: it is not always a multiple of the size.
     uint places[3];
 };
 // The best four of each, from the lowest byte
@@ -94,7 +95,10 @@ ivec2 luma_at, luma_size;
 // The place with the samples at a luma position, for a block at `luma_at`
 uint place_of(ivec2 at) {
     [[unroll]] for (int i = 0; i < 3; i++) {
-        if (trial.places[i] != NONE && at >> (4 + i) == luma_at >> (4 + i)) return trial.places[i];
+        uint place = trial.places[i];
+        ivec2 inside = at - (luma_at & ~63) - 4 * ivec2(place >> 24 & 15, place >> 28);
+        bool is_inside = all(greaterThanEqual(inside, ivec2(0))) && all(lessThan(inside, ivec2(16 << i)));
+        if (place != NONE && is_inside) return place & 0xffffff;
     }
     return NONE;
 }

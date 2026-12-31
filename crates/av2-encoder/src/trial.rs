@@ -143,7 +143,8 @@ impl Order {
                 let mut numbered = Vec::new();
                 for shape in ways {
                     let mut own = now.clone();
-                    own.places[w.ilog2() as usize - 4] = used as u32;
+                    let square = (x / 4 % 16) << 24 | (y / 4 % 16) << 28;
+                    own.places[w.ilog2() as usize - 4] = (used | square) as u32;
                     let mut path = Path::default();
                     let first = used;
                     used += 1;

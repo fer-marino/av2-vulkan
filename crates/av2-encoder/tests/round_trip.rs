@@ -121,6 +121,33 @@ fn groups_of_pictures_with_a_device() {
     assert_eq!(context.validation_errors(), 0);
 }
 
+/// What programs leave in device memory must not matter for later pictures.
+#[test]
+fn earlier_pictures_do_not_matter_with_a_device() {
+    let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
+    let size = (192, 128);
+    let large = picture(size.0 + 40, size.1 + 20, 8);
+    let mut other = picture(size.0 + 40, size.1 + 20, 8);
+    for plane in &mut other.planes {
+        plane.data.reverse();
+    }
+    let settings = Settings { q_index: 100, key_interval: 3, group: 2, fast: true };
+    let mut encoder = Encoder::new(size, 8, settings).unwrap();
+    encoder.use_device(&context).unwrap();
+    let mut encoded = Vec::new();
+    for source in [&large, &other, &large] {
+        for i in 0..3 {
+            encoded.extend(encoder.push(&moved(source, size, i)).unwrap());
+        }
+    }
+    encoded.extend(encoder.finish().unwrap());
+    let data: Vec<_> = encoded.iter().map(|encoded| &encoded.data).collect();
+    assert_eq!(data.len(), 9);
+    for i in 0..3 {
+        assert!(data[i] == data[6 + i], "frame {i}");
+    }
+}
+
 /// Checks that the decoder shows groups of pictures in order, as the encoder expects them. With a
 /// device, the encoder is fast.
 fn check_group(
