@@ -114,7 +114,9 @@ pub fn key_superblocks(
             numbers: &numbers,
             step: 1,
         })?;
-        let ways = if decoded.is_some() { WAYS } else { [1; 3] };
+        let v = |n: &str, or: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let ways = if decoded.is_some() { [v("K_W16", WAYS[0]), v("K_W32", WAYS[1]), v("K_WAYS", WAYS[2])] } else { [1; 3] };
+        let clock = std::time::Instant::now();
         let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
             let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
             shape(areas, costs, quant.lambda, ways)
@@ -122,6 +124,9 @@ pub fn key_superblocks(
         let shapes: Vec<Shape> =
             output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
         let schedule = Schedule::new(source, &shapes);
+        let blocks = (schedule.blocks.len(), schedule.nodes.len(), schedule.steps.len(), schedule.places);
+        eprintln!("schedule {:?} {blocks:?}", clock.elapsed());
+        let clock = std::time::Instant::now();
         let output = try_blocks(&TrialInput {
             source,
             bit_depth,
@@ -133,6 +138,7 @@ pub fn key_superblocks(
             steps: &schedule.steps,
             places: schedule.places,
         })?;
+        eprintln!("try_blocks {:?}", clock.elapsed());
         if decoded.is_some() {
             return Ok(schedule.planned(&output).into_iter().map(Known::planned).collect());
         }
@@ -188,6 +194,9 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
             list.extend(sums.into_iter().map(division));
         }
         list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let margin: f32 = std::env::var("K_M").ok().and_then(|v| v.parse().ok()).unwrap_or(1e9);
+        let least = list[0].cost;
+        list.retain(|d| d.cost <= least * (1.0 + margin));
         list.truncate(ways_of(i).unwrap_or(most));
         lists[i] = list;
     }

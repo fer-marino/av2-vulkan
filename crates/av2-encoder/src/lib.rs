@@ -638,7 +638,9 @@ impl Encoder {
             )?),
             _ => None,
         };
+        let clock = std::time::Instant::now();
         let (trees, planes) = analysis.frame(known);
+        eprintln!("frame {} {:?}", task.order_hint, clock.elapsed());
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
