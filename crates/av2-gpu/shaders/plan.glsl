@@ -23,7 +23,7 @@ struct Warp {
 // x, y, width and height in bytes, and the area that this one is a part of. Larger ones first.
 layout(std430, binding = 2) readonly buffer Areas { uvec2 areas[]; };
 // Two vectors for each superblock and reference
-layout(std430, binding = 3) readonly buffer Starts { int starts[]; };
+layout(std430, binding = 3) buffer Starts { int starts[]; };
 layout(std430, binding = 4) readonly buffer Numbers {
     float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
     float weights[3];

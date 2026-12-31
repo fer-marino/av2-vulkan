@@ -1,7 +1,7 @@
 //! Lets a device look at all blocks that a frame can have, before it is known what is around them.
 //! What it finds leaves few choices to [`crate::analysis`].
 use crate::analysis::{Area, Inter, Known, PARTITIONS, parts, tx_of};
-use crate::motion::{Mv, ReferenceBits, Search, Vectors};
+use crate::motion::{Mv, ReferenceBits, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
 use crate::{Error, Passes, SUPERBLOCK, lock};
@@ -83,17 +83,21 @@ fn list() -> Vec<PlanArea> {
     list.map(area).collect()
 }
 
-/// A vector for each block of 16x16 samples, for each search. `references` are the pictures of these.
+/// A vector for each block of 16x16 samples in each reference. They are multiples of `step`, and a
+/// bit is worth `lambda` absolute differences.
 pub fn vectors(
     device: &Passes,
     source: &Plane,
-    searches: &[Search],
     references: &[&Plane],
     bit_depth: u32,
+    (lambda, step): (f32, i32),
 ) -> Result<Vec<Vec<Mv>>, Error> {
     const BLOCK: usize = 16;
     const IN_ROW: usize = SUPERBLOCK / BLOCK;
-    let Some(search) = searches.first() else { return Ok(Vec::new()) };
+    let count = references.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
     let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
     let parts = (0..IN_ROW * IN_ROW).map(|i| PlanArea {
         at: (i % IN_ROW * BLOCK, i / IN_ROW * BLOCK),
@@ -102,10 +106,6 @@ pub fn vectors(
     });
     let whole = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
-    let starts = |i: usize| {
-        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-        searches.iter().map(move |search| search.starts(at))
-    };
     let pictures = [source].into_iter().chain(references.iter().copied());
     let output = run_whole(
         device,
@@ -116,9 +116,8 @@ pub fn vectors(
             has_tip: false,
             bit_depth,
             areas: &areas,
-            starts: &(0..rows * columns).flat_map(starts).collect::<Vec<_>>(),
-            numbers: &PlanNumbers { lambda_root: search.lambda, ..Default::default() },
-            step: search.step,
+            numbers: &PlanNumbers { lambda_root: lambda, ..Default::default() },
+            step,
             only_vectors: true,
             parts: std::slice::from_ref(&(0..rows * columns)),
         },
@@ -128,11 +127,11 @@ pub fn vectors(
         let vector = |(x, y): (usize, usize)| {
             let superblock = y / IN_ROW * columns + x / IN_ROW;
             let area = 1 + y % IN_ROW * IN_ROW + x % IN_ROW;
-            output.found[(superblock * areas.len() + area) * searches.len() + reference].mv()
+            output.found[(superblock * areas.len() + area) * count + reference].mv()
         };
         blocks.map(vector).collect()
     };
-    Ok((0..searches.len()).map(vectors).collect())
+    Ok((0..count).map(vectors).collect())
 }
 
 /// The least cost of an area with intra modes
@@ -216,7 +215,6 @@ impl<'a> Key<'a> {
                 has_tip: false,
                 bit_depth,
                 areas: &list(),
-                starts: &[],
                 numbers: &numbers,
                 step: 1,
                 only_vectors: false,
@@ -357,9 +355,6 @@ pub fn superblocks(
     let pictures: Vec<&[Plane]> = pictures.collect();
     let names = inter.sources.iter().map(|source| Some(source.name));
     let names: Vec<Option<u64>> = [None].into_iter().chain(names).collect();
-    let searches = || inter.sources.iter().map(|source| &source.search).chain(&inter.tip);
-    let starts = (0..rows * columns).flat_map(|i| searches().map(move |s| s.starts(position(i))));
-    let starts: Vec<[Mv; 2]> = starts.collect();
 
     let count = inter.sources.len();
     let is_past = |reference: usize| inter.sources[reference].distance > 0;
@@ -389,7 +384,6 @@ pub fn superblocks(
         has_tip: tip.is_some(),
         bit_depth,
         areas: &list(),
-        starts: &starts,
         numbers: &numbers,
         step: inter.step,
         only_vectors: false,
@@ -406,8 +400,8 @@ pub fn superblocks(
     Ok(run?)
 }
 
-/// What is known about a superblock, which has the number `superblock` in its part. `single_costs` are those of each reference. Ways to divide
-/// areas are kept up to `margin`.
+/// What is known about a superblock, which has the number `superblock` in its part. `single_costs`
+/// are those of each reference. Ways to divide areas are kept up to `margin`.
 fn known(
     areas: &Areas,
     output: &PlanOutput,
@@ -422,7 +416,9 @@ fn known(
         let (at, size) = areas.list[i];
         ((x + at.0, y + at.1), size)
     };
+    let starts = output.starts[superblock * references..][..references].to_vec();
     let mut known = Known::default();
+    known.starts = starts;
     let costs = &output.costs[superblock * count..][..count];
     let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
     let intra = &output.intra_costs[superblock * count..][..count];

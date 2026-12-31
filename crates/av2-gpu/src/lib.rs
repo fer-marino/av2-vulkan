@@ -15,7 +15,6 @@ mod forward;
 mod frame;
 mod grain;
 mod inter;
-mod me;
 mod plan;
 mod predict;
 mod program;
@@ -33,7 +32,6 @@ pub use filters::{FilterPass, FilterTimes, FilterTrials};
 pub use forward::{ForwardBlock, ForwardPass, LOG2_SIZES, coded, dct_shifts};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
-pub use me::{MeBlock, MotionPass, RADIUS, SMALL_RADIUS};
 pub use plan::{
     Found, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass, UNKNOWN,
 };

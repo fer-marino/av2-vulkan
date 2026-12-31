@@ -7,7 +7,7 @@ use std::{env, fs, path::Path, process::Command};
 const SHADERS: [&str; 21] = [
     "inverse_transform",
     "forward_transform",
-    "me",
+    "plan_start",
     "plan_motion",
     "plan_warp",
     "plan_cost",

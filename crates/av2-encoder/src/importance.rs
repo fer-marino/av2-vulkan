@@ -55,15 +55,13 @@ pub fn weights(
         let near: Vec<usize> = past.into_iter().chain(future).collect();
         let source = pictures[step.offset];
         let searches = near.iter().filter_map(|&i| references[i].as_ref());
-        let searches = searches
-            .map(|reference| {
-                Search::new(reference, source, lambda, 2, device.map(|passes| &passes.motion))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+        let searches: Vec<Search> = searches
+            .map(|reference| Search::new(reference, source, lambda, 2, device.is_some()))
+            .collect();
         let vectors = match device {
             Some(device) => {
                 let pictures: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
-                Some(plan::vectors(device, source, &searches, &pictures, bit_depth)?)
+                Some(plan::vectors(device, source, &pictures, bit_depth, (lambda, 2))?)
             }
             None => None,
         };

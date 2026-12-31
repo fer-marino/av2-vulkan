@@ -400,6 +400,9 @@ pub struct Known {
     pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
     pub searches: HashMap<Area, Vec<(f32, Mv)>>,
+    /// The vectors that searches begin with, for each reference and the interpolation. If they are
+    /// empty, the searches have them.
+    pub starts: Vec<[Mv; 2]>,
     pub pairs: HashMap<(Area, [i8; 2]), Vectors>,
     /// The best vector in the interpolation
     pub tips: HashMap<Area, Mv>,
@@ -989,9 +992,15 @@ impl<'a> Analysis<'a> {
             let found = self.planned(state, planned, &mut HashMap::default(), f32::INFINITY);
             return found.expect("there is no limit");
         }
-        let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
-            inter.sources.iter().map(|source| source.search.starts(at).to_vec()).collect()
+        let count = self.inter.map_or(0, |inter| {
+            if known.starts.is_empty() {
+                let searches = inter.sources.iter().map(|source| &source.search);
+                known.starts = searches.chain(&inter.tip).map(|search| search.starts(at)).collect();
+            }
+            inter.sources.len()
         });
+        let starts: Vec<Vec<Mv>> =
+            known.starts.iter().take(count).map(|starts| starts.to_vec()).collect();
         self.tree(state, known, at, BlockSize::B64X64, &starts)
     }
 
@@ -1374,6 +1383,7 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
+        let tip_starts = known.starts.last().copied().unwrap_or_default();
         let Known { searches, pairs, tips, trials, rough, fits, kinds, warps: models, .. } = known;
         let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
@@ -1413,7 +1423,7 @@ impl<'a> Analysis<'a> {
         if let Some(search) = inter.tip.as_ref().filter(|_| kinds[2]) {
             let mv = *tips.entry((at, size)).or_insert_with(|| {
                 let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
-                search.block(at, dims, &near.chain(search.starts(at)).collect::<Vec<_>>()).1
+                search.block(at, dims, &near.chain(tip_starts).collect::<Vec<_>>()).1
             });
             let wanted = Vectors { refs: [TIP, -1], mvs: [mv, [0; 2]], warp: None };
             consider(wanted, reference_bits.tip(), OPTIONS);

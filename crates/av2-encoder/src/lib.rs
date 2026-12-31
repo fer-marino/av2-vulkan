@@ -34,7 +34,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, DenoisePass, FilterTrials, MotionPass, PlanPass, TrialPass};
+use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,7 +183,6 @@ struct Place {
 
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
-    motion: Mutex<MotionPass>,
     denoise: Mutex<DenoisePass>,
     /// While the device works for one frame, the host prepares another.
     plans: [Mutex<PlanPass>; 2],
@@ -320,7 +319,6 @@ impl Encoder {
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         let passes = Passes {
-            motion: Mutex::new(MotionPass::new(context)?),
             denoise: Mutex::new(DenoisePass::new(context)?),
             plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
             trial: Mutex::new(TrialPass::new(context)?),
@@ -495,6 +493,7 @@ impl Past {
         let base = header.quant.base_q_idx;
         let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
         let lambda = quant.lambda.sqrt();
+        let has_device = self.device.is_some();
         let tip_reference;
         let mut tip_planes: Option<[Plane; 3]> = None;
         let mut inter = match &header.inter {
@@ -504,8 +503,7 @@ impl Past {
                 for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
-                    let pass = self.device.as_ref().map(|passes| &passes.motion);
-                    let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
+                    let search = Search::new(&slot.reference, &source[0], lambda, step, has_device);
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
@@ -530,11 +528,11 @@ impl Past {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
             let luma = interpolated(0);
             tip_reference = self.motion_reference(&luma);
-            if self.device.is_some() {
+            if has_device {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
-            let pass = self.device.as_ref().map(|passes| &passes.motion);
-            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
+            inter.tip =
+                Some(Search::new(&tip_reference, &source[0], lambda, inter.step, has_device));
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let key = match self.device.as_deref() {

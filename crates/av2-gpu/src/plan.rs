@@ -123,8 +123,6 @@ pub struct PlanInput<'a> {
     pub bit_depth: u32,
     /// Parents come first, and areas with fewer areas around them.
     pub areas: &'a [PlanArea],
-    /// For each superblock and reference
-    pub starts: &'a [[[i32; 2]; 2]],
     pub numbers: &'a PlanNumbers,
     /// Vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
@@ -136,6 +134,8 @@ pub struct PlanInput<'a> {
 
 /// The results for each superblock of a part and area
 pub struct PlanOutput {
+    /// The vectors that the search begins with, for each superblock and reference
+    pub starts: Vec<[[i32; 2]; 2]>,
     /// For each reference
     pub found: Vec<Found>,
     pub pairs: Vec<Pair>,
@@ -174,7 +174,8 @@ struct Buffers {
     new_samples: Option<Buffer<u16>>,
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
-    starts: Staged<i32>,
+    starts: Staged<[i32; 2]>,
+    small: Option<Buffer<u16>>,
     numbers: Staged<PlanNumbers>,
     found: Staged<Found>,
     pairs: Staged<Pair>,
@@ -220,14 +221,17 @@ pub struct PlanPass {
 
 impl PlanPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
-        let shaders: [(_, &[u32]); 5] = [
+        let shaders: [(_, &[u32]); 8] = [
             (shader!("plan_motion"), &[0, depth]),
             (shader!("plan_motion"), &[1, depth]),
             (shader!("plan_warp"), &[depth]),
             (shader!("plan_cost"), &[KINDS as u32, depth]),
             (shader!("plan_intra"), &[depth]),
+            (shader!("plan_start"), &[0]),
+            (shader!("plan_start"), &[1]),
+            (shader!("plan_start"), &[2]),
         ];
-        Program::new(context, 10, 28, &shaders)
+        Program::new(context, 11, 28, &shaders)
     }
 
     /// Compiles the shaders for a bit depth, which otherwise the first frame does.
@@ -334,11 +338,14 @@ impl PlanPass {
         });
         let areas: Vec<[u32; 2]> = areas.collect();
         let area_buffer = buffers.areas.upload(&context, &areas)?;
-        let starts: Vec<i32> = input.starts.iter().flatten().map(|&mv| pack(mv)).collect();
-        assert_eq!(starts.len(), 2 * superblocks * references);
-        let start_buffer = buffers.starts.upload(&context, &starts)?;
+        // A quarter of the width and height, with a border
+        let small_size = (source.width / 4 + BORDER / 2) * (source.height / 4 + BORDER / 2);
+        let count_small = small_size * input.pictures.len();
+        let small =
+            Buffer::reserve(&mut buffers.small, &context, count_small, MemoryUse::Device)?.raw;
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         let result = MemoryUse::Readback;
+        let starts = buffers.starts.reserve(&context, superblocks * references, result)?;
         let found = buffers.found.reserve(&context, count * references, result)?;
         let pairs = buffers.pairs.reserve(&context, count, result)?;
         let costs = buffers.costs.reserve(&context, count, result)?;
@@ -348,13 +355,14 @@ impl PlanPass {
             samples.raw,
             layouts.device,
             area_buffer.device,
-            start_buffer.device,
+            starts.device,
             numbers.device,
             found.device,
             pairs.device,
             costs.device,
             warps.device,
             modes.device,
+            small,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -370,6 +378,7 @@ impl PlanPass {
         let values = |part: &Range<usize>, each: usize| {
             part.start * areas.len() * each..part.end * areas.len() * each
         };
+        let starts_of = |part: &Range<usize>| part.start * references..part.end * references;
         self.submission.reset()?;
         let mut points = Vec::new();
         for (i, part) in input.parts.iter().enumerate() {
@@ -388,10 +397,17 @@ impl PlanPass {
                     context.copy_regions(commands, upload.raw, samples.raw, &regions);
                     layouts.to_device(&context, commands);
                     area_buffer.to_device(&context, commands);
-                    start_buffer.to_device(&context, commands);
                     numbers.to_device(&context, commands);
                 }
                 program.push(commands, 0, &push);
+                if i == 0 && references > 0 {
+                    program.bind(commands, 5);
+                    for picture in 0..input.pictures.len() {
+                        program.push(commands, 0, &[picture as i32]);
+                        program.dispatch(commands, (small_size.div_ceil(2 * 64), 1));
+                    }
+                    wait();
+                }
                 let run = |shader: usize, first: usize, count: usize| {
                     program.push(commands, 0, &[first as i32]);
                     program.bind(commands, shader);
@@ -407,6 +423,10 @@ impl PlanPass {
                     }
                 };
                 if references > 0 {
+                    run(6, 0, references);
+                    run(7, 0, references);
+                    wait();
+                    starts.range_to_host(&context, commands, starts_of(part));
                     by_level(0, references);
                     found.range_to_host(&context, commands, values(part, references));
                 }
@@ -432,7 +452,9 @@ impl PlanPass {
         for (part, point) in input.parts.iter().zip(points) {
             context.wait(point)?;
             let results = if has_all { values(part, 1) } else { 0..0 };
+            let from = starts.host.slice_range(starts_of(part))?;
             let output = PlanOutput {
+                starts: from.iter().map(|mvs| mvs.map(unpack)).collect(),
                 found: found.host.slice_range(values(part, references))?.to_vec(),
                 pairs: pairs.host.slice_range(results.clone())?.to_vec(),
                 costs: costs.host.slice_range(results.clone())?.to_vec(),

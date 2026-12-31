@@ -37,26 +37,26 @@ pub fn filter(
     let around = index.saturating_sub(range)..(index + range + 1).min(pictures.len());
     let mut others: Vec<usize> = around.filter(|&other| other != index).collect();
     others.sort_by_key(|other| other.abs_diff(index));
-    let vector = |search: &Search, i: usize| {
-        let at = (i % columns * BLOCK, i / columns * BLOCK);
-        let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
-        search.block(at, (BLOCK, BLOCK), &starts).1
-    };
-    let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
-    let references: Vec<Reference> = PREPARING.run(|| others.par_iter().map(reference).collect());
-    let pass = device.map(|passes| &passes.motion);
-    let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass);
-    let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
+    let lambda = 0.3 * step;
     let near: Vec<&[Plane; 3]> = others.iter().map(|&other| pictures[other]).collect();
     if near.is_empty() {
         return Ok(source.clone());
     }
     if let Some(device) = device {
         let luma: Vec<&Plane> = near.iter().map(|planes| &planes[0]).collect();
-        let vectors = &plan::vectors(device, &source[0], &searches, &luma, bit_depth)?;
+        let vectors = &plan::vectors(device, &source[0], &luma, bit_depth, (lambda, 1))?;
         let input = DenoiseInput { source, others: &near, vectors, bit_depth };
         return Ok(lock(&device.denoise).run(&input)?);
     }
+    let vector = |search: &Search, i: usize| {
+        let at = (i % columns * BLOCK, i / columns * BLOCK);
+        let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
+        search.block(at, (BLOCK, BLOCK), &starts).1
+    };
+    let reference = |planes: &&[Plane; 3]| Reference::of_few_blocks(&planes[0], bit_depth);
+    let references: Vec<Reference> = PREPARING.run(|| near.par_iter().map(reference).collect());
+    let search = |reference| Search::new(reference, &source[0], lambda, 1, false);
+    let searches: Vec<Search> = references.iter().map(search).collect();
     let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
     let vectors: Vec<Vec<Mv>> =
         PREPARING.run(|| searches.iter().map(|search| blocks(search).collect()).collect());

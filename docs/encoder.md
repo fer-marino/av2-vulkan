@@ -39,7 +39,7 @@ still run on the CPU.
 1. `motion.rs` interpolates each reference between its samples, and finds two
    vectors for each superblock: the best of a dense search within 16 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
-   dense search runs on the GPU (`MotionPass`). The interpolation of the
+   dense search runs on the GPU (`PlanPass`). The interpolation of the
    whole frame (TIP) is searched like another reference. Vectors have 1/8 sample up to a
    quantizer index of 130, and 1/4 sample above it.
    `warp.rs` fits warps to blocks: from the gradients of the prediction and what is left of the
