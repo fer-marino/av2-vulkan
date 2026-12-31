@@ -314,12 +314,13 @@ impl Encoder {
 
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
-        self.schedule.use_device(Passes {
+        let passes = Passes {
             motion: Mutex::new(MotionPass::new(context)?),
             plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
             trial: Mutex::new(TrialPass::new(context)?),
             filter: Mutex::new(FilterTrials::new(context)?),
-        });
+        };
+        self.schedule.use_device(context, passes);
         Ok(())
     }
 

@@ -121,6 +121,17 @@ pub struct TrialPass {
 }
 
 impl TrialPass {
+    fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
+        let stages = [0, 1, 2, 3, 4].map(|stage| [stage, depth]);
+        let shaders = stages.each_ref().map(|stage| (shader!("trial"), &stage[..]));
+        Program::new(context, 14, 17 * 4, &shaders)
+    }
+
+    /// Compiles the shaders for a bit depth, which otherwise the first key frame does.
+    pub fn load(context: &Arc<Context>, depth: u32) -> Result<()> {
+        Self::program(context, depth).map(drop)
+    }
+
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         Ok(Self {
             context: context.clone(),
@@ -139,9 +150,7 @@ impl TrialPass {
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
-            let stages = [0, 1, 2, 3, 4].map(|stage| [stage, depth]);
-            let shaders = stages.each_ref().map(|stage| (shader!("trial"), &stage[..]));
-            self.program = Some((depth, Program::new(&context, 14, 17 * 4, &shaders)?));
+            self.program = Some((depth, Self::program(&context, depth)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
 

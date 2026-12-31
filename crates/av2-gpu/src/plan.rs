@@ -174,6 +174,22 @@ pub struct PlanPass {
 }
 
 impl PlanPass {
+    fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
+        let shaders: [(_, &[u32]); 5] = [
+            (shader!("plan_motion"), &[0, depth]),
+            (shader!("plan_motion"), &[1, depth]),
+            (shader!("plan_warp"), &[depth]),
+            (shader!("plan_cost"), &[KINDS as u32, depth]),
+            (shader!("plan_intra"), &[depth]),
+        ];
+        Program::new(context, 10, 28, &shaders)
+    }
+
+    /// Compiles the shaders for a bit depth, which otherwise the first frame does.
+    pub fn load(context: &Arc<Context>, depth: u32) -> Result<()> {
+        Self::program(context, depth).map(drop)
+    }
+
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         Ok(Self {
             context: context.clone(),
@@ -187,14 +203,7 @@ impl PlanPass {
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
-            let shaders: [(_, &[u32]); 5] = [
-                (shader!("plan_motion"), &[0, depth]),
-                (shader!("plan_motion"), &[1, depth]),
-                (shader!("plan_warp"), &[depth]),
-                (shader!("plan_cost"), &[KINDS as u32, depth]),
-                (shader!("plan_intra"), &[depth]),
-            ];
-            self.program = Some((depth, Program::new(&context, 10, 28, &shaders)?));
+            self.program = Some((depth, Self::program(&context, depth)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
 
