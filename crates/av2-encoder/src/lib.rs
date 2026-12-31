@@ -581,7 +581,15 @@ impl Past {
                 let candidates = MotionCandidates::new(&seq, &header, refs, saved);
                 let closest = inter.closest.map(|reference| reference.unwrap_or(0).into());
                 let has_tip = inter.tip.mode == TipFrameMode::AsReference;
-                Some(analysis::Inter { sources, candidates, closest, has_tip, tip: None, step })
+                Some(analysis::Inter {
+                    sources,
+                    candidates,
+                    closest,
+                    has_tip,
+                    tip: None,
+                    tip_planes: None,
+                    step,
+                })
             }
             None => None,
         };
@@ -593,6 +601,7 @@ impl Past {
             if has_device {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
+            inter.tip_planes = tip_planes.as_ref();
             inter.tip =
                 Some(Search::new(&tip_reference, &source[0], lambda, inter.step, has_device));
         }

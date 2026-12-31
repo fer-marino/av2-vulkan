@@ -553,9 +553,14 @@ pub struct Inter<'a> {
     pub has_tip: bool,
     /// The search in the interpolation of the whole frame, once there is one
     pub tip: Option<Search<'a>>,
+    /// The interpolation itself, if all planes are known
+    pub tip_planes: Option<&'a [Plane; 3]>,
     /// New vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
 }
+
+/// The size of the parts that the interpolation of a frame has: that of [`tip_part`] for large blocks
+const TIP_PART: usize = 16;
 
 impl Inter<'_> {
     /// The difference between the source and the prediction of a plane.
@@ -591,6 +596,12 @@ impl Inter<'_> {
         let ss = usize::from(plane > 0);
         let block = BlockSize::from_dims((size.0 << ss, size.1 << ss)).expect("a block");
         let part = tip_part(block) >> ss;
+        if let Some(planes) = self.tip_planes
+            && (mv, part << ss) == ([0; 2], TIP_PART)
+            && (at.0 | at.1) % part == 0
+        {
+            return crop(&planes[plane], at, size);
+        }
         let max = (1 << bit_depth) - 1;
         let mut result = vec![0; size.0 * size.1];
         for y in (0..size.1).step_by(part) {
@@ -850,10 +861,18 @@ impl Progress {
 /// The samples of a block in all planes
 fn copy(planes: &[Plane; 3], (x, y): (usize, usize), size: BlockSize) -> [Vec<u16>; 3] {
     std::array::from_fn(|i| {
-        let (ss, plane) = (usize::from(i > 0), &planes[i]);
-        let rows = plane.data[(y >> ss) * plane.stride + (x >> ss)..].chunks(plane.stride);
-        rows.take(size.height() >> ss).flat_map(|row| &row[..size.width() >> ss]).copied().collect()
+        let ss = usize::from(i > 0);
+        crop(&planes[i], (x >> ss, y >> ss), (size.width() >> ss, size.height() >> ss))
     })
+}
+
+/// The samples of a block
+fn crop(plane: &Plane, (x, y): (usize, usize), (w, h): (usize, usize)) -> Vec<u16> {
+    let mut result = Vec::with_capacity(w * h);
+    for row in plane.data[y * plane.stride + x..].chunks(plane.stride).take(h) {
+        result.extend_from_slice(&row[..w]);
+    }
+    result
 }
 
 /// The counterpart of [`copy`]
