@@ -797,6 +797,7 @@ type Way = ((usize, usize), usize, Known);
 
 /// How far the superblocks of a frame are
 struct Progress {
+    busy: (f64, f64),
     /// What is known about those that have not started
     waiting: Vec<Option<Known>>,
     /// By their order: those that most others wait for come first
@@ -895,6 +896,7 @@ impl<'a> Analysis<'a> {
             is_done: vec![false; rows * columns],
             done: Vec::with_capacity(rows * columns),
             states: Vec::new(),
+            busy: (0.0, 0.0),
         };
         let count = progress.start((0, 0), (columns, rows));
         let progress = Mutex::new(progress);
@@ -902,6 +904,7 @@ impl<'a> Analysis<'a> {
             (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
         });
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
+        eprintln!("B {} {:.1} {:.1}", av2_gpu::timers::HINT.get(), progress.busy.0, progress.busy.1);
         let mut planes = first.planes;
         progress.done.sort_by_key(|done| (done.at.1, done.at.0));
         for done in &progress.done {
@@ -932,7 +935,9 @@ impl<'a> Analysis<'a> {
         }
         let count = state.count();
         state.start_superblock(at);
+        let t = av2_gpu::timers::now();
         let (cost, tree) = self.superblock(&mut state, &mut known, at);
+        let took = av2_gpu::timers::now() - t;
         let samples = copy(&state.planes, at, BlockSize::B64X64);
         state.forget(count, at, BlockSize::B64X64);
 
@@ -940,6 +945,8 @@ impl<'a> Analysis<'a> {
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let count = {
             let mut progress = lock();
+            progress.busy.0 += took;
+            progress.busy.1 = progress.busy.1.max(took);
             progress.states.push((state, position + news.len()));
             let (column, row) = (at.0 / SUPERBLOCK, at.1 / SUPERBLOCK);
             let (left, best) = &mut progress.tried[row * columns + column];

@@ -187,6 +187,7 @@ impl PlanPass {
     }
 
     pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
+        let t = crate::timers::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
@@ -261,6 +262,7 @@ impl PlanPass {
             depths.push(if i == 0 { 0 } else { depths[area.parent] + 1 });
         }
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
+        crate::timers::span("plan-upload", t);
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
             let push = [

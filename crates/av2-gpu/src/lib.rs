@@ -20,6 +20,7 @@ mod predict;
 mod program;
 mod team;
 mod trace;
+pub mod timers;
 mod transform;
 mod trial;
 
