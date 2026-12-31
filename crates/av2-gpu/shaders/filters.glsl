@@ -70,6 +70,7 @@ const uint SKIP = 1u << 10;
 // The edge is only between parts that were predicted on their own.
 const uint LEFT_WEAK = 1u << 11;
 const uint TOP_WEAK = 1u << 12;
+const uint WITHOUT_CDEF = 1u << 15;
 
 // Entries of a cell, which is a 64x64 luma area.
 const int CELL_SIZE = 10;
