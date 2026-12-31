@@ -37,11 +37,19 @@ void evaluate(int count, uint reference, int kind) {
     if (id < MOST) sums[id] = 0;
     barrier();
     ivec2 units = area.zw / 4;
-    int items = units.x * units.y * count;
+    int all = units.x * units.y;
+    // A part of the samples of large areas is enough to compare vectors.
+    int skip = kind == SQUARED || all < 32 ? 1 : all < 128 ? 2 : 4;
+    int items = all / skip * count;
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     for (int i = int(id); i < items; i += 64) {
         int which = i % count, c = i / count;
-        ivec2 at = area.xy + 4 * ivec2(c % units.x, c / units.x);
+        c *= skip;
+        ivec2 unit_at = ivec2(c % units.x, c / units.x);
+        // They are at other places in each row.
+        int shift = skip == 4 ? unit_at.y * 2 + unit_at.y / 2 : unit_at.y;
+        if (skip > 1) unit_at.x = (unit_at.x + shift % skip) % units.x;
+        ivec2 at = area.xy + 4 * unit_at;
         [[unroll]] for (int y = 0; y < 4; y++) target[y] = samples_at(source, at + ivec2(0, y));
         [[dont_unroll]] for (int list = other >= 0 ? 1 : 0; list >= 0; list--) {
             ivec2 mv = list == 1 ? other_mv : candidates[which];
@@ -66,6 +74,7 @@ void evaluate(int count, uint reference, int kind) {
             [[unroll]] for (int y = 0; y < 4; y++) total += abs(target[y] - unit[y]);
             sum = uint(8.0 * dot(total, vec4(1.0)));
         }
+        sum *= skip;
         ADD(sums[which], sum);
     }
     barrier();
