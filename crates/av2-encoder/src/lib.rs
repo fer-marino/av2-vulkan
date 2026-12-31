@@ -38,7 +38,7 @@ use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -184,17 +184,49 @@ struct Place {
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
     denoise: Mutex<DenoisePass>,
-    /// While the device works for one frame, the host prepares another.
-    plans: [Mutex<PlanPass>; 2],
+    plans: Plans,
     trial: Mutex<TrialPass>,
     filter: Mutex<FilterTrials>,
 }
 
-impl Passes {
-    /// A plan that no other frame uses, if there is one
-    fn plan(&self) -> MutexGuard<'_, PlanPass> {
-        let free = self.plans.iter().find_map(|plan| plan.try_lock().ok());
-        free.unwrap_or_else(|| lock(&self.plans[0]))
+/// How many frames can have a plan on the device at the same time. While it works for one, the host
+/// brings it the pictures of the next one and reads the results of the last one.
+const PLANS: usize = 3;
+
+/// Passes that plan frames. Each frame gets one that no other has at the time.
+struct Plans {
+    free: Mutex<Vec<PlanPass>>,
+    freed: Condvar,
+}
+
+impl Plans {
+    fn new(context: &Arc<Context>) -> Result<Self> {
+        let passes = (0..PLANS).map(|_| PlanPass::new(context));
+        let free = Mutex::new(passes.collect::<std::result::Result<_, _>>()?);
+        Ok(Self { free, freed: Condvar::new() })
+    }
+
+    /// Runs `work` with a pass. It must not wait for threads that could wait for a pass.
+    fn with<R>(&self, work: impl FnOnce(&mut PlanPass) -> R) -> R {
+        /// Returns the pass even after a panic.
+        struct Used<'a>(&'a Plans, Option<PlanPass>);
+        impl Drop for Used<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.free).extend(self.1.take());
+                self.0.freed.notify_one();
+            }
+        }
+        // The one that was used last has room for the pictures.
+        let mut free = lock(&self.free);
+        let pass = loop {
+            match free.pop() {
+                Some(pass) => break pass,
+                None => free = self.freed.wait(free).unwrap_or_else(|error| error.into_inner()),
+            }
+        };
+        drop(free);
+        let mut used = Used(self, Some(pass));
+        work(used.1.as_mut().expect("it is returned at the end"))
     }
 }
 
@@ -320,7 +352,7 @@ impl Encoder {
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         let passes = Passes {
             denoise: Mutex::new(DenoisePass::new(context)?),
-            plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
+            plans: Plans::new(context)?,
             trial: Mutex::new(TrialPass::new(context)?),
             filter: Mutex::new(FilterTrials::new(context)?),
         };

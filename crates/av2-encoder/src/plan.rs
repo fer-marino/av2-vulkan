@@ -177,7 +177,7 @@ fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
 /// The results if the input has a single part
 fn run_whole(device: &Passes, input: &PlanInput) -> Result<PlanOutput, Error> {
     let mut whole = None;
-    device.plan().run(input, |_, output| whole = Some(output))?;
+    device.plans.with(|pass| pass.run(input, |_, output| whole = Some(output)))?;
     whole.ok_or(Error::Unsupported("a plan without parts"))
 }
 
@@ -391,13 +391,13 @@ pub fn superblocks(
     };
     let limits = (quant.lambda, margin);
     // This has the pass, so it must not wait for threads of rayon.
-    let run = device.plan().run(&input, |part, output| {
+    let finish = |part: std::ops::Range<usize>, output: PlanOutput| {
         for (i, superblock) in part.enumerate() {
             let at = position(superblock);
             finish(superblock, known(areas, &output, i, at, &single_costs, limits));
         }
-    });
-    Ok(run?)
+    };
+    Ok(device.plans.with(|pass| pass.run(&input, finish))?)
 }
 
 /// What is known about a superblock, which has the number `superblock` in its part. `single_costs`

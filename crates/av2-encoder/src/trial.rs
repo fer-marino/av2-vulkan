@@ -7,6 +7,8 @@ use av2_bitstream::{BlockSize, Cfl, Partition};
 use av2_dsp::{intra::Site, intra::mode, plane::Plane};
 use av2_gpu::{NO_PLACE, TrialBlock, TrialNode, TrialOutput, TrialStep, TrialWay};
 use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// How many of the ways to divide a square that a device tried are compared exactly, and how much
 /// they may cost compared to the best by its estimate
@@ -47,8 +49,12 @@ enum Numbered {
 struct Order {
     blocks: Vec<(usize, TrialBlock)>,
     nodes: Vec<(usize, TrialNode, Vec<Tried>)>,
-    places: usize,
+    /// The first and the last step that need each place
+    places: Vec<(usize, usize)>,
 }
+
+/// A position in the picture, and a size
+type Rect = ((usize, usize), (usize, usize));
 
 /// A way to divide a square, and the blocks and nodes in it
 type Tried = (TrialWay, Vec<Item>);
@@ -62,8 +68,8 @@ enum Item {
 /// What is known when a part of a superblock begins
 #[derive(Clone)]
 struct Moment {
-    /// The step in which the next block can be done
-    step: usize,
+    /// For each 4x4 unit of the superblock, the first step that can use it
+    ready: [[usize; 16]; 16],
     /// Which 4x4 units of the superblock are coded: a bit for each column
     coded: [u16; 16],
     /// See [`TrialBlock::places`]
@@ -71,21 +77,56 @@ struct Moment {
 }
 
 /// The blocks and nodes of a way so far, and the bits for its divisions
-#[derive(Default)]
 struct Path {
     items: Vec<Item>,
     bits: f32,
+    /// The first step of a block in it, and the first one after all of it
+    first: usize,
+    end: usize,
+}
+
+impl Path {
+    fn new() -> Self {
+        Self { items: Vec::new(), bits: 0.0, first: usize::MAX, end: 0 }
+    }
+}
+
+impl Moment {
+    /// When a block can be done. `beyond` is as in [`TrialBlock`].
+    fn first_step(&self, ((x, y), (w, h)): Rect, beyond: [u32; 2]) -> usize {
+        let (column, row) = (x / 4 % 16, y / 4 % 16);
+        // In units of 4 luma samples
+        let more = |shift: u32| {
+            let samples = |ss: usize| (beyond[ss] >> shift & 0xffff) as usize;
+            samples(0).max(2 * samples(1)).div_ceil(4)
+        };
+        // Other superblocks are complete.
+        let above = row.checked_sub(1).map(|row| {
+            let end = (column + w / 4 + more(0)).min(16);
+            self.ready[row][column.saturating_sub(1)..end].iter().copied()
+        });
+        let left = column.checked_sub(1).map(|column| {
+            let end = (row + h / 4 + more(16)).min(16);
+            self.ready[row..end].iter().map(move |row| row[column])
+        });
+        above.into_iter().flatten().chain(left.into_iter().flatten()).max().unwrap_or(0)
+    }
+
+    fn finish(&mut self, ((x, y), (w, h)): Rect, step: usize) {
+        for row in &mut self.ready[y / 4 % 16..][..h / 4] {
+            row[x / 4 % 16..][..w / 4].fill(step);
+        }
+    }
 }
 
 impl Order {
-    /// Adds an area of a superblock. `used` is how many places are taken.
+    /// Adds an area of a superblock. Blocks are done as soon as those are that they predict from.
     fn add(
         &mut self,
         planes: &[Plane; 3],
         shape: &Shape,
         ((x, y), size): Area,
         now: &mut Moment,
-        used: usize,
         path: &mut Path,
     ) -> Numbered {
         let (w, h) = (size.width(), size.height());
@@ -110,8 +151,10 @@ impl Order {
                     beyond,
                     places: now.places,
                 };
-                self.blocks.push((now.step, block));
-                now.step += 1;
+                let step = now.first_step(((x, y), (w, h)), beyond);
+                self.blocks.push((step, block));
+                now.finish(((x, y), (w, h)), step + 1);
+                (path.first, path.end) = (path.first.min(step), path.end.max(step + 1));
                 let columns = ((1u32 << (w / 4)) - 1) << (x / 4 % 16);
                 for row in &mut now.coded[y / 4 % 16..][..h / 4] {
                     *row |= columns as u16;
@@ -124,7 +167,7 @@ impl Order {
                 let areas = analysis::parts(size, *partition).expect("can be divided");
                 let part = |(shape, (offset, size)): (&Shape, ((usize, usize), BlockSize))| {
                     let area = ((x + offset.0, y + offset.1), size);
-                    self.add(planes, shape, area, now, used, path)
+                    self.add(planes, shape, area, now, path)
                 };
                 Numbered::Parts(
                     size,
@@ -134,41 +177,41 @@ impl Order {
                 )
             }
             Shape::Best(ways) if ways.len() == 1 => {
-                self.add(planes, &ways[0], ((x, y), size), now, used, path)
+                self.add(planes, &ways[0], ((x, y), size), now, path)
             }
             Shape::Best(ways) => {
-                let mut used = used;
-                let mut end = now.step;
+                let mut end = 0;
                 let mut tried = Vec::new();
                 let mut numbered = Vec::new();
+                let mut first = usize::MAX;
                 for shape in ways {
                     let mut own = now.clone();
                     let square = (x / 4 % 16) << 24 | (y / 4 % 16) << 28;
-                    own.places[w.ilog2() as usize - 4] = (used | square) as u32;
-                    let mut path = Path::default();
-                    let first = used;
-                    used += 1;
-                    let before = self.places;
-                    self.places = used;
-                    let ways = self.add(planes, shape, ((x, y), size), &mut own, used, &mut path);
-                    // The next way is tried at the same time, so it needs other places.
-                    used = self.places;
-                    self.places = before.max(used);
-                    end = end.max(own.step);
+                    let place = self.places.len();
+                    own.places[w.ilog2() as usize - 4] = (place | square) as u32;
+                    self.places.push((0, 0));
+                    let mut path = Path::new();
+                    numbered.push(self.add(planes, shape, ((x, y), size), &mut own, &mut path));
+                    self.places[place].0 = path.first;
+                    end = end.max(path.end);
+                    first = first.min(path.first);
                     let way = TrialWay {
-                        place: first as u32,
+                        place: place as u32,
                         first_item: 0,
                         item_count: path.items.len() as u32,
                         bits: path.bits,
                     };
                     tried.push((way, path.items));
-                    numbered.push(ways);
+                }
+                for (way, _) in &tried {
+                    self.places[way.place as usize].1 = end;
                 }
                 for row in &mut now.coded[y / 4 % 16..][..h / 4] {
                     *row |= (((1u32 << (w / 4)) - 1) << (x / 4 % 16)) as u16;
                 }
-                // The chroma of the last blocks takes one more step.
-                now.step = end + 1;
+                // The chroma of the last blocks belongs to the same step as the node.
+                now.finish(((x, y), (w, h)), end + 1);
+                (path.first, path.end) = (path.first.min(first), path.end.max(end + 1));
                 let number = self.nodes.len();
                 let node = TrialNode {
                     position: (x | y << 16) as u32,
@@ -233,12 +276,13 @@ impl Schedule {
         let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
         let order = |(i, shape): (usize, &Shape)| {
             let mut order = Order::default();
-            let mut now = Moment { step: 0, coded: [0; 16], places: [NO_PLACE; 3] };
+            let mut now = Moment { ready: [[0; 16]; 16], coded: [0; 16], places: [NO_PLACE; 3] };
             let area = (position(i), BlockSize::B64X64);
-            let numbered = order.add(planes, shape, area, &mut now, 0, &mut Path::default());
+            let mut path = Path::new();
+            let numbered = order.add(planes, shape, area, &mut now, &mut path);
             // The chroma of the last block takes one more step, unless a node waited for it.
             let more = usize::from(!matches!(numbered, Numbered::Best(..)));
-            (order, numbered, now.step + more)
+            (order, numbered, path.end + more)
         };
         let orders: Vec<_> = shapes.par_iter().enumerate().map(order).collect();
 
@@ -256,20 +300,26 @@ impl Schedule {
         }
         let count = ends.iter().copied().max().unwrap_or(0) + 1;
 
-        // Superblocks take over the places of those that are complete.
-        let most = orders.iter().map(|(order, ..)| order.places).max().unwrap_or(0);
-        let mut by_start: Vec<usize> = (0..shapes.len()).collect();
-        by_start.sort_by_key(|&i| starts[i]);
-        let mut free_from: Vec<usize> = Vec::new();
-        let mut places = vec![0; shapes.len()];
-        for i in by_start {
-            let free = free_from.iter().position(|&from| from <= starts[i]);
-            let slot = free.unwrap_or(free_from.len());
-            if free.is_none() {
-                free_from.push(0);
+        // Ways take over the places of those that are complete.
+        let mut uses: Vec<(usize, usize, usize)> = Vec::new();
+        let mut first_places = Vec::with_capacity(shapes.len());
+        for ((order, ..), start) in orders.iter().zip(&starts) {
+            first_places.push(uses.len());
+            let absolute = |&(first, last): &(usize, usize)| (start + first, start + last);
+            for (first, last) in order.places.iter().map(absolute) {
+                uses.push((first, last, uses.len()));
             }
-            free_from[slot] = ends[i];
-            places[i] = slot * most;
+        }
+        let mut places = vec![0; uses.len()];
+        uses.sort_unstable();
+        let mut taken: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+        let mut place_count = 0;
+        for (first, last, i) in uses {
+            let free = taken.peek().is_some_and(|Reverse((last, _))| *last < first);
+            let free = if free { taken.pop() } else { None };
+            places[i] = free.map_or(place_count, |Reverse((_, place))| place);
+            place_count = place_count.max(places[i] + 1);
+            taken.push(Reverse((last, places[i])));
         }
 
         let mut first = Vec::with_capacity(shapes.len());
@@ -284,9 +334,14 @@ impl Schedule {
         let mut blocks: Vec<Option<TrialBlock>> = vec![None; moved_blocks.len()];
         let mut nodes: Vec<Option<TrialNode>> = vec![None; moved_nodes.len()];
         let (mut ways, mut items, mut numbered) = (Vec::new(), Vec::new(), Vec::new());
-        for (((order, shape, _), first), place) in orders.into_iter().zip(&first).zip(places) {
+        for (((order, shape, _), first), first_place) in
+            orders.into_iter().zip(&first).zip(first_places)
+        {
             let to_places = |own: [u32; 3]| {
-                own.map(|own| if own == NO_PLACE { own } else { own + place as u32 })
+                // The upper 8 bits are the position in the superblock.
+                let place =
+                    |own: u32| places[first_place + (own & 0xff_ffff) as usize] | own & 0xff00_0000;
+                own.map(|own| if own == NO_PLACE { own } else { place(own) })
             };
             for (i, (_, mut block)) in order.blocks.into_iter().enumerate() {
                 block.places = to_places(block.places);
@@ -297,7 +352,7 @@ impl Schedule {
                 node.first_way = ways.len() as u32;
                 nodes[moved_nodes[first[1] + i]] = Some(node);
                 for (mut way, own) in tried {
-                    way.place += place as u32;
+                    way.place = places[first_place + way.place as usize];
                     way.first_item = items.len() as u32;
                     ways.push(way);
                     items.extend(own.into_iter().map(|item| match item {
@@ -318,7 +373,7 @@ impl Schedule {
             ways,
             items,
             steps: (0..count).map(step).collect(),
-            places: most * free_from.len(),
+            places: place_count as usize,
             ends,
             shapes: numbered,
             first,
