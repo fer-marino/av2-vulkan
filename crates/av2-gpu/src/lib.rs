@@ -33,8 +33,7 @@ pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use me::{MeBlock, MotionPass, RADIUS, SMALL_RADIUS};
 pub use plan::{
-    Found, INTRA_MODES, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass,
-    UNKNOWN,
+    Found, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass, UNKNOWN,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 pub use trial::{

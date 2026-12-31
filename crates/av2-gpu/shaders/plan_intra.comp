@@ -1,26 +1,38 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
-// What it costs about to code each area of each superblock with each intra mode, if the source
-// or another picture was what is decoded around it. A workgroup looks at one area and mode, and finds the costs of luma
-// and of chroma. Edges are not filtered, and chroma is not predicted from luma.
+// What it costs about to code each area of each superblock with the best intra modes, if the source
+// or another picture was what is decoded around it. A workgroup looks at one area. It finds the
+// costs of the few modes with the smallest transformed differences, for luma and for chroma. Edges
+// are not filtered, and chroma is not predicted from luma.
 #include "atomics.glsl"
 #include "plan.glsl"
 #include "plan_transform.glsl"
 
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint MODES = 13;
-layout(constant_id = 1) const uint BIT_DEPTH = 8;
+const int MODES = 13;
+layout(constant_id = 0) const uint BIT_DEPTH = 8;
 const uint KINDS = 6; // of motion
 
 // The first ones have the numbers of the specification.
 const uint DC = 0, V = 1, H = 2, SMOOTH = 9, SMOOTH_V = 10, SMOOTH_H = 11, PAETH = 12;
-const float ANGLES[13] = {0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0};
+// How far the direction goes to the right for each row up, and down for each column left: the
+// cotangent and the tangent of the angle
+const vec2 SLOPES[MODES] = {
+    vec2(0), vec2(0), vec2(0), vec2(1), vec2(-1), vec2(-0.4244748, -2.3558524),
+    vec2(-2.3558524, -0.4244748), vec2(2.3558524, 0.4244748), vec2(0.4244748, 2.3558524),
+    vec2(0), vec2(0), vec2(0), vec2(0)
+};
+
+// How many modes have exact costs, for luma and for chroma
+const int MOST_EXACT = 3;
+const int EXACT[2] = {3, 2};
 
 // The samples above and to the left, beginning with the corner
 shared float above[130];
 shared float left[130];
-shared vec2 averages[64];
+shared uint edge_sum;
+shared uint differences[MODES];
 
 // Whether the area at `at` in the superblock comes before the one at `own`: areas are ordered by
 // quarters.
@@ -53,7 +65,7 @@ float between(bool is_left, float at) {
                    : mix(above[whole + 1], above[whole + 2], part);
 }
 
-float predicted(uint mode, vec2 slope, float average, ivec2 at, ivec2 size) {
+float predicted(int mode, vec2 slope, float average, ivec2 at, ivec2 size) {
     vec2 weights = 1.0 - (vec2(at) + 0.5) / vec2(size);
     weights *= weights;
     float a = above[at.x + 1], l = left[at.y + 1], corner = above[0];
@@ -68,51 +80,19 @@ float predicted(uint mode, vec2 slope, float average, ivec2 at, ivec2 size) {
         return distances.x <= distances.y && distances.x <= distances.z ? l
             : distances.y <= distances.z ? a : corner;
     }
-    // How far the direction goes to the right for each row up, and down for each column left
     vec2 from = vec2(at) + (vec2(at.yx) + 1.0) * slope;
     bool is_left = mode == H || mode == 7 || slope.x < 0.0 && from.x < -1.0;
     return is_left ? between(true, from.y) : between(false, from.x);
 }
 
-float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
-    uint id = gl_LocalInvocationIndex;
-    PlaneLayout source = layouts[plane];
-    load_edges(layouts[intra_layout + plane], at, size, inner, plane > 0 ? 1 : 0);
-    barrier();
-    averages[id] = vec2(id < size.x ? above[id + 1] : 0.0, id < size.y ? left[id + 1] : 0.0);
-    barrier();
-    float average = 0.0;
-    if (mode == DC) {
-        for (int i = 0; i < 64; i++) average += averages[i].x + averages[i].y;
-        average /= float(size.x + size.y);
-    }
-    float angle = radians(ANGLES[mode]);
-    vec2 slope = vec2(0.0);
-    if (mode >= 3 && mode < SMOOTH) slope = vec2(cos(angle) / sin(angle), sin(angle) / cos(angle));
-    ivec2 units = size / 4;
-    own_energy = 0.0;
-    for (int i = int(id); i < units.x * units.y; i += 64) {
-        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
-        vec4 residual[4];
-        for (int y = 0; y < 4; y++) {
-            vec4 row;
-            [[unroll]] for (int x = 0; x < 4; x++) {
-                row[x] = predicted(mode, slope, average, offset + ivec2(x, y), size);
-            }
-            residual[y] = samples_at(source, at + offset + ivec2(0, y)) - row;
-        }
-        store_unit(size, offset, residual);
-    }
-    return coded_cost(plane, size);
-}
-
 void main() {
-    uint superblock = gl_WorkGroupID.y;
-    uint index = first + gl_WorkGroupID.x / MODES, mode = gl_WorkGroupID.x % MODES;
+    max_sample = float((1 << BIT_DEPTH) - 1);
+    uint id = gl_LocalInvocationIndex;
+    uint superblock = gl_WorkGroupID.y, index = first + gl_WorkGroupID.x;
     uint packed = areas[index].x;
     ivec2 inner = ivec2(packed & 255, packed >> 8 & 255);
-    ivec2 at = 64 * ivec2(superblock % columns, superblock / columns) + inner;
-    ivec2 size = ivec2(packed >> 16 & 255, packed >> 24);
+    ivec2 luma_at = 64 * ivec2(superblock % columns, superblock / columns) + inner;
+    ivec2 luma_size = ivec2(packed >> 16 & 255, packed >> 24);
     // Most areas are predicted so well by motion that intra modes cannot be better.
     float most = 1e30;
     if (reference_count > 0) {
@@ -121,14 +101,79 @@ void main() {
         }
         most = most < UNKNOWN ? intra_most * most - lambda * intra_bits : -1.0;
     }
-    float cost[3] = {most < 0.0 ? 1e30 : 0.0, 1e30, 1e30};
-    for (uint plane = 0; plane < 3; plane++) {
-        if (cost[0] > most) break;
-        int ss = plane > 0 ? 1 : 0;
-        cost[plane] = plane_cost(plane, mode, at >> ss, size >> ss, inner);
+    vec2 best = vec2(1e30);
+    int chosen[MOST_EXACT] = {0, 0, 0};
+    float exact[MOST_EXACT] = {0.0, 0.0, 0.0};
+    barrier();
+    if (id < MODES) differences[id] = 0;
+    // Luma, then the differences of both chroma planes, then their costs
+    [[dont_unroll]] for (int part = 0; part < 5; part++) {
+        if (most < 0.0) break;
+        int plane = part < 3 ? part : part - 2, ss = plane > 0 ? 1 : 0;
+        ivec2 at = luma_at >> ss, size = luma_size >> ss, units = size / 4;
+        barrier();
+        PlaneLayout source = layouts[plane];
+        load_edges(layouts[intra_layout + plane], at, size, inner, ss);
+        if (id == 0) edge_sum = 0;
+        barrier();
+        uint own = (id < size.x ? uint(above[id + 1]) : 0) + (id < size.y ? uint(left[id + 1]) : 0);
+        ADD(edge_sum, own);
+        barrier();
+        float average = float(edge_sum) / float(size.x + size.y);
+        int count = part == 1 || part == 2 ? 0 : EXACT[ss];
+        [[dont_unroll]] for (int k = part < 3 ? -1 : 0; k < count; k++) {
+            bool is_rough = k < 0;
+            int modes = is_rough ? MODES : 1;
+            own_energy = 0.0;
+            for (int i = int(id); i < units.x * units.y * modes; i += 64) {
+                int mode = is_rough ? i % modes : chosen[k], c = i / modes;
+                ivec2 offset = 4 * ivec2(c % units.x, c / units.x);
+                vec2 slope = SLOPES[mode];
+                [[unroll]] for (int y = 0; y < 4; y++) {
+                    vec4 row;
+                    [[unroll]] for (int x = 0; x < 4; x++) {
+                        row[x] = predicted(mode, slope, average, offset + ivec2(x, y), size);
+                    }
+                    target[y] = samples_at(source, at + offset + ivec2(0, y));
+                    unit[y] = row;
+                }
+                if (is_rough) {
+                    ADD(differences[mode], transformed());
+                } else {
+                    vec4 residual[4];
+                    [[unroll]] for (int y = 0; y < 4; y++) residual[y] = target[y] - unit[y];
+                    store_unit(size, offset, residual);
+                }
+            }
+            if (!is_rough) {
+                exact[k] += coded_cost(plane, size);
+                continue;
+            }
+            barrier();
+            if (part == 1) continue;
+            uint used = 0;
+            for (int n = 0; n < MOST_EXACT; n++) {
+                uint least = 0xffffffff;
+                for (int mode = 0; mode < MODES; mode++) {
+                    if ((used >> mode & 1) == 0 && differences[mode] < least) {
+                        least = differences[mode];
+                        chosen[n] = mode;
+                    }
+                }
+                used |= 1 << chosen[n];
+            }
+        }
+        if (part == 0) {
+            for (int k = 0; k < EXACT[0]; k++) {
+                best.x = min(best.x, exact[k]);
+                exact[k] = 0.0;
+            }
+            barrier();
+            if (id < MODES) differences[id] = 0;
+            if (best.x > most) break;
+        } else if (part == 4) {
+            for (int k = 0; k < EXACT[1]; k++) best.y = min(best.y, exact[k]);
+        }
     }
-    if (gl_LocalInvocationIndex == 0) {
-        intra_costs[(superblock * area_count + index) * MODES + mode] =
-            vec2(cost[0], cost[1] + cost[2]);
-    }
+    if (id == 0) intra_costs[superblock * area_count + index] = best;
 }

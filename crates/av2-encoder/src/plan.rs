@@ -7,9 +7,7 @@ use crate::trial::{Schedule, Shape};
 use crate::{Error, Passes, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{
-    INTRA_MODES, PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN,
-};
+use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -132,9 +130,8 @@ pub fn vectors(
 }
 
 /// The least cost of an area with intra modes
-fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
-    let least = |i: usize| costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min);
-    least(0) + least(1) + INTRA_BITS * lambda
+fn intra_cost([luma, chroma]: [f32; 2], lambda: f32) -> f32 {
+    luma + chroma + INTRA_BITS * lambda
 }
 
 /// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
@@ -171,8 +168,8 @@ pub fn key_superblocks(
             only_vectors: false,
         })?;
         let ways = if decoded.is_some() { WAYS } else { [1; 3] };
-        let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
-            let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
+        let shape = |costs: &[[f32; 2]]| {
+            let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
             shape(areas, costs, quant.lambda, ways)
         };
         let shapes: Vec<Shape> =
@@ -377,14 +374,14 @@ fn known(
     }
     let intra = &output.intra_costs[superblock * count..][..count];
     for (i, (costs, intra)) in costs.iter().zip(intra).enumerate() {
-        if intra_cost(intra, lambda) > least(costs) * (1.0 + INTRA_MARGIN) {
+        if intra_cost(*intra, lambda) > least(costs) * (1.0 + INTRA_MARGIN) {
             known.never_intra.insert(area(i));
         }
     }
     let costs = costs.iter().zip(intra).map(|(costs, intra)| {
         // Source samples around a block predict it better than decoded ones, which makes up for the
         // modes that the device does not know.
-        (least(costs) + lambda).min(intra_cost(intra, lambda))
+        (least(costs) + lambda).min(intra_cost(*intra, lambda))
     });
     let costs = costs.collect();
     divide(areas, &mut known, (x, y), costs, lambda, (margin, DIVISIONS));

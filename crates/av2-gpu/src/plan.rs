@@ -16,9 +16,6 @@ pub const KINDS: usize = 6;
 /// The costs of areas that were skipped
 pub const UNKNOWN: f32 = 1e30;
 
-/// The intra modes of the specification without fine angles
-pub const INTRA_MODES: usize = 13;
-
 const SUPERBLOCK: usize = 64;
 
 /// How many samples around each plane are copies of the nearest ones, as in shaders/plan.glsl
@@ -139,7 +136,7 @@ pub struct PlanOutput {
     /// For the two best references
     pub warps: Vec<[Warp; 2]>,
     /// Of luma and of chroma
-    pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
+    pub intra_costs: Vec<[f32; 2]>,
 }
 
 fn with_border(plane: &Plane) -> Vec<u16> {
@@ -164,7 +161,7 @@ struct Buffers {
     found: Staged<Found>,
     pairs: Staged<Pair>,
     costs: Staged<[f32; KINDS]>,
-    intra_costs: Staged<[[f32; 2]; INTRA_MODES]>,
+    intra_costs: Staged<[f32; 2]>,
     warps: Staged<[Warp; 2]>,
 }
 
@@ -195,7 +192,7 @@ impl PlanPass {
                 (shader!("plan_motion"), &[1, depth]),
                 (shader!("plan_warp"), &[depth]),
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
-                (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
+                (shader!("plan_intra"), &[depth]),
             ];
             self.program = Some((depth, Program::new(&context, 10, 28, &shaders)?));
         }
@@ -281,7 +278,7 @@ impl PlanPass {
             program.push(commands, 0, &push);
             let intra = || {
                 program.bind(commands, 4);
-                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
+                program.dispatch(commands, (areas.len(), superblocks));
                 modes.to_host(&context, commands);
             };
             if references == 0 {
