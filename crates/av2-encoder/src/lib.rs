@@ -119,11 +119,15 @@ pub struct Settings {
     /// them comes first, and those between refer to pictures on both sides. This takes less data,
     /// but the encoder has to wait for the pictures.
     pub group: usize,
+    /// Divide pictures into blocks as the device plans it, without comparing other ways. This saves
+    /// more than half of the work of the host, but takes about 4% more data. Needs
+    /// [`Encoder::use_device`].
+    pub fast: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { q_index: 120, key_interval: 0, group: 1 }
+        Self { q_index: 120, key_interval: 0, group: 1, fast: false }
     }
 }
 
@@ -154,6 +158,8 @@ struct Slot {
 /// What is known about a picture before it is coded
 struct Task<'a> {
     source: &'a [Plane; 3],
+    /// [`Settings::fast`]
+    fast: bool,
     q_index: i32,
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
@@ -525,6 +531,7 @@ impl Past {
                 bit_depth,
                 &quant,
                 tip_planes.as_ref(),
+                task.fast,
             )?),
             (Some(device), None) => Some(plan::key_superblocks(
                 |input| Ok(device.plan().run(input)?),

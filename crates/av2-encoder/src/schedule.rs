@@ -158,6 +158,7 @@ impl Group {
         let boost = boost(weights, step.offset).unwrap_or(other);
         let task = Task {
             source,
+            fast: self.settings.fast,
             q_index: (self.settings.q_index - boost).max(1),
             order_hint: self.order_hint(step),
             is_reference: step.is_reference,

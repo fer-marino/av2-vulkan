@@ -286,6 +286,7 @@ pub fn superblocks(
     bit_depth: u32,
     quant: &Quantizers,
     tip: Option<&[Plane; 3]>,
+    fast: bool,
 ) -> Result<Vec<Known>, Error> {
     let areas = Areas::get();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
@@ -324,18 +325,20 @@ pub fn superblocks(
         only_vectors: false,
     })?;
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let known = |i| known(areas, &output, i, position(i), &single_costs, quant.lambda);
+    let margin = if fast { 0.0 } else { MARGIN };
+    let known = |i| known(areas, &output, i, position(i), &single_costs, (quant.lambda, margin));
     Ok((0..rows * columns).into_par_iter().map(known).collect())
 }
 
-/// What is known about a superblock. `single_costs` are those of each reference.
+/// What is known about a superblock. `single_costs` are those of each reference. Ways to divide
+/// areas are kept up to `margin`.
 fn known(
     areas: &Areas,
     output: &PlanOutput,
     superblock: usize,
     (x, y): (usize, usize),
     single_costs: &[f32],
-    lambda: f32,
+    (lambda, margin): (f32, f32),
 ) -> Known {
     let count = areas.list.len();
     let references = output.found.len() / output.pairs.len();
@@ -384,7 +387,7 @@ fn known(
         (least(costs) + lambda).min(intra_cost(intra, lambda))
     });
     let costs = costs.collect();
-    divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, DIVISIONS));
+    divide(areas, &mut known, (x, y), costs, lambda, (margin, DIVISIONS));
     known
 }
 

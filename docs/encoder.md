@@ -2,12 +2,13 @@
 
 `av2enc` encodes a Y4M file with 4:2:0 chroma and 8 or 10 bits, of any size:
 
-    cargo run --release --bin av2enc -- in.y4m out.obu <q> [frames] [key frame interval] [group]
+    cargo run --release --bin av2enc -- in.y4m out.obu <q> [frames] [key frame interval] [group] [fast]
 
 `q` is base_q_idx of the inter frames: 1 to 255, or 303 with 10 bits. 24 more double the
 distance between levels. Without an interval, only the first frame is a key frame.
 `group` is the number of pictures that are coded together, 1 to 16. With 1 there is no delay;
-more take less data. The library has the same as `Encoder` in `crates/av2-encoder`.
+more take less data. With `fast`, the GPU alone decides how pictures are divided into blocks:
+about 60% less work for the CPU, and 4% more data. The library has the same as `Encoder` in `crates/av2-encoder`.
 
 ## How it works
 

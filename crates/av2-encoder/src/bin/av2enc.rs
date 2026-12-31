@@ -67,7 +67,8 @@ fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output, q_index, rest @ ..] = &args[..] else {
         return Err(
-            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group]"
+            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group] \
+             [fast]"
                 .into(),
         );
     };
@@ -77,7 +78,12 @@ fn main() -> Result<(), Error> {
     let format @ (width, height, bit_depth) = read_header(&mut input)?;
     let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
     let group = rest.get(2).map_or(Ok(1), |group| group.parse())?;
-    let settings = Settings { q_index: q_index.parse()?, key_interval, group };
+    let fast = match rest.get(3).map(String::as_str) {
+        None => false,
+        Some("fast") => true,
+        Some(other) => return Err(format!("unknown setting: {other}").into()),
+    };
+    let settings = Settings { q_index: q_index.parse()?, key_interval, group, fast };
     let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
     if std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0") {
         encoder.use_device(&av2_gpu::Context::new()?)?;

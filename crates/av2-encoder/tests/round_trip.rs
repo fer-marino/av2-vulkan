@@ -108,36 +108,56 @@ fn inter_frames() {
     }
 }
 
-/// Checks that the decoder shows groups of pictures in order, as the encoder expects them.
 #[test]
 fn groups_of_pictures() {
-    for (size @ (width, height), bit_depth, group) in [((200, 136), 8, 8), ((131, 67), 10, 3)] {
-        let large = picture(width + 40, height + 20, bit_depth);
-        let settings = Settings { q_index: 120, key_interval: 13, group };
-        let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
-        let mut decoder = Decoder::default();
-        let (mut shown, mut expected) = (Vec::new(), Vec::new());
-        let mut take = |encoded: Vec<av2_encoder::Encoded>| {
-            for encoded in encoded {
-                for obu in ObuIter::new(&encoded.data) {
-                    shown.extend(decoder.decode(&obu.unwrap()).unwrap());
-                }
-                let first = if encoded.is_key { expected.len() } else { first_of(&expected) };
-                let index = first + encoded.order_hint as usize;
-                expected.resize(expected.len().max(index + 1), None);
-                expected[index] = Some(encoded.picture);
+    check_group((200, 136), 8, 8, None);
+    check_group((131, 67), 10, 3, None);
+}
+
+#[test]
+fn groups_of_pictures_with_a_device() {
+    let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
+    check_group((131, 67), 8, 4, Some(&context));
+    assert_eq!(context.validation_errors(), 0);
+}
+
+/// Checks that the decoder shows groups of pictures in order, as the encoder expects them. With a
+/// device, the encoder is fast.
+fn check_group(
+    size @ (width, height): (usize, usize),
+    bit_depth: u8,
+    group: usize,
+    device: Option<&std::sync::Arc<av2_gpu::Context>>,
+) {
+    let large = picture(width + 40, height + 20, bit_depth);
+    let fast = device.is_some();
+    let settings = Settings { q_index: 120, key_interval: 13, group, fast };
+    let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
+    if let Some(context) = device {
+        encoder.use_device(context).unwrap();
+    }
+    let mut decoder = Decoder::default();
+    let (mut shown, mut expected) = (Vec::new(), Vec::new());
+    let mut take = |encoded: Vec<av2_encoder::Encoded>| {
+        for encoded in encoded {
+            for obu in ObuIter::new(&encoded.data) {
+                shown.extend(decoder.decode(&obu.unwrap()).unwrap());
             }
-        };
-        for i in 0..23 {
-            take(encoder.push(&moved(&large, size, i)).unwrap());
+            let first = if encoded.is_key { expected.len() } else { first_of(&expected) };
+            let index = first + encoded.order_hint as usize;
+            expected.resize(expected.len().max(index + 1), None);
+            expected[index] = Some(encoded.picture);
         }
-        take(encoder.finish().unwrap());
-        assert_eq!((shown.len(), expected.len()), (23, 23));
-        for (i, (shown, expected)) in shown.iter().zip(&expected).enumerate() {
-            let expected = expected.as_ref().expect("a coded picture");
-            for (shown, expected) in shown.planes.iter().zip(&expected.planes) {
-                assert!(shown.data == expected.data, "picture {i}");
-            }
+    };
+    for i in 0..23 {
+        take(encoder.push(&moved(&large, size, i)).unwrap());
+    }
+    take(encoder.finish().unwrap());
+    assert_eq!((shown.len(), expected.len()), (23, 23));
+    for (i, (shown, expected)) in shown.iter().zip(&expected).enumerate() {
+        let expected = expected.as_ref().expect("a coded picture");
+        for (shown, expected) in shown.planes.iter().zip(&expected.planes) {
+            assert!(shown.data == expected.data, "picture {i}");
         }
     }
 }
