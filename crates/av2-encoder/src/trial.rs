@@ -193,6 +193,8 @@ pub struct Schedule {
     pub items: Vec<u32>,
     pub steps: Vec<TrialStep>,
     pub places: usize,
+    /// How many steps have to be complete for each superblock
+    pub ends: Vec<usize>,
     shapes: Vec<Numbered>,
     /// The first block and node of each superblock, before they were sorted by steps
     first: Vec<[usize; 2]>,
@@ -317,16 +319,16 @@ impl Schedule {
             items,
             steps: (0..count).map(step).collect(),
             places: most * free_from.len(),
+            ends,
             shapes: numbered,
             first,
             moved: [moved_blocks, moved_nodes],
         }
     }
 
-    /// The superblocks that are left to compare. `lambda` is what a bit costs.
-    pub fn planned(&self, output: &TrialOutput, lambda: f32) -> Vec<Planned> {
-        let shapes = self.shapes.iter().zip(&self.first);
-        shapes.map(|(shape, first)| self.best(output, shape, first, lambda)).collect()
+    /// What is left to compare of a superblock. `lambda` is what a bit costs.
+    pub fn planned(&self, output: &TrialOutput, superblock: usize, lambda: f32) -> Planned {
+        self.best(output, &self.shapes[superblock], &self.first[superblock], lambda)
     }
 
     fn best(

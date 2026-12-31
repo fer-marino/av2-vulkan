@@ -34,7 +34,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
+use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialInput, TrialOutput, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -536,7 +536,7 @@ impl Past {
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let known = match (self.device.as_deref(), &inter) {
-            (Some(device), Some(inter)) => Some(plan::superblocks(
+            (Some(device), Some(inter)) => plan::superblocks(
                 |input| Ok(device.plan().run(input)?),
                 inter,
                 source,
@@ -544,17 +544,30 @@ impl Past {
                 &quant,
                 tip_planes.as_ref(),
                 task.fast,
-            )?),
-            (Some(device), None) => Some(plan::key_superblocks(
-                |input| Ok(device.plan().run(input)?),
-                |input| Ok(lock(&device.trial).run(input)?),
-                source,
-                bit_depth,
-                &quant,
-            )?),
-            _ => None,
+            )?,
+            _ => {
+                let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
+                (0..count).map(|_| analysis::Known::default()).collect()
+            }
         };
-        let (trees, planes) = analysis.frame(known);
+        let (trees, planes) = match self.device.as_deref().filter(|_| is_key) {
+            Some(device) => {
+                let key = plan::Key::new(
+                    |input| Ok(device.plan().run(input)?),
+                    source,
+                    bit_depth,
+                    &quant,
+                )?;
+                let run = |input: &TrialInput, finish: &dyn Fn(usize, &TrialOutput)| {
+                    Ok(lock(&device.trial).run(input, finish)?)
+                };
+                analysis.frame(|finish| key.superblocks(run, finish))?
+            }
+            None => analysis.frame(|finish| {
+                known.into_iter().enumerate().for_each(|(i, known)| finish(i, known));
+                Ok(())
+            })?,
+        };
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));

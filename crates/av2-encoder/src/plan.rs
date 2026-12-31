@@ -9,6 +9,7 @@ use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 /// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
@@ -170,48 +171,78 @@ fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
     })
 }
 
-/// Chooses the modes and the division of all superblocks of a key frame on a device.
-pub fn key_superblocks(
-    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
-    try_blocks: impl FnOnce(&TrialInput) -> Result<TrialOutput, Error>,
-    source: &[Plane; 3],
+/// How a device chooses the modes and the division of the superblocks of a key frame
+pub struct Key<'a> {
+    source: &'a [Plane; 3],
     bit_depth: u32,
-    quant: &Quantizers,
-) -> Result<Vec<Known>, Error> {
-    let areas = Areas::get();
-    let numbers = quant.numbers();
-    // The estimates are much better with noise as in decoded samples around the areas.
-    let decoded = coded_alone(source, quant);
-    let output = run(&PlanInput {
-        pictures: &[source],
-        names: &[],
-        decoded: Some(&decoded[..]),
-        has_tip: false,
-        bit_depth,
-        areas: &list(),
-        starts: &[],
-        numbers: &numbers,
-        step: 1,
-        only_vectors: false,
-    })?;
-    let shape = |costs: &[[f32; 2]]| {
-        let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
-        shape(areas, costs, quant.lambda, WAYS)
-    };
-    let shapes: Vec<Shape> = output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
-    let schedule = Schedule::new(source, &shapes);
-    let output = try_blocks(&TrialInput {
-        source,
-        bit_depth,
-        numbers: &numbers,
-        blocks: &schedule.blocks,
-        nodes: &schedule.nodes,
-        ways: &schedule.ways,
-        items: &schedule.items,
-        steps: &schedule.steps,
-        places: schedule.places,
-    })?;
-    Ok(schedule.planned(&output, quant.lambda).into_iter().map(Known::planned).collect())
+    lambda: f32,
+    numbers: PlanNumbers,
+    schedule: Schedule,
+}
+
+impl<'a> Key<'a> {
+    /// Finds good ways to divide the superblocks.
+    pub fn new(
+        run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
+        source: &'a [Plane; 3],
+        bit_depth: u32,
+        quant: &Quantizers,
+    ) -> Result<Self, Error> {
+        let areas = Areas::get();
+        let numbers = quant.numbers();
+        // The estimates are much better with noise as in decoded samples around the areas.
+        let decoded = coded_alone(source, quant);
+        let output = run(&PlanInput {
+            pictures: &[source],
+            names: &[],
+            decoded: Some(&decoded[..]),
+            has_tip: false,
+            bit_depth,
+            areas: &list(),
+            starts: &[],
+            numbers: &numbers,
+            step: 1,
+            only_vectors: false,
+        })?;
+        let shape = |costs: &[[f32; 2]]| {
+            let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
+            shape(areas, costs, quant.lambda, WAYS)
+        };
+        let shapes: Vec<Shape> =
+            output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
+        let schedule = Schedule::new(source, &shapes);
+        Ok(Self { source, bit_depth, lambda: quant.lambda, numbers, schedule })
+    }
+
+    /// Tries these. Passes the superblocks to `finish` as soon as they are complete.
+    pub fn superblocks(
+        &self,
+        try_blocks: impl FnOnce(&TrialInput, &dyn Fn(usize, &TrialOutput)) -> Result<(), Error>,
+        finish: &dyn Fn(usize, Known),
+    ) -> Result<(), Error> {
+        let schedule = &self.schedule;
+        let complete = Cell::new(0);
+        let next = |steps: usize, output: &TrialOutput| {
+            let new = complete.replace(steps)..steps;
+            for (i, end) in schedule.ends.iter().enumerate() {
+                if new.contains(&(end - 1)) {
+                    finish(i, Known::planned(schedule.planned(output, i, self.lambda)));
+                }
+            }
+        };
+        let input = TrialInput {
+            source: self.source,
+            bit_depth: self.bit_depth,
+            numbers: &self.numbers,
+            blocks: &schedule.blocks,
+            nodes: &schedule.nodes,
+            ways: &schedule.ways,
+            items: &schedule.items,
+            steps: &schedule.steps,
+            places: schedule.places,
+        };
+        try_blocks(&input, &next)
+    }
 }
 
 /// A way to divide an area by its estimated cost, with the number of the way for each part

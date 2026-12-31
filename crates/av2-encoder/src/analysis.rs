@@ -1,11 +1,11 @@
 //! Chooses the blocks of each superblock and their modes.
-use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
 use crate::threads::ANALYSIS;
 use crate::transform::satd;
 use crate::trial::Planned;
 use crate::warp::{self, Fitted};
+use crate::{Error, SUPERBLOCK};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
     BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
@@ -881,9 +881,12 @@ impl<'a> Analysis<'a> {
     }
 
     /// Finds the best way to code all superblocks. Each starts as soon as those are done that it
-    /// needs. Also returns the decoded samples without filters. `known` is what is known about
-    /// each superblock before, if anything is.
-    pub fn frame(&self, known: Option<Vec<Known>>) -> (Vec<Tree>, [Plane; 3]) {
+    /// needs. Also returns the decoded samples without filters. `find` passes on what is known about
+    /// each superblock, which can only start then.
+    pub fn frame(
+        &self,
+        find: impl FnOnce(&dyn Fn(usize, Known)) -> Result<(), Error> + Send,
+    ) -> Result<(Vec<Tree>, [Plane; 3]), Error> {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let first = State {
@@ -891,30 +894,36 @@ impl<'a> Analysis<'a> {
             field: Field::new(&self.source[0]),
             candidates: self.inter.map(|inter| inter.candidates.clone()),
         };
-        let mut known = known.unwrap_or_default();
-        known.resize_with(rows * columns, Known::default);
-        let mut progress = Progress {
-            waiting: known.into_iter().map(Some).collect(),
+        let progress = Mutex::new(Progress {
+            waiting: (0..rows * columns).map(|_| None).collect(),
             ready: BTreeMap::new(),
             tried: vec![(0, None); rows * columns],
             is_done: vec![false; rows * columns],
             done: Vec::with_capacity(rows * columns),
             states: Vec::new(),
-        };
-        let count = progress.start((0, 0), (columns, rows));
-        let progress = Mutex::new(progress);
+        });
         ANALYSIS.run(|| {
             rayon::scope(|scope| {
-                (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
-            });
-        });
+                let start = |index: usize, known: Known| {
+                    let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    progress.waiting[index] = Some(known);
+                    let at = (index % columns, index / columns);
+                    progress.start(at, (columns, rows))
+                };
+                find(&|index, known| {
+                    for _ in 0..start(index, known) {
+                        scope.spawn(|scope| self.next(scope, &progress, &first));
+                    }
+                })
+            })
+        })?;
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut planes = first.planes;
         progress.done.sort_by_key(|done| (done.at.1, done.at.0));
         for done in &progress.done {
             paste(&mut planes, done.at, BlockSize::B64X64, &done.samples);
         }
-        (progress.done.iter().map(|done| done.tree.clone()).collect(), planes)
+        Ok((progress.done.iter().map(|done| done.tree.clone()).collect(), planes))
     }
 
     /// Tries a way to code a superblock. The last one of a superblock starts others.

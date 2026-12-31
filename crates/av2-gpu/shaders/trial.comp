@@ -60,9 +60,8 @@ layout(std430, binding = 7) buffer Totals { float totals[]; };
 layout(std430, binding = 8) readonly buffer Nodes { Node nodes[]; };
 layout(std430, binding = 9) readonly buffer Ways { Way ways[]; };
 layout(std430, binding = 10) readonly buffer Items { uint items[]; };
-layout(std430, binding = 11) writeonly buffer BestWays { uint best_ways[]; };
-layout(std430, binding = 12) readonly buffer Tables { int tables[]; };
-layout(std430, binding = 13) readonly buffer Numbers {
+layout(std430, binding = 11) readonly buffer Tables { int tables[]; };
+layout(std430, binding = 12) readonly buffer Numbers {
     float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
     float weights[3];
     float lambda; // squared errors for a bit
@@ -392,7 +391,6 @@ void choose() {
             }
         }
         totals[node_totals + index] = least;
-        best_ways[index] = best_way;
     }
     barrier();
     uint from = ways[node.first_way + best_way].place;

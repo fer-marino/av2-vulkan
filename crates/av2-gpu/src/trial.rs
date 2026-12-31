@@ -15,7 +15,7 @@ const LUMA_MODES: usize = 61;
 const CHROMA_MODES: usize = 10;
 
 /// About how many blocks are tried in one submission
-const SUBMITTED_BLOCKS: usize = 10_000;
+const SUBMITTED_BLOCKS: usize = 5_000;
 
 /// Samples and cells of 8x8 samples in a place
 const PLACE_SAMPLES: usize = 64 * 64 * 3 / 2;
@@ -89,8 +89,6 @@ pub struct TrialOutput {
     /// filtered in three directions. The best is in the lowest byte. Those that seem much worse are
     /// replaced with the best.
     pub chosen: Vec<[u32; 2]>,
-    /// The best way of each node
-    pub ways: Vec<u32>,
     /// The estimated cost of each block, and of each node with the best way
     pub totals: Vec<f32>,
 }
@@ -108,7 +106,6 @@ struct Buffers {
     nodes: Staged<TrialNode>,
     ways: Staged<TrialWay>,
     items: Staged<u32>,
-    best_ways: Staged<u32>,
     tables: Staged<i32>,
     numbers: Staged<PlanNumbers>,
 }
@@ -125,7 +122,7 @@ impl TrialPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
         let stages = [0, 1, 2, 3, 4].map(|stage| [stage, depth]);
         let shaders = stages.each_ref().map(|stage| (shader!("trial"), &stage[..]));
-        Program::new(context, 14, 17 * 4, &shaders)
+        Program::new(context, 13, 17 * 4, &shaders)
     }
 
     /// Compiles the shaders for a bit depth, which otherwise the first key frame does.
@@ -142,7 +139,13 @@ impl TrialPass {
         })
     }
 
-    pub fn run(&mut self, input: &TrialInput) -> Result<TrialOutput> {
+    /// Calls `finish` several times with the number of steps that are complete and what is known
+    /// then.
+    pub fn run(
+        &mut self,
+        input: &TrialInput,
+        mut finish: impl FnMut(usize, &TrialOutput),
+    ) -> Result<()> {
         const COMPARE_LUMA: usize = 0;
         const COMPARE_CHROMA: usize = 1;
         const DECODE_LUMA: usize = 2;
@@ -184,7 +187,6 @@ impl TrialPass {
         let nodes = buffers.nodes.upload(&context, input.nodes)?;
         let ways = buffers.ways.upload(&context, input.ways)?;
         let items = buffers.items.upload(&context, input.items)?;
-        let best_ways = buffers.best_ways.reserve(&context, input.nodes.len(), back)?;
         let tables = buffers.tables.upload(&context, &table_data())?;
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         program.set_buffers(&[
@@ -199,7 +201,6 @@ impl TrialPass {
             nodes.device,
             ways.device,
             items.device,
-            best_ways.device,
             tables.device,
             numbers.device,
         ]);
@@ -218,9 +219,21 @@ impl TrialPass {
         }
         parts.push(input.steps.len());
         self.submission.reset()?;
+        // The blocks and nodes that have their results after a part. Chroma of the last step belongs
+        // to the next part.
+        let finished = |part: &[usize]| {
+            let block = |step: usize| match step {
+                0 => 0,
+                step if step == input.steps.len() => count,
+                step => input.steps[step - 1].blocks.start,
+            };
+            let node = |step: usize| step.checked_sub(1).map_or(0, |i| input.steps[i].nodes.end);
+            [block(part[0])..block(part[1]), node(part[0])..node(part[1])]
+        };
+        let mut points = Vec::new();
         let mut before = 0..0;
         for part in parts.windows(2) {
-            self.submission.submit(0, [], |commands: Commands| {
+            let point = self.submission.submit(0, [], |commands: Commands| {
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
                 if part[0] == 0 {
                     source.to_device(&context, commands);
@@ -265,18 +278,31 @@ impl TrialPass {
                     }
                     before = luma;
                 }
-                if part[1] == input.steps.len() {
-                    totals.to_host(&context, commands);
-                    chosen.to_host(&context, commands);
-                    best_ways.to_host(&context, commands);
-                }
+                let [blocks, nodes] = finished(part);
+                let bytes = |range: &Range<usize>, size: usize| {
+                    (range.start * size) as u64..(range.end * size) as u64
+                };
+                let nodes = count + nodes.start..count + nodes.end;
+                let ranges = [&blocks, &nodes].map(|range| bytes(range, size_of::<f32>()));
+                totals.ranges_to_host(&context, commands, ranges.into_iter());
+                let ranges = [bytes(&blocks, size_of::<[u32; 2]>())];
+                chosen.ranges_to_host(&context, commands, ranges.into_iter());
             })?;
+            points.push(point);
         }
-        self.submission.wait()?;
-        Ok(TrialOutput {
-            chosen: chosen.host.slice(count)?.to_vec(),
-            ways: best_ways.host.slice(input.nodes.len())?.to_vec(),
-            totals: totals.host.slice(total_count)?.to_vec(),
-        })
+        let mut output =
+            TrialOutput { chosen: vec![[0; 2]; count], totals: vec![0.0; total_count] };
+        for (part, point) in parts.windows(2).zip(points) {
+            context.wait(point)?;
+            let [blocks, nodes] = finished(part);
+            let nodes = count + nodes.start..count + nodes.end;
+            // The device can still write other parts of these buffers.
+            chosen.host.read(blocks.start, &mut output.chosen[blocks.clone()])?;
+            for range in [blocks, nodes] {
+                totals.host.read(range.start, &mut output.totals[range])?;
+            }
+            finish(part[1], &output);
+        }
+        self.submission.wait()
     }
 }
