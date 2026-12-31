@@ -113,6 +113,34 @@ void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
         [[unroll]] for (int y = 0; y < 4; y++) unit[y] = MORE * samples_at(p, at + ivec2(0, y));
         return;
     }
+#ifndef INTERPOLATES
+    // The first and the last tap of these filters are always zero.
+    int index = 2 * (filter_set * 16 + phase.x);
+    vec3 a = TAPS[index].yzw, b = TAPS[index + 1].xyz;
+    vec4 rows[9];
+    [[unroll]] for (int y = 0; y < 9; y++) {
+        uint first_sample = p.offset + (at.y + y - 2) * p.stride + at.x - 2, word = first_sample >> 1;
+        uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
+        uint w = samples[word + 4];
+        if ((first_sample & 1) == 1) {
+            v = v >> 16 | uvec4(v.yzw, w) << 16;
+            w >>= 16;
+        }
+        vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
+        vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
+        float u = float(w & 0xffff);
+        rows[y] = floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy)
+            + b.x * vec4(s.w, t.xyz) + b.y * t + b.z * vec4(t.yzw, u) + 4.0) / 8.0);
+    }
+    index = 2 * (filter_set * 16 + phase.y);
+    a = TAPS[index].yzw;
+    b = TAPS[index + 1].xyz;
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        vec4 sum = a.x * rows[y] + a.y * rows[y + 1] + a.z * rows[y + 2]
+            + b.x * rows[y + 3] + b.y * rows[y + 4] + b.z * rows[y + 5];
+        unit[y] = clamp(floor((sum + DIVISOR / 2.0) / DIVISOR), 0.0, max_sample);
+    }
+#else
     int index = 2 * (filter_set * 16 + phase.x);
     vec4 a = TAPS[index], b = TAPS[index + 1];
     vec4 rows[11];
@@ -138,8 +166,6 @@ void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
         vec4 sum = a.x * rows[y] + a.y * rows[y + 1] + a.z * rows[y + 2] + a.w * rows[y + 3]
             + b.x * rows[y + 4] + b.y * rows[y + 5] + b.z * rows[y + 6] + b.w * rows[y + 7];
         unit[y] = floor((sum + DIVISOR / 2.0) / DIVISOR);
-#ifndef INTERPOLATES
-        unit[y] = clamp(unit[y], 0.0, max_sample);
-#endif
     }
+#endif
 }

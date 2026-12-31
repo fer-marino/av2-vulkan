@@ -28,6 +28,10 @@ const KIND_MARGIN: f32 = 0.2;
 const FAST_KIND_MARGIN: f32 = 0.05;
 /// No warps are looked for if the error that motion leaves is worth fewer bits than this.
 const WARP_BITS: f32 = 30.0;
+/// For [`PlanNumbers::most_loss`]: all references are tried everywhere.
+pub const NO_LIMIT: f32 = 1e9;
+/// `DIVIDED_BITS`, `WARP_BITS` and [`PlanNumbers::most_loss`] for fast encoding
+const FAST_LIMITS: [f32; 3] = [300.0, 60.0, 2.0];
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
@@ -122,7 +126,11 @@ pub fn vectors(
             tip: None,
             bit_depth,
             areas: &areas,
-            numbers: &PlanNumbers { lambda_root: lambda, ..Default::default() },
+            numbers: &PlanNumbers {
+                lambda_root: lambda,
+                most_loss: NO_LIMIT,
+                ..Default::default()
+            },
             step,
             only_vectors: true,
             parts: std::slice::from_ref(&(0..rows * columns)),
@@ -388,8 +396,8 @@ pub fn superblocks(
     }
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
-    numbers.divided_bits = DIVIDED_BITS;
-    numbers.warp_bits = WARP_BITS;
+    [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
+        if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;

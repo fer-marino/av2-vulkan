@@ -164,6 +164,9 @@ float fit(inout Model best, bool has_parent, Model parent) {
     bool is_affine = false;
     float best_cost = 1e30, least = 1e30, best_bits = 0.0;
     int turn = 0;
+    // The sums are still those of the last model.
+    Model last = Model(vec2(1e9), vec4(0.0));
+    float difference = 0.0;
     while (true) {
         vec4 units = clamp(round((m.model - base) * UNITS), -MAX_DELTA, MAX_DELTA);
         if (!is_affine) units.zw = vec2(-units.y, units.x);
@@ -171,7 +174,9 @@ float fit(inout Model best, bool has_parent, Model parent) {
         ivec2 mv = ivec2(round(m.moved.yx * 8.0 / float(mv_step))) * mv_step;
         m.moved = vec2(mv.yx) / 8.0;
         float bits = NEW_WARP_BITS + model_bits(units, is_affine) + vector_bits(near, mv);
-        float cost = measure(m) + lambda_root * bits;
+        if (m != last) difference = measure(m);
+        last = m;
+        float cost = difference + lambda_root * bits;
         if (cost < best_cost) {
             best = m;
             best_cost = cost;

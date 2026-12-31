@@ -63,7 +63,7 @@ float choose(uint superblock, uint index, uint kind) {
         if (has_tip == 0) return -1.0;
         references[0] = reference_count - 1;
         Found tip = found[found_at(superblock, index, references[0])];
-        if (tip.cost >= UNKNOWN) return -1.0;
+        if (tip.cost >= NOT_TRIED) return -1.0;
         mvs[0] = unpack_mv(tip.mv);
         return tip_bits + 2.0 + min(difference_bits(mvs[0]), 4.0);
     }

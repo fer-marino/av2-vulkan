@@ -112,6 +112,9 @@ pub struct PlanNumbers {
     pub divided_bits: f32,
     /// Areas get no warp if their squared error without one is worth fewer bits.
     pub warp_bits: f32,
+    /// References are not tried in an area if they cost this times as much as the best one in the
+    /// area around it.
+    pub most_loss: f32,
 }
 
 pub struct PlanInput<'a> {
@@ -515,8 +518,8 @@ impl PlanPass {
                     found.range_to_host(&context, commands, values(part, references));
                 }
                 if has_all {
+                    // The warps do not need the pairs, so these run at the same time.
                     run(1, 0, areas.len());
-                    wait();
                     by_level(2, 2);
                     run(3, 0, areas.len() * KINDS);
                     wait();

@@ -37,6 +37,7 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float intra_most; // compared to the cost of motion
     float divided_bits; // the fewest that it takes to divide an area
     float warp_bits;    // the fewest that a warp has to save
+    float most_loss;    // how much worse than the best a reference can be around an area to be tried
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };
@@ -61,6 +62,8 @@ layout(push_constant) uniform Push {
 };
 
 const float UNKNOWN = 1e30;
+// The cost and the error for references that were not tried, unlike those of others for the area
+const float NOT_TRIED = 1e29;
 
 const int MARGIN = 8;
 const float NEAR_BITS[3] = {1.4, 2.4, 3.4};
@@ -109,7 +112,9 @@ int[2] best_references(uint superblock, uint index) {
     int order[2] = {-1, -1};
     float least[2] = {1e30, 1e30};
     for (int i = 0; i < reference_count - has_tip; i++) {
-        float cost = found[found_at(superblock, index, i)].cost + lambda_root * single_bits[i];
+        float cost = found[found_at(superblock, index, i)].cost;
+        if (cost >= NOT_TRIED) continue;
+        cost += lambda_root * single_bits[i];
         if (cost < least[0]) {
             order[1] = order[0];
             least[1] = least[0];

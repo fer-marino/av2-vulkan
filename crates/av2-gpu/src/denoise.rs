@@ -133,7 +133,7 @@ impl DenoisePass {
                     run(1, other, (7, 1));
                     run(2, other, (usize::MAX / GROUP, usize::MAX / GROUP));
                 }
-                run(3, other, (1, 1));
+                run(3, other, (4, 4));
             }
             run(4, 0, (2, 1));
             results.to_host(&context, commands);

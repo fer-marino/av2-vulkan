@@ -84,6 +84,52 @@ void move_unit(ivec2 at) {
     }
 }
 
+// The sum of the five values around each of four
+vec4 sum5(vec4 a, vec4 b) {
+    return a + vec4(a.yzw, b.x) + vec4(a.zw, b.xy) + vec4(a.w, b.xyz) + b;
+}
+
+// Adds 4x4 samples of the other picture. They share most of the samples around them.
+void add_unit(ivec2 at) {
+    ivec2 size = ivec2(source_plane.width, source_plane.height);
+    vec4 rows[8];
+    vec4 own[4], others[4];
+    ivec4 columns_a = at.x + ivec4(-2, -1, 0, 1), columns_b = columns_a + 4;
+    vec4 has_a = vec4(greaterThanEqual(columns_a, ivec4(0)));
+    vec4 has_b = vec4(lessThan(columns_b, ivec4(size.x)));
+    [[unroll]] for (int y = 0; y < 8; y++) {
+        int row = at.y + y - 2;
+        // The buffer has no samples outside of the picture, where the others are not used.
+        int start = first + clamp(row, 0, size.y - 1) * size.x;
+        ivec4 i = start + max(columns_a, ivec4(0)), j = start + min(columns_b, ivec4(size.x - 1));
+        vec4 a = vec4(moved[i.x], moved[i.y], moved[i.z], moved[i.w]);
+        vec4 b = vec4(moved[j.x], moved[j.y], moved[j.z], moved[j.w]);
+        vec4 c = samples_at(source_plane, ivec2(at.x - 2, row));
+        vec4 d = samples_at(source_plane, ivec2(at.x + 2, row));
+        if (y >= 2 && y < 6) {
+            own[y - 2] = vec4(c.zw, d.xy);
+            others[y - 2] = vec4(a.zw, b.xy);
+        }
+        float has_row = row >= 0 && row < size.y ? 1.0 : 0.0;
+        a = (c - a) * has_a * has_row;
+        b = (d - b) * has_b * has_row;
+        rows[y] = sum5(a * a, b * b);
+    }
+    vec4 in_row = sum5(has_a, has_b);
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        vec4 sum = rows[y] + rows[y + 1] + rows[y + 2] + rows[y + 3] + rows[y + 4];
+        int in_column = min(at.y + y + 2, size.y - 1) - max(at.y + y - 2, 0) + 1;
+        // Differences like those of noise do not matter.
+        vec4 excess = max(sum / (in_row * float(in_column)) / noise[plane] - 1.0, 0.0);
+        vec4 weight = SHARE * exp(-excess / TOLERANCE);
+        int to = first + (at.y + y) * size.x + at.x;
+        [[unroll]] for (int x = 0; x < 4; x++) {
+            vec2 before = other == 0 ? vec2(own[y][x], 1.0) : sums[to + x];
+            sums[to + x] = before + vec2(weight[x] * others[y][x], weight[x]);
+        }
+    }
+}
+
 void find_noise() {
     int start = plane * BINS;
     uint sum = 0;
@@ -103,7 +149,6 @@ void main() {
     ivec2 size = ivec2(source_plane.width, source_plane.height);
     first = plane == 0 ? 0 : (3 + plane) * size.x * size.y;
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    int i = first + at.y * size.x + at.x;
     if (STEP == MOVE) {
         if (all(lessThan(4 * at, size))) move_unit(4 * at);
     } else if (STEP == COUNT) {
@@ -118,16 +163,11 @@ void main() {
     } else if (STEP == NOISE) {
         if (at == ivec2(0)) find_noise();
     } else if (STEP == SUM) {
-        if (any(greaterThanEqual(at, size))) return;
-        // Differences like those of noise do not matter.
-        float excess = max(difference_at(at) / noise[plane] - 1.0, 0.0);
-        float weight = SHARE * exp(-excess / TOLERANCE);
-        vec2 sum = other == 0 ? vec2(source_at(at), 1.0) : sums[i];
-        sums[i] = sum + vec2(weight * moved[i], weight);
+        if (all(lessThan(4 * at, size))) add_unit(4 * at);
     } else {
         at.x *= 2;
         if (any(greaterThanEqual(at, size))) return;
-        i = first + at.y * size.x + at.x;
+        int i = first + at.y * size.x + at.x;
         vec2 a = sums[i], b = sums[i + 1];
         results[i >> 1] = uint(a.x / a.y + 0.5) | uint(b.x / b.y + 0.5) << 16;
     }

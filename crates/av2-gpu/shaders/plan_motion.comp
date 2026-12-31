@@ -113,21 +113,31 @@ void find(uint reference, ivec2 near[3], int step) {
     PlaneLayout picture = layouts[3 * (reference + 1)];
     bool is_start = true;
     int round = 0;
+    ivec2 before = ivec2(0); // the middle of the last round
     best = ivec2(0);
     best_cost = 1e30;
     while (true) {
         bool is_done = step >= STEPS;
         if (is_done && other >= 0) break;
         bool is_exact = step >= COARSE_STEPS;
-        int count = is_done ? 1 : is_start ? 4 : 8;
+        int count = is_done ? 1 : 0;
         if (is_done) candidates[0] = best;
-        else for (int i = 0; i < count; i++) {
+        else for (int i = 0; i < (is_start ? 4 : 8); i++) {
             ivec2 mv = best + DISTANCES[step] * AROUND[i];
             if (is_start) mv = i < 3 ? near[i] : best;
-            candidates[i] = limited(mv, picture);
+            // Half of those around the last middle are around this one too.
+            ivec2 from = abs(mv - before);
+            int distance = DISTANCES[step];
+            if (round > 0 && (from.x == 0 || from.x == distance)
+                && (from.y == 0 || from.y == distance)) continue;
+            mv = limited(mv, picture);
             // Whole samples need no filter.
-            if (!is_exact) candidates[i] &= ~7;
+            if (!is_exact) mv &= ~7;
+            bool is_new = true;
+            for (int k = 0; is_start && k < count; k++) is_new = is_new && candidates[k] != mv;
+            if (is_new) candidates[count++] = mv;
         }
+        before = best;
         evaluate(count, reference, is_done ? SQUARED : is_exact ? TRANSFORMED : SAMPLES);
         if (is_done) {
             best_error = float(sums[0]);
@@ -166,6 +176,22 @@ void main() {
             found[found_at(superblock, index, references[0])] = Found(0, UNKNOWN, 0.0);
         }
         return;
+    }
+    if (PAIRS == 0 && index > 0) {
+        // A reference that is much worse than others around the area is no better in it.
+        uint around = areas[index].y;
+        float least = UNKNOWN;
+        for (int i = 0; i < reference_count; i++) {
+            least = min(least, found[found_at(superblock, around, i)].cost);
+        }
+        Found own = found[found_at(superblock, around, references[0])];
+        if (own.cost > most_loss * least) {
+            if (gl_LocalInvocationIndex == 0) {
+                found[found_at(superblock, index, references[0])] =
+                    Found(own.mv, NOT_TRIED, NOT_TRIED);
+            }
+            return;
+        }
     }
     if (PAIRS == 1) {
         int count = reference_count - has_tip;

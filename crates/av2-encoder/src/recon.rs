@@ -86,6 +86,7 @@ impl Quantizers {
             intra_most: 0.0,
             divided_bits: 0.0,
             warp_bits: 0.0,
+            most_loss: crate::plan::NO_LIMIT,
         }
     }
 
