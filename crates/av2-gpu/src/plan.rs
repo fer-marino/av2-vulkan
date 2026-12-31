@@ -135,39 +135,48 @@ pub struct PlanInput<'a> {
 }
 
 /// The results for each superblock of a part and area
-pub struct PlanOutput {
+pub struct PlanOutput<'a> {
     /// The vectors that the search begins with, for each superblock and reference
     pub starts: Vec<[[i32; 2]; 2]>,
     /// For each reference
-    pub found: Vec<Found>,
-    pub pairs: Vec<Pair>,
-    pub costs: Vec<[f32; KINDS]>,
+    pub found: &'a [Found],
+    pub pairs: &'a [Pair],
+    pub costs: &'a [[f32; KINDS]],
     /// For the two best references
-    pub warps: Vec<[Warp; 2]>,
+    pub warps: &'a [[Warp; 2]],
     /// Of luma and of chroma
-    pub intra_costs: Vec<[f32; 2]>,
+    pub intra_costs: &'a [[f32; 2]],
 }
 
-/// Copies of planes with their borders. The threads are not those of rayon: the caller has a pass, and
-/// other tasks of these could wait for it.
-pub(crate) fn with_borders(planes: &[&Plane]) -> Vec<Vec<u16>> {
+/// How many samples a plane has with its borders
+pub(crate) fn len_with_border(plane: &Plane) -> usize {
+    (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER)
+}
+
+/// Copies planes with their borders to `out`, one after the other. The threads are not those of
+/// rayon: the caller has a pass, and other tasks of these could wait for it.
+pub(crate) fn copy_with_borders(planes: &[&Plane], mut out: &mut [u16]) {
+    let mut parts = Vec::new();
+    for &plane in planes {
+        let (own, rest) = out.split_at_mut(len_with_border(plane));
+        parts.push((plane, own));
+        out = rest;
+    }
     std::thread::scope(|scope| {
-        let threads: Vec<_> =
-            planes.iter().map(|&plane| scope.spawn(move || with_border(plane))).collect();
-        threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
-    })
+        for (plane, own) in parts {
+            scope.spawn(move || copy_with_border(plane, own));
+        }
+    });
 }
 
-fn with_border(plane: &Plane) -> Vec<u16> {
+fn copy_with_border(plane: &Plane, out: &mut [u16]) {
     let stride = plane.width + 2 * BORDER;
-    let mut result = vec![0; stride * (plane.height + 2 * BORDER)];
-    for (y, out) in result.chunks_exact_mut(stride).enumerate() {
+    for (y, out) in out.chunks_exact_mut(stride).enumerate() {
         let row = plane.row(y.saturating_sub(BORDER).min(plane.height - 1));
         out[..BORDER].fill(row[0]);
         out[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
         out[BORDER + plane.width..].fill(row[plane.width - 1]);
     }
-    result
 }
 
 #[derive(Default)]
@@ -269,11 +278,10 @@ impl PlanPass {
         let superblocks = columns * rows;
         let references = input.pictures.len() - 1;
         let count = superblocks * input.areas.len();
-        let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
         let buffers = &mut self.buffers;
         let pictures: Vec<&[Plane]> = input.pictures.iter().copied().chain(input.decoded).collect();
-        let len_of = |picture: &[Plane]| picture.iter().map(len).sum::<usize>();
+        let len_of = |picture: &[Plane]| picture.iter().map(len_with_border).sum::<usize>();
         let names = || input.names.iter().copied().chain(std::iter::repeat(None));
         // If this fails, it is not known what the device has.
         let mut kept = std::mem::take(&mut self.kept);
@@ -311,7 +319,7 @@ impl PlanPass {
                 if !is_known {
                     new.push((plane, start));
                 }
-                start += len(plane);
+                start += len_with_border(plane);
             }
             if name.is_none() {
                 next = start;
@@ -320,18 +328,18 @@ impl PlanPass {
             layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
         }
         let planes: Vec<&Plane> = new.iter().map(|&(plane, _)| plane).collect();
-        let copies = with_borders(&planes);
-        let count_new = copies.iter().map(Vec::len).sum();
+        let count_new = planes.iter().map(|plane| len_with_border(plane)).sum();
         let upload =
             Buffer::reserve(&mut buffers.new_samples, &context, count_new, MemoryUse::Upload)?;
+        copy_with_borders(&planes, upload.slice_mut(count_new));
         let mut regions = Vec::new();
         let mut from = 0;
-        for (copy, (_, to)) in copies.iter().zip(&new) {
-            upload.write(from, copy);
+        for &(plane, to) in &new {
+            let len = len_with_border(plane);
             let bytes = |count: usize| (count * size_of::<u16>()) as u64;
             let region = vk::BufferCopy::default().src_offset(bytes(from));
-            regions.push(region.dst_offset(bytes(*to)).size(bytes(copy.len())));
-            from += copy.len();
+            regions.push(region.dst_offset(bytes(to)).size(bytes(len)));
+            from += len;
         }
         let layouts = buffers.layouts.upload(&context, &layouts)?;
         let areas = input.areas.iter().map(|area| {
@@ -457,14 +465,15 @@ impl PlanPass {
             let from = starts.host.slice_range(starts_of(part))?;
             let output = PlanOutput {
                 starts: from.iter().map(|mvs| mvs.map(unpack)).collect(),
-                found: found.host.slice_range(values(part, references))?.to_vec(),
-                pairs: pairs.host.slice_range(results.clone())?.to_vec(),
-                costs: costs.host.slice_range(results.clone())?.to_vec(),
-                intra_costs: modes
-                    .host
-                    .slice_range(if has_intra { values(part, 1) } else { 0..0 })?
-                    .to_vec(),
-                warps: warps.host.slice_range(results)?.to_vec(),
+                found: found.host.slice_range(values(part, references))?,
+                pairs: pairs.host.slice_range(results.clone())?,
+                costs: costs.host.slice_range(results.clone())?,
+                intra_costs: modes.host.slice_range(if has_intra {
+                    values(part, 1)
+                } else {
+                    0..0
+                })?,
+                warps: warps.host.slice_range(results)?,
             };
             finish(part.clone(), output);
         }

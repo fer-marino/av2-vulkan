@@ -525,7 +525,11 @@ pub struct Analysis<'a> {
     quant: &'a Quantizers,
     /// For inter frames
     inter: Option<&'a Inter<'a>>,
+    scratch: &'a Scratch,
 }
+
+/// Memory for decoded samples that no frame uses, of pictures with the same size
+pub type Scratch = Mutex<Vec<[Plane; 3]>>;
 
 /// A frame that blocks can refer to.
 pub struct Source<'a> {
@@ -739,7 +743,8 @@ fn average(lists: [(Vec<i32>, [Range<i32>; 2]); 2], width: usize, max: i32) -> V
 /// What the blocks before the next one left
 #[derive(Clone)]
 struct State {
-    /// Decoded samples, without filters
+    /// Decoded samples, without filters, of the superblock and those next to it. Others are left
+    /// from other tasks.
     planes: [Plane; 3],
     field: Field,
     candidates: Option<MotionCandidates>,
@@ -811,7 +816,9 @@ struct Progress {
     ready: BTreeMap<(usize, usize, usize), Way>,
     /// How many ways of each superblock are not tried yet, and the best one
     tried: Vec<(usize, Option<BestWay>)>,
-    is_done: Vec<bool>,
+    /// The ways that were chosen, by the position in the frame
+    found: Vec<Option<Arc<Done>>>,
+    /// The same in the order of time
     done: Vec<Arc<Done>>,
     /// States that no task uses, with how many of `done` they contain
     states: Vec<(State, usize)>,
@@ -825,8 +832,8 @@ impl Progress {
             return 0;
         }
         let index = row * columns + column;
-        let above = || self.is_done[(row - 1) * columns + (column + 1).min(columns - 1)];
-        if column > 0 && !self.is_done[index - 1] || row > 0 && !above() {
+        let above = || self.found[(row - 1) * columns + (column + 1).min(columns - 1)].is_some();
+        if column > 0 && self.found[index - 1].is_none() || row > 0 && !above() {
             return 0;
         }
         let Some(known) = self.waiting[index].take() else { return 0 };
@@ -865,6 +872,21 @@ fn paste(
     }
 }
 
+/// How many of the last rows and columns of a superblock intra prediction can need next to it
+const EDGE: usize = 16;
+
+/// [`paste`] for a superblock, only with the samples that others can need
+fn paste_edges(planes: &mut [Plane; 3], (x, y): (usize, usize), samples: &[Vec<u16>; 3]) {
+    for (i, (plane, samples)) in planes.iter_mut().zip(samples).enumerate() {
+        let (ss, side) = (usize::from(i > 0), SUPERBLOCK >> usize::from(i > 0));
+        for (row, samples) in samples.chunks(side).enumerate() {
+            let first = if row < side - EDGE { side - EDGE } else { 0 };
+            let out = plane.block_mut((x >> ss) + first, (y >> ss) + row);
+            out[..side - first].copy_from_slice(&samples[first..]);
+        }
+    }
+}
+
 /// Copies the area of a block from `source` to `scratch`.
 fn restore(source: &Plane, scratch: &mut Plane, site: &Site) {
     for y in site.y..site.y + site.h {
@@ -879,8 +901,14 @@ impl<'a> Analysis<'a> {
         bit_depth: u32,
         quant: &'a Quantizers,
         inter: Option<&'a Inter<'a>>,
+        scratch: &'a Scratch,
     ) -> Self {
-        Self { source, bit_depth, quant, inter }
+        Self { source, bit_depth, quant, inter, scratch }
+    }
+
+    /// Planes for a picture
+    fn empty(&self) -> [Plane; 3] {
+        self.source.each_ref().map(|plane| Plane::new(plane.width, plane.height))
     }
 
     /// Finds the best way to code all superblocks. Each starts as soon as those are done that it
@@ -893,7 +921,7 @@ impl<'a> Analysis<'a> {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let first = State {
-            planes: self.source.clone(),
+            planes: Default::default(),
             field: Field::new(&self.source[0]),
             candidates: self.inter.map(|inter| inter.candidates.clone()),
         };
@@ -901,7 +929,7 @@ impl<'a> Analysis<'a> {
             waiting: (0..rows * columns).map(|_| None).collect(),
             ready: BTreeMap::new(),
             tried: vec![(0, None); rows * columns],
-            is_done: vec![false; rows * columns],
+            found: vec![None; rows * columns],
             done: Vec::with_capacity(rows * columns),
             states: Vec::new(),
         });
@@ -919,7 +947,9 @@ impl<'a> Analysis<'a> {
             })
         })?;
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut planes = first.planes;
+        let used = progress.states.drain(..).map(|(state, _)| state.planes);
+        self.scratch.lock().unwrap_or_else(|e| e.into_inner()).extend(used);
+        let mut planes = self.empty();
         progress.done.sort_by_key(|done| (done.at.1, done.at.0));
         for done in &progress.done {
             paste(&mut planes, done.at, BlockSize::B64X64, &done.samples);
@@ -930,17 +960,28 @@ impl<'a> Analysis<'a> {
     /// Tries a way to code a superblock. The last one of a superblock starts others.
     fn next<'s>(&'s self, scope: &Scope<'s>, progress: &'s Mutex<Progress>, first: &'s State) {
         let lock = || progress.lock().unwrap_or_else(|e| e.into_inner());
-        let (at, way, mut known, state, news) = {
+        let (columns, rows) =
+            (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
+        let (at, way, mut known, state, news, near) = {
             let mut progress = lock();
             let (_, (at, way, known)) = progress.ready.pop_first().expect("one for each task");
             // The state that was used last lacks the fewest superblocks.
             let state = progress.states.pop();
             let position = state.as_ref().map_or(0, |(_, position)| *position);
-            (at, way, known, state, progress.done[position..].to_vec())
+            let index = at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK;
+            let near = [1, columns - 1, columns, columns + 1];
+            let near = near.map(|back| progress.found.get(index.checked_sub(back)?)?.clone());
+            (at, way, known, state, progress.done[position..].to_vec(), near)
         };
-        let (mut state, position) = state.unwrap_or_else(|| (first.clone(), 0));
+        let (mut state, position) = state.unwrap_or_else(|| {
+            let planes = self.scratch.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let planes = planes.unwrap_or_else(|| self.empty());
+            (State { planes, ..first.clone() }, 0)
+        });
+        for done in near.iter().flatten() {
+            paste_edges(&mut state.planes, done.at, &done.samples);
+        }
         for done in &news {
-            paste(&mut state.planes, done.at, BlockSize::B64X64, &done.samples);
             state.start_superblock(done.at);
             state.store(&done.tree);
             if let Some(candidates) = &mut state.candidates {
@@ -953,8 +994,6 @@ impl<'a> Analysis<'a> {
         let samples = copy(&state.planes, at, BlockSize::B64X64);
         state.forget(count, at, BlockSize::B64X64);
 
-        let (columns, rows) =
-            (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let count = {
             let mut progress = lock();
             progress.states.push((state, position + news.len()));
@@ -969,8 +1008,8 @@ impl<'a> Analysis<'a> {
             *left -= 1;
             match best.take_if(|_| *left == 0) {
                 Some(best) => {
+                    progress.found[row * columns + column] = Some(best.done.clone());
                     progress.done.push(best.done);
-                    progress.is_done[row * columns + column] = true;
                     // These may have waited only for this one: on the right, and below on the left.
                     let mut count = progress.start((column + 1, row), (columns, rows));
                     if column > 0 {

@@ -1238,6 +1238,14 @@ impl<T: Copy> Buffer<T> {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(at), data.len()) };
     }
 
+    /// The first `len` values, to be written. Reading them is slow, and they can be anything.
+    pub(crate) fn slice_mut(&mut self, len: usize) -> &mut [T] {
+        assert!(!self.data.is_null() && self.coherent, "this is an upload buffer");
+        assert!(len <= self.capacity);
+        // As for `write`
+        unsafe { std::slice::from_raw_parts_mut(self.data, len) }
+    }
+
     /// The first `len` values, which the device or the host must have written and a barrier
     /// made available to the host. The device must not write to them in the meantime.
     pub(crate) fn slice(&self, len: usize) -> Result<&[T]> {

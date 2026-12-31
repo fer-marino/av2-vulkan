@@ -111,7 +111,7 @@ pub fn vectors(
     let whole = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
     let pictures = [source].into_iter().chain(references.iter().copied());
-    let output = run_whole(
+    let found = run_whole(
         device,
         &PlanInput {
             pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
@@ -125,13 +125,14 @@ pub fn vectors(
             only_vectors: true,
             parts: std::slice::from_ref(&(0..rows * columns)),
         },
+        |output| output.found.to_vec(),
     )?;
     let vectors = |reference: usize| {
         let blocks = (0..rows * IN_ROW).flat_map(|y| (0..columns * IN_ROW).map(move |x| (x, y)));
         let vector = |(x, y): (usize, usize)| {
             let superblock = y / IN_ROW * columns + x / IN_ROW;
             let area = 1 + y % IN_ROW * IN_ROW + x % IN_ROW;
-            output.found[(superblock * areas.len() + area) * count + reference].mv()
+            found[(superblock * areas.len() + area) * count + reference].mv()
         };
         blocks.map(vector).collect()
     };
@@ -178,12 +179,17 @@ fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
     })
 }
 
-/// The results if the input has a single part
-fn run_whole(device: &Passes, input: &PlanInput) -> Result<PlanOutput, Error> {
+/// What `take` needs of the results if the input has a single part. It must not wait for threads of
+/// rayon.
+fn run_whole<T>(
+    device: &Passes,
+    input: &PlanInput,
+    take: impl Fn(PlanOutput) -> T,
+) -> Result<T, Error> {
     let mut whole = None;
     // Frames need this soon, but not as soon as those of level 0.
     let level = usize::from(input.only_vectors);
-    device.plans.with(level, |pass| pass.run(input, |_, output| whole = Some(output)))?;
+    device.plans.with(level, |pass| pass.run(input, |_, output| whole = Some(take(output))))?;
     whole.ok_or(Error::Unsupported("a plan without parts"))
 }
 
@@ -212,7 +218,7 @@ impl<'a> Key<'a> {
         let numbers = quant.numbers();
         // The estimates are much better with noise as in decoded samples around the areas.
         let decoded = coded_alone(source, quant);
-        let output = run_whole(
+        let intra_costs = run_whole(
             device,
             &PlanInput {
                 pictures: &[source],
@@ -226,13 +232,13 @@ impl<'a> Key<'a> {
                 only_vectors: false,
                 parts: std::slice::from_ref(&(0..count)),
             },
+            |output| output.intra_costs.to_vec(),
         )?;
         let shape = |costs: &[[f32; 2]]| {
             let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
             shape(areas, costs, quant.lambda, WAYS)
         };
-        let shapes: Vec<Shape> =
-            output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
+        let shapes: Vec<Shape> = intra_costs.par_chunks(areas.list.len()).map(shape).collect();
         let schedule = Schedule::new(source, &shapes);
         Ok(Self { source, bit_depth, lambda: quant.lambda, numbers, schedule })
     }

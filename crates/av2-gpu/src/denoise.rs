@@ -3,7 +3,7 @@
 use crate::{
     Buffer, Context, MemoryUse, Result,
     context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
-    plan::{BORDER, pack, with_borders},
+    plan::{BORDER, copy_with_borders, len_with_border, pack},
     program::{Program, shader},
 };
 use av2_dsp::plane::Plane;
@@ -76,15 +76,14 @@ impl DenoisePass {
 
         let planes: Vec<&Plane> =
             [input.source].iter().chain(input.others).flat_map(|picture| *picture).collect();
-        let copies = with_borders(&planes);
         let mut offset = 0;
-        let layout = |(plane, copy): (&&Plane, &Vec<u16>)| {
+        let layout = |plane: &&Plane| {
             let stride = plane.width + 2 * BORDER;
             let first = offset + BORDER * stride + BORDER;
-            offset += copy.len();
+            offset += len_with_border(plane);
             [first, stride, plane.width, plane.height].map(|v| v as u32)
         };
-        let layouts: Vec<[u32; 4]> = planes.iter().zip(&copies).map(layout).collect();
+        let layouts: Vec<[u32; 4]> = planes.iter().map(layout).collect();
         let vectors: Vec<i32> = input.vectors.iter().flatten().map(|&mv| pack(mv)).collect();
         let sizes = input.source.each_ref().map(|plane| (plane.width, plane.height));
         let count: usize = sizes.iter().map(|(width, height)| width * height).sum();
@@ -92,11 +91,7 @@ impl DenoisePass {
         assert_eq!(vectors.len() * 256, sizes[0].0 * sizes[0].1 * input.others.len());
 
         let samples = self.samples.reserve(&context, offset, MemoryUse::Upload)?;
-        let mut from = 0;
-        for copy in &copies {
-            samples.host.write(from, copy);
-            from += copy.len();
-        }
+        copy_with_borders(&planes, samples.host.slice_mut(offset));
         let layouts = self.layouts.upload(&context, &layouts)?;
         let vectors = self.vectors.upload(&context, &vectors)?;
         let counts = self.counts.upload(&context, &[0; COUNTS])?;
@@ -147,7 +142,7 @@ impl DenoisePass {
 
         let mut values = results.host.slice(count)?;
         Ok(input.source.each_ref().map(|source| {
-            let mut plane = source.clone();
+            let mut plane = Plane::new(source.width, source.height);
             let (width, height) = (plane.width, plane.height);
             let (samples, rest) = values.split_at(width * height);
             values = rest;

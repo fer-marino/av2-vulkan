@@ -275,6 +275,7 @@ struct Past {
     /// Has the pictures that later frames refer to
     decoder: Decoder,
     slots: [Option<Arc<Slot>>; SLOTS],
+    scratch: Arc<analysis::Scratch>,
 }
 
 /// What a coded frame leaves for others in its slot
@@ -368,6 +369,7 @@ impl Encoder {
                 sequence: Arc::new(sequence),
                 device: None,
                 decoder: Decoder::default(),
+                scratch: Default::default(),
                 slots: Default::default(),
             }),
         })
@@ -591,7 +593,8 @@ impl Past {
             inter.tip =
                 Some(Search::new(&tip_reference, &source[0], lambda, inter.step, has_device));
         }
-        let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
+        let analysis =
+            analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.scratch);
         let key = match self.device.as_deref() {
             Some(device) if is_key => Some(plan::Key::new(device, source, bit_depth, &quant)?),
             _ => None,
