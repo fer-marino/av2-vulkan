@@ -108,6 +108,8 @@ struct Group {
     weights: OnceLock<Option<Vec<f32>>>,
     /// The pictures as they are coded, some of them without noise
     sources: Vec<OnceLock<Option<Arc<Planes>>>>,
+    /// Set when nothing is left to prepare
+    is_prepared: Arc<OnceLock<()>>,
 }
 
 impl Group {
@@ -147,6 +149,7 @@ impl Group {
         for (source, picture) in self.sources.iter().zip(&self.pictures) {
             let _ = source.set(is_ok.then(|| picture.clone()));
         }
+        let _ = self.is_prepared.set(());
     }
 
     fn order_hint(&self, step: &Step) -> i32 {
@@ -234,6 +237,8 @@ pub struct Schedule {
     returned: usize,
     /// The frames after those
     jobs: VecDeque<Job>,
+    /// Whether the last group that was added is prepared
+    preparing: Option<Arc<OnceLock<()>>>,
     /// The last group, if the stream has only its last picture
     open: Option<Arc<Group>>,
     /// The pictures of the last group that is complete, except its last one
@@ -255,6 +260,7 @@ impl Schedule {
             changes: HashMap::new(),
             returned: 0,
             jobs: VecDeque::new(),
+            preparing: None,
             open: None,
             inner: 0..0,
             last_hint: 0,
@@ -295,10 +301,16 @@ impl Schedule {
             weights: OnceLock::new(),
             sources: pictures.iter().map(|_| OnceLock::new()).collect(),
             pictures,
+            is_prepared: Arc::default(),
         });
         self.last_hint = first + count as i32;
         let (work, past) = (group.clone(), self.base.clone());
+        let before = self.preparing.replace(group.is_prepared.clone());
         self.spawn(move |sender| {
+            // The first pictures would only wait longer if those after them had a part of the device.
+            if let Some(before) = before {
+                before.wait();
+            }
             let result = catch_unwind(AssertUnwindSafe(|| work.prepare(&past)));
             let is_ok = matches!(result, Ok(Ok(())));
             // This error comes before those of the frames that wait. Nobody listens after one.
