@@ -38,6 +38,7 @@ use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::{Arc, Mutex, MutexGuard};
+use threads::Urgency;
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -165,6 +166,7 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
+    urgency: Urgency,
 }
 
 /// What the frames before a frame in the stream mean for it
@@ -550,7 +552,7 @@ impl Past {
             )?),
             _ => None,
         };
-        let (trees, planes) = analysis.frame(known);
+        let (trees, planes) = analysis.frame(known, task.urgency);
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));

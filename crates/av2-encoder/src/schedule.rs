@@ -6,7 +6,7 @@
 //! and not to later groups. All other frames are treated as unknown, even if they are done. So the
 //! stream does not depend on how long each frame takes.
 
-use crate::threads::PREPARING;
+use crate::threads::Urgency;
 use crate::{
     Change, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
     importance, recon,
@@ -165,6 +165,7 @@ impl Group {
             q_index: (self.settings.q_index - boost).max(1),
             order_hint: self.order_hint(step),
             is_reference: step.is_reference,
+            urgency: if step.level == 0 { Urgency::Urgent } else { Urgency::Usual },
         };
         let coded = past.code(&task, place)?;
         let encoded = past.finish_frame(task.order_hint, task.is_reference, place, coded)?;
@@ -289,7 +290,7 @@ impl Schedule {
         self.last_hint = first + count as i32;
         let (work, past) = (group.clone(), self.base.clone());
         self.spawn(move |sender| {
-            let result = catch_unwind(AssertUnwindSafe(|| PREPARING.run(|| work.prepare(&past))));
+            let result = catch_unwind(AssertUnwindSafe(|| work.prepare(&past)));
             let is_ok = matches!(result, Ok(Ok(())));
             // This error comes before those of the frames that wait. Nobody listens after one.
             let _ = sender.send(Message::Prepared(result));

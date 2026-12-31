@@ -23,7 +23,8 @@ still run on the CPU.
    group those before the other pictures of the group before, and for the others the steps before
    theirs. Up to 5 frames are coded at the same time, in any order. The headers list the
    references, because a decoder would else also use frames that were not known. This does not
-   depend on how long each frame takes, so the stream is the same on every run. The next group is prepared in the meantime. An encoder
+   depend on how long each frame takes, so the stream is the same on every run. The last picture of a
+   group has the first right to threads, because most others wait for it (`threads.rs`). The next group is prepared in the meantime. An encoder
    with groups returns pictures up to three groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the

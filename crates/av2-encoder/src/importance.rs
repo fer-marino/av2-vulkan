@@ -1,5 +1,6 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
 use crate::motion::{Mv, Reference, Scratch, Search};
+use crate::threads::PREPARING;
 use crate::transform::satd;
 use crate::{Error, Passes, plan, schedule::Step};
 use av2_dsp::plane::Plane;
@@ -84,8 +85,8 @@ pub fn weights(
         };
         Ok((0..rows * columns).into_par_iter().map(block).collect())
     };
-    let origins: Vec<Vec<Origin>> =
-        steps.par_iter().enumerate().map(origins).collect::<Result<_, Error>>()?;
+    let origins: Vec<Vec<Origin>> = PREPARING
+        .run(|| steps.par_iter().enumerate().map(origins).collect::<Result<_, Error>>())?;
 
     // What the blocks save for others
     let mut saved = vec![vec![0.0f32; rows * columns]; pictures.len()];

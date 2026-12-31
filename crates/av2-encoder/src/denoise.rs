@@ -1,6 +1,7 @@
 //! Averages a picture with the same content in the pictures around it, without noise that these do
 //! not share. References without noise are smaller, and give better predictions.
 use crate::motion::{Mv, Reference, Search};
+use crate::threads::PREPARING;
 use crate::{Error, Passes, plan};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
@@ -41,7 +42,7 @@ pub fn filter(
         search.block(at, (BLOCK, BLOCK), &starts).1
     };
     let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
-    let references: Vec<Reference> = others.par_iter().map(reference).collect();
+    let references: Vec<Reference> = PREPARING.run(|| others.par_iter().map(reference).collect());
     let pass = device.map(|passes| &passes.motion);
     let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass);
     let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
@@ -52,7 +53,7 @@ pub fn filter(
         }
         None => {
             let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
-            searches.iter().map(|search| blocks(search).collect()).collect()
+            PREPARING.run(|| searches.iter().map(|search| blocks(search).collect()).collect())
         }
     };
 
@@ -66,7 +67,7 @@ pub fn filter(
         planes.collect()
     };
     let moved: Vec<Vec<(Vec<f32>, Vec<f32>)>> =
-        others.par_iter().zip(&vectors).map(moved).collect();
+        PREPARING.run(|| others.par_iter().zip(&vectors).map(moved).collect());
 
     Ok(std::array::from_fn(|i| {
         let mut plane = source[i].clone();
@@ -78,7 +79,7 @@ pub fn filter(
         let scale = 1.0 / noise;
         let (width, height, stride) = (plane.width, plane.height, plane.stride);
         let rows = plane.block_mut(0, 0).par_chunks_mut(stride).take(height);
-        rows.enumerate().for_each(|(y, row)| {
+        let average = |(y, row): (usize, &mut [u16])| {
             let mut sums: Vec<[f32; 2]> = row[..width].iter().map(|&v| [v.into(), 1.0]).collect();
             for planes in &moved {
                 let [values, differences] =
@@ -94,7 +95,8 @@ pub fn filter(
             for (out, [sum, weight]) in row.iter_mut().zip(sums) {
                 *out = (sum / weight + 0.5) as u16;
             }
-        });
+        };
+        PREPARING.run(|| rows.enumerate().for_each(average));
         plane
     }))
 }
