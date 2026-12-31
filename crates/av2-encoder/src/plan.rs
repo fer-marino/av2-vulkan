@@ -7,7 +7,9 @@ use crate::trial::{Schedule, Shape};
 use crate::{Error, Passes, SUPERBLOCK, lock};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
+use av2_gpu::{
+    PlanArea, PlanInput, PlanNumbers, PlanOutput, TipInput, TrialInput, TrialOutput, UNKNOWN,
+};
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -117,7 +119,7 @@ pub fn vectors(
             pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
             names: &[],
             decoded: None,
-            has_tip: false,
+            tip: None,
             bit_depth,
             areas: &areas,
             numbers: &PlanNumbers { lambda_root: lambda, ..Default::default() },
@@ -224,7 +226,7 @@ impl<'a> Key<'a> {
                 pictures: &[source],
                 names: &[],
                 decoded: Some(&decoded[..]),
-                has_tip: false,
+                tip: None,
                 bit_depth,
                 areas: &list(),
                 numbers: &numbers,
@@ -348,22 +350,22 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
     best(&lists, &|i| ways_of(i).is_some(), 0)
 }
 
-/// Passes what a device finds out about each superblock to `finish`. `tip` is the interpolation of
-/// the frame.
+/// Passes what a device finds out about each superblock to `finish`. `set_tip`
+/// gets the interpolation of the frame before that, if there is one.
 pub fn superblocks(
     device: &Passes,
     inter: &Inter,
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
-    (tip, fast, level): (Option<&[Plane; 3]>, bool, usize),
+    (fast, level, set_tip): (bool, usize, &dyn Fn([Plane; 3])),
     finish: &dyn Fn(usize, Known),
 ) -> Result<(), Error> {
     let areas = Areas::get();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
     let planes = inter.sources.iter().map(|source| source.planes);
-    let pictures = [&source[..]].into_iter().chain(planes).chain(tip.map(|tip| &tip[..]));
+    let pictures = [&source[..]].into_iter().chain(planes);
     let pictures: Vec<&[Plane]> = pictures.collect();
     let names = inter.sources.iter().map(|source| Some(source.name));
     let names: Vec<Option<u64>> = [None].into_iter().chain(names).collect();
@@ -372,6 +374,10 @@ pub fn superblocks(
     let is_past = |reference: usize| inter.sources[reference].distance > 0;
     let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
     let bits = ReferenceBits::new([[0, -1]; 2], count, has_both, inter.has_tip);
+    let tip = inter.has_tip.then(|| TipInput {
+        references: inter.closest,
+        vectors: inter.tip_vectors((source[0].width, source[0].height)),
+    });
     let mut numbers = quant.numbers();
     for i in 0..count {
         numbers.single_bits[i] = bits.single(i);
@@ -394,7 +400,7 @@ pub fn superblocks(
         pictures: &pictures,
         names: &names,
         decoded: None,
-        has_tip: tip.is_some(),
+        tip: tip.as_ref(),
         bit_depth,
         areas: &list(),
         numbers: &numbers,
@@ -404,7 +410,10 @@ pub fn superblocks(
     };
     let limits = (quant.lambda, margins);
     // This has the pass, so it must not wait for threads of rayon.
-    let finish = |part: std::ops::Range<usize>, output: PlanOutput| {
+    let finish = |part: std::ops::Range<usize>, mut output: PlanOutput| {
+        if let Some(tip) = output.tip.take() {
+            set_tip(tip);
+        }
         for (i, superblock) in part.enumerate() {
             let at = position(superblock);
             finish(superblock, known(areas, &output, i, at, &single_costs, limits));
@@ -493,22 +502,28 @@ fn divide(
         let (at, size) = areas.list[i];
         ((x + at.0, y + at.1), size)
     };
-    let mut found = vec![((Partition::None, 0.0), Vec::new()); costs.len()];
+    // The best way for each area, and which part of the list has the good ones. There are too many
+    // areas for lists of their own.
+    let mut found = vec![((Partition::None, 0.0), 0..0); costs.len()];
+    let mut list = Vec::with_capacity(3 * costs.len());
+    let mut ways = Vec::new();
     for &i in &areas.order {
-        let whole = (costs[i], Partition::None, 0.0);
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
             let cost = parts.iter().map(|&part| costs[part]).sum::<f32>() + lambda * bits;
             (cost, *partition, *bits)
         });
-        let ways: Vec<_> = [whole].into_iter().chain(divided).collect();
+        ways.clear();
+        ways.push((costs[i], Partition::None, 0.0));
+        ways.extend(divided);
         let best = *ways.iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("there is one");
         costs[i] = best.0;
-        let mut good: Vec<_> = ways.iter().filter(|way| way.0 <= best.0 * (1.0 + margin)).collect();
-        good.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (whole, divided): (Vec<_>, Vec<Partition>) =
-            good.iter().map(|way| way.1).partition(|way| *way == Partition::None);
-        let good: Vec<Partition> = divided.into_iter().take(most).chain(whole).collect();
-        found[i] = ((best.1, best.2), good);
+        ways.retain(|way| way.0 <= best.0 * (1.0 + margin));
+        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let first = list.len();
+        let good = ways.iter().map(|way| way.1);
+        list.extend(good.clone().filter(|way| *way != Partition::None).take(most));
+        list.extend(good.filter(|way| *way == Partition::None));
+        found[i] = ((best.1, best.2), first..list.len());
     }
     let mut is_reached = vec![false; costs.len()];
     is_reached[0] = true;
@@ -516,7 +531,7 @@ fn divide(
         if !is_reached[i] {
             continue;
         }
-        let (best, good) = (found[i].0, std::mem::take(&mut found[i].1));
+        let (best, good) = (found[i].0, &list[found[i].1.clone()]);
         for (partition, _, parts) in &areas.ways[i] {
             if good.contains(partition) {
                 parts.iter().for_each(|&part| is_reached[part] = true);
@@ -525,7 +540,7 @@ fn divide(
         if good.len() == 1 {
             known.plans.insert(area(i), best);
         } else {
-            known.allowed.insert(area(i), good);
+            known.allowed.insert(area(i), good.to_vec());
         }
     }
     is_reached

@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Interpolates the picture between two references, which blocks can then refer to like to these. The
+// first step does this for units of 4x4 samples, and the second one adds the border.
+#define WRITES_SAMPLES
+#define INTERPOLATES
+#include "plan.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint STEP = 0;
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
+
+const uint INSIDE = 0;
+
+// The movement to both references for each block of 16x16 luma samples
+layout(std430, binding = 11) readonly buffer Projected { ivec2 projected[]; };
+
+uint both(vec2 v) { return uint(v.x) | uint(v.y) << 16; }
+
+// 1 for the samples of a row that are inside of a reference
+vec4 inside(PlaneLayout p, ivec2 at) {
+    ivec4 columns = at.x + ivec4(0, 1, 2, 3);
+    if (at.y < 0 || at.y >= p.height) return vec4(0.0);
+    return vec4(greaterThanEqual(columns, ivec4(0))) * vec4(lessThan(columns, ivec4(p.width)));
+}
+
+void interpolate(PlaneLayout to, int plane, ivec2 references, ivec2 at) {
+    int shift = plane == 0 ? 0 : 1;
+    ivec2 block = at << shift >> 4;
+    ivec2 mvs = projected[block.y * (to.width << shift >> 4) + block.x];
+    vec4 before[4];
+    ivec2 before_at;
+    // In a loop so that there is only one copy of the filters
+    for (int list = 0; list < 2; list++) {
+        int packed = list == 0 ? mvs.x : mvs.y;
+        ivec2 mv = ivec2(packed >> 16, bitfieldExtract(packed, 0, 16));
+        PlaneLayout from = layouts[3 * (1 + (list == 0 ? references.x : references.y)) + plane];
+        ivec2 position = 16 * at + (2 * mv >> shift);
+        predict_unit(from, position, 0);
+        if (list == 0) {
+            before = unit;
+            before_at = position >> 4;
+            continue;
+        }
+        ivec2 unit_at = position >> 4;
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            // A sample from outside does not count if the other one is from inside.
+            vec4 a = inside(from, before_at + ivec2(0, y)), b = inside(from, unit_at + ivec2(0, y));
+            vec4 sum = (1.0 + a - b) * before[y] + (1.0 + b - a) * unit[y];
+            vec4 row = clamp(floor((sum + 16.0) / 32.0), 0.0, max_sample);
+            uint word = (to.offset + (at.y + y) * to.stride + at.x) / 2;
+            samples[word] = both(row.xy);
+            samples[word + 1] = both(row.zw);
+        }
+    }
+}
+
+// Copies the nearest samples to two in the border. `at` can be negative.
+void extend(PlaneLayout to, ivec2 at) {
+    ivec2 size = ivec2(to.width, to.height);
+    if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, size))) return;
+    ivec2 nearest = clamp(at, ivec2(0), size - ivec2(2, 1));
+    uint value = samples[(to.offset + nearest.y * to.stride + nearest.x) / 2];
+    if (at.x < 0) value = (value & 0xffff) * 0x10001;
+    if (at.x >= size.x) value = (value >> 16) * 0x10001;
+    samples[(to.offset + at.y * int(to.stride) + at.x) / 2] = value;
+}
+
+// `first` has the plane, and the references in the order of the list of the frame.
+void main() {
+    max_sample = float((1 << BIT_DEPTH) - 1);
+    int plane = first & 15;
+    PlaneLayout to = layouts[3 * reference_count + plane];
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = ivec2(to.width, to.height);
+    if (STEP == INSIDE) {
+        if (all(lessThan(4 * at, size))) {
+            interpolate(to, plane, ivec2(first >> 4 & 15, first >> 8), 4 * at);
+        }
+    } else {
+        at = ivec2(2 * at.x, at.y) - BORDER;
+        if (all(lessThan(at, size + BORDER))) extend(to, at);
+    }
+}

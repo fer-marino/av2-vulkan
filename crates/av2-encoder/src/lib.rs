@@ -39,7 +39,7 @@ use motion::{Reference, Search};
 use schedule::Schedule;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -556,9 +556,8 @@ impl Past {
         let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
         let lambda = quant.lambda.sqrt();
         let has_device = self.device.is_some();
-        let tip_reference;
-        let mut tip_planes: Option<[Plane; 3]> = None;
-        let mut inter = match &header.inter {
+        let (tip_reference, tip_planes) = (OnceLock::new(), OnceLock::new());
+        let inter = match &header.inter {
             Some(inter) => {
                 let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
                 let mut sources = Vec::new();
@@ -586,24 +585,23 @@ impl Past {
                     candidates,
                     closest,
                     has_tip,
-                    tip: None,
-                    tip_planes: None,
+                    tip: OnceLock::new(),
+                    tip_planes: &tip_planes,
                     step,
                 })
             }
             None => None,
         };
 
-        if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
-            let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
-            let luma = interpolated(0);
-            tip_reference = self.motion_reference(&luma);
-            if has_device {
-                tip_planes = Some([luma, interpolated(1), interpolated(2)]);
-            }
-            inter.tip_planes = tip_planes.as_ref();
-            inter.tip =
-                Some(Search::new(&tip_reference, &source[0], lambda, inter.step, has_device));
+        let set_tip = |luma: &Plane| {
+            let Some(inter) = &inter else { return };
+            let reference = tip_reference.get_or_init(|| self.motion_reference(luma));
+            inter
+                .tip
+                .get_or_init(|| Search::new(reference, &source[0], lambda, inter.step, has_device));
+        };
+        if let Some(inter) = inter.as_ref().filter(|inter| inter.has_tip && !has_device) {
+            set_tip(&inter.interpolated(0, &source[0], bit_depth));
         }
         let analysis =
             analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.scratch);
@@ -611,7 +609,8 @@ impl Past {
             Some(device) if is_key => Some(plan::Key::new(device, source, bit_depth, &quant)?),
             _ => None,
         };
-        let options = (tip_planes.as_ref(), task.fast, task.level);
+        let set_tip = |planes: [Plane; 3]| set_tip(&tip_planes.get_or_init(|| planes)[0]);
+        let options = (task.fast, task.level, &set_tip as &dyn Fn([Plane; 3]));
         let (trees, planes) =
             analysis.frame(|finish| match (self.device.as_deref(), &inter, &key) {
                 (Some(device), Some(inter), _) => {
@@ -624,6 +623,14 @@ impl Past {
                     Ok(())
                 }
             })?;
+        #[cfg(test)]
+        if let (Some(inter), Some(planes)) = (&inter, tip_planes.get()) {
+            for (i, plane) in planes.iter().enumerate() {
+                let expected = inter.interpolated(i, &source[i], bit_depth);
+                assert!((0..plane.height).all(|y| plane.row(y) == expected.row(y)), "plane {i}");
+            }
+            tests::COMPARED.fetch_add(1, Ordering::Relaxed);
+        }
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
@@ -650,7 +657,7 @@ impl Past {
         let mut planes = planes;
         // The interpolation for predictions is close to what a decoder shows.
         let cost = quant.frame_cost(errors, data.len());
-        let is_hopeless = tip_planes.as_ref().is_some_and(|tip| {
+        let is_hopeless = tip_planes.get().is_some_and(|tip: &[Plane; 3]| {
             let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
             quant.frame_cost(errors, 0) > TIP_LOSS * cost
         });
@@ -707,5 +714,50 @@ impl Past {
             self.slots[slot] = Some(Arc::new(Slot { name, picture: picture.clone(), reference }));
         }
         Ok(Encoded { data, is_key, order_hint, planes, picture })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many interpolations of the device [`Past::code`] compared with those of the CPU
+    pub static COMPARED: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_device_interpolates_like_the_cpu() {
+        let Ok(context) = Context::new() else { return };
+        for bit_depth in [8, 10] {
+            // Waves that leave the picture, over a background that stays
+            let picture = |time: usize| {
+                [(192, 128), (96, 64), (96, 64)].map(|(width, height)| {
+                    let scale = 192 / width;
+                    let mut plane = Plane::new(width, height);
+                    for y in 0..height {
+                        for x in 0..width {
+                            let (u, v) = ((x * scale + 5 * time) as f32, (y * scale) as f32);
+                            let wave = (u / 9.0).sin() * (v / 7.0).cos() + (u * v / 900.0).sin();
+                            let still = ((x * scale) as f32 / 4.0).sin();
+                            let value =
+                                128.0 + if y < height / 2 { 50.0 * wave } else { 60.0 * still };
+                            plane.data[y * plane.stride + x] = (value as u16) << (bit_depth - 8);
+                        }
+                    }
+                    plane
+                })
+            };
+            let settings = Settings { q_index: 100, key_interval: 0, group: 4, fast: true };
+            let mut encoder = Encoder::new((192, 128), bit_depth, settings).unwrap();
+            encoder.use_device(&context).unwrap();
+            let mut count = 0;
+            for time in 0..9 {
+                let picture = Picture { width: 192, height: 128, planes: picture(time) };
+                count += encoder.push(&picture).unwrap().len();
+            }
+            count += encoder.finish().unwrap().len();
+            assert_eq!(count, 9);
+        }
+        assert!(COMPARED.load(Ordering::Relaxed) > 0);
+        assert_eq!(context.validation_errors(), 0);
     }
 }

@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The modes of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -519,12 +519,12 @@ impl Field {
     }
 }
 
-pub struct Analysis<'a> {
+pub struct Analysis<'a, 'b> {
     source: &'a [Plane; 3],
     bit_depth: u32,
     quant: &'a Quantizers,
     /// For inter frames
-    inter: Option<&'a Inter<'a>>,
+    inter: Option<&'a Inter<'b>>,
     scratch: &'a Scratch,
 }
 
@@ -552,9 +552,9 @@ pub struct Inter<'a> {
     /// Whether blocks can use it
     pub has_tip: bool,
     /// The search in the interpolation of the whole frame, once there is one
-    pub tip: Option<Search<'a>>,
-    /// The interpolation itself, if all planes are known
-    pub tip_planes: Option<&'a [Plane; 3]>,
+    pub tip: OnceLock<Search<'a>>,
+    /// The interpolation itself, once all planes are known
+    pub tip_planes: &'a OnceLock<[Plane; 3]>,
     /// New vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
 }
@@ -596,7 +596,7 @@ impl Inter<'_> {
         let ss = usize::from(plane > 0);
         let block = BlockSize::from_dims((size.0 << ss, size.1 << ss)).expect("a block");
         let part = tip_part(block) >> ss;
-        if let Some(planes) = self.tip_planes
+        if let Some(planes) = self.tip_planes.get()
             && (mv, part << ss) == ([0; 2], TIP_PART)
             && (at.0 | at.1) % part == 0
         {
@@ -628,7 +628,16 @@ impl Inter<'_> {
         result
     }
 
-    /// The interpolation of a plane with the size of `like`
+    /// The movement to the two references of the interpolation, for each block of the size
+    /// [`TIP_PART`]
+    pub fn tip_vectors(&self, (width, height): (usize, usize)) -> Vec<[Mv; 2]> {
+        let blocks =
+            (0..height / TIP_PART).flat_map(|y| (0..width / TIP_PART).map(move |x| (y, x)));
+        let unit = TIP_PART / 4;
+        blocks.map(|(y, x)| self.candidates.tip_mvs((y * unit, x * unit), [0; 2])).collect()
+    }
+
+    /// The interpolation of a plane with the size of `like`. A device does the same.
     pub fn interpolated(&self, index: usize, like: &Plane, bit_depth: u32) -> Plane {
         let mut plane = Plane::new(like.width, like.height);
         let size = SUPERBLOCK >> usize::from(index > 0);
@@ -914,12 +923,12 @@ fn restore(source: &Plane, scratch: &mut Plane, site: &Site) {
     }
 }
 
-impl<'a> Analysis<'a> {
+impl<'a, 'b> Analysis<'a, 'b> {
     pub fn new(
         source: &'a [Plane; 3],
         bit_depth: u32,
         quant: &'a Quantizers,
-        inter: Option<&'a Inter<'a>>,
+        inter: Option<&'a Inter<'b>>,
         scratch: &'a Scratch,
     ) -> Self {
         Self { source, bit_depth, quant, inter, scratch }
@@ -1053,7 +1062,8 @@ impl<'a> Analysis<'a> {
         let count = self.inter.map_or(0, |inter| {
             if known.starts.is_empty() {
                 let searches = inter.sources.iter().map(|source| &source.search);
-                known.starts = searches.chain(&inter.tip).map(|search| search.starts(at)).collect();
+                known.starts =
+                    searches.chain(inter.tip.get()).map(|search| search.starts(at)).collect();
             }
             inter.sources.len()
         });
@@ -1478,7 +1488,7 @@ impl<'a> Analysis<'a> {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
-        if let Some(search) = inter.tip.as_ref().filter(|_| kinds[2]) {
+        if let Some(search) = inter.tip.get().filter(|_| kinds[2]) {
             let mv = *tips.entry((at, size)).or_insert_with(|| {
                 let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
                 search.block(at, dims, &near.chain(tip_starts).collect::<Vec<_>>()).1

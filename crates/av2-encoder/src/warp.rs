@@ -23,8 +23,8 @@ const KNOWN_ROUNDS: usize = 1;
 pub type Model = ([f32; 4], [f32; 2]);
 
 /// A block
-pub struct Target<'a> {
-    pub inter: &'a Inter<'a>,
+pub struct Target<'a, 'b> {
+    pub inter: &'a Inter<'b>,
     pub source: &'a [Plane; 3],
     pub bit_depth: u32,
     pub at: (usize, usize),
@@ -63,7 +63,7 @@ fn delta_bits(delta: &[i32]) -> f32 {
     1.0 + delta.iter().map(|&v| bits(v)).sum::<f32>()
 }
 
-impl Target<'_> {
+impl Target<'_, '_> {
     /// Finds a model that predicts the block better than its movement by `mv`. `bases` are the
     /// candidates for the model, and `near` are those for the vector. `known` is a good model if
     /// there is one.

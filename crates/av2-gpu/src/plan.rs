@@ -3,7 +3,10 @@
 //! can be divided into.
 use crate::{
     Buffer, Context, MemoryUse, Result,
-    context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
+    context::{
+        Commands, HOST_READ, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, TRANSFER_WRITE,
+        barrier,
+    },
     program::{Program, shader},
 };
 use ash::vk;
@@ -121,7 +124,8 @@ pub struct PlanInput<'a> {
     /// About the decoded picture, if it is known. Intra modes predict from this instead of the
     /// source.
     pub decoded: Option<&'a [Plane]>,
-    pub has_tip: bool,
+    /// The last reference is then the interpolation between two of the others.
+    pub tip: Option<&'a TipInput>,
     pub bit_depth: u32,
     /// Parents come first, and areas with fewer areas around them.
     pub areas: &'a [PlanArea],
@@ -134,8 +138,18 @@ pub struct PlanInput<'a> {
     pub parts: &'a [Range<usize>],
 }
 
+/// What the interpolation between two references needs
+pub struct TipInput {
+    /// The indices of the references, without the picture itself
+    pub references: [usize; 2],
+    /// The movement to both for each block of 16x16 luma samples, in units of 1/8 sample
+    pub vectors: Vec<[[i32; 2]; 2]>,
+}
+
 /// The results for each superblock of a part and area
 pub struct PlanOutput<'a> {
+    /// The interpolation, with the first part
+    pub tip: Option<[Plane; 3]>,
     /// The vectors that the search begins with, for each superblock and reference
     pub starts: Vec<[[i32; 2]; 2]>,
     /// For each reference
@@ -169,6 +183,20 @@ pub(crate) fn copy_with_borders(planes: &[&Plane], mut out: &mut [u16]) {
     });
 }
 
+/// The planes in `samples`, which have the sizes of others and borders
+fn without_borders(like: &[Plane], mut samples: &[u16]) -> [Plane; 3] {
+    std::array::from_fn(|i| {
+        let (own, rest) = samples.split_at(len_with_border(&like[i]));
+        samples = rest;
+        let mut plane = Plane::new(like[i].width, like[i].height);
+        let rows = own.chunks_exact(plane.width + 2 * BORDER).skip(BORDER).take(plane.height);
+        for (out, row) in plane.data.chunks_exact_mut(plane.stride).zip(rows) {
+            out[..plane.width].copy_from_slice(&row[BORDER..][..plane.width]);
+        }
+        plane
+    })
+}
+
 fn copy_with_border(plane: &Plane, out: &mut [u16]) {
     let stride = plane.width + 2 * BORDER;
     for (y, out) in out.chunks_exact_mut(stride).enumerate() {
@@ -193,6 +221,8 @@ struct Buffers {
     costs: Staged<[f32; KINDS]>,
     intra_costs: Staged<[f32; 2]>,
     warps: Staged<[Warp; 2]>,
+    projected: Staged<[i32; 2]>,
+    tip: Option<Buffer<u16>>,
 }
 
 /// How many pictures stay in device memory: some more than a frame can refer to
@@ -232,7 +262,7 @@ pub struct PlanPass {
 
 impl PlanPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
-        let shaders: [(_, &[u32]); 8] = [
+        let shaders: [(_, &[u32]); 10] = [
             (shader!("plan_motion"), &[0, depth]),
             (shader!("plan_motion"), &[1, depth]),
             (shader!("plan_warp"), &[depth]),
@@ -241,8 +271,10 @@ impl PlanPass {
             (shader!("plan_start"), &[0]),
             (shader!("plan_start"), &[1]),
             (shader!("plan_start"), &[2]),
+            (shader!("plan_tip"), &[0, depth]),
+            (shader!("plan_tip"), &[1, depth]),
         ];
-        Program::new(context, 11, 28, &shaders)
+        Program::new(context, 12, 28, &shaders)
     }
 
     /// Compiles the shaders for a bit depth, which otherwise the first frame does.
@@ -276,7 +308,9 @@ impl PlanPass {
         let source = &input.pictures[0][0];
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
         let superblocks = columns * rows;
-        let references = input.pictures.len() - 1;
+        // With the interpolation
+        let count_pictures = input.pictures.len() + usize::from(input.tip.is_some());
+        let references = count_pictures - 1;
         let count = superblocks * input.areas.len();
 
         let buffers = &mut self.buffers;
@@ -292,9 +326,10 @@ impl PlanPass {
         if kept_len.is_some_and(|len| len != kept.len) {
             kept = Kept { len: kept_len.unwrap_or(0), ..Kept::default() };
         }
+        let len_tip = if input.tip.is_some() { len_of(input.pictures[0]) } else { 0 };
         let others = names().zip(&pictures).filter(|(name, _)| name.is_none());
         let count_samples =
-            KEPT * kept.len + others.map(|(_, picture)| len_of(picture)).sum::<usize>();
+            KEPT * kept.len + others.map(|(_, picture)| len_of(picture)).sum::<usize>() + len_tip;
         if buffers.samples.as_ref().is_none_or(|samples| samples.capacity < count_samples) {
             kept = Kept { len: kept.len, ..Kept::default() };
         }
@@ -327,6 +362,17 @@ impl PlanPass {
             // The shaders expect three.
             layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
         }
+        // It takes the place after the references, and is as large as the picture.
+        let tip_start = next;
+        if input.tip.is_some() {
+            assert!(input.decoded.is_none() && input.pictures[0].len() == 3);
+            for plane in input.pictures[0] {
+                let stride = plane.width + 2 * BORDER;
+                let offset = next + BORDER * stride + BORDER;
+                layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
+                next += len_with_border(plane);
+            }
+        }
         let planes: Vec<&Plane> = new.iter().map(|&(plane, _)| plane).collect();
         let count_new = planes.iter().map(|plane| len_with_border(plane)).sum();
         let upload =
@@ -350,7 +396,7 @@ impl PlanPass {
         let area_buffer = buffers.areas.upload(&context, &areas)?;
         // A quarter of the width and height, with a border
         let small_size = (source.width / 4 + BORDER / 2) * (source.height / 4 + BORDER / 2);
-        let count_small = small_size * input.pictures.len();
+        let count_small = small_size * count_pictures;
         let small =
             Buffer::reserve(&mut buffers.small, &context, count_small, MemoryUse::Device)?.raw;
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
@@ -361,6 +407,11 @@ impl PlanPass {
         let costs = buffers.costs.reserve(&context, count, result)?;
         let modes = buffers.intra_costs.reserve(&context, count, result)?;
         let warps = buffers.warps.reserve(&context, count, result)?;
+        let projected = input.tip.iter().flat_map(|tip| &tip.vectors).map(|mvs| mvs.map(pack));
+        // Buffers are never empty.
+        let projected: Vec<[i32; 2]> = projected.chain([[0; 2]]).collect();
+        let projected = buffers.projected.upload(&context, &projected)?;
+        let tip_host = Buffer::reserve(&mut buffers.tip, &context, len_tip, result)?;
         program.set_buffers(&[
             samples.raw,
             layouts.device,
@@ -373,6 +424,7 @@ impl PlanPass {
             warps.device,
             modes.device,
             small,
+            projected.device,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -397,10 +449,10 @@ impl PlanPass {
                     0,
                     areas.len() as i32,
                     references as i32,
-                    input.has_tip.into(),
+                    input.tip.is_some().into(),
                     columns as i32,
                     input.step,
-                    if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
+                    if input.decoded.is_some() { 3 * count_pictures as i32 } else { 0 },
                 ];
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
                 if i == 0 {
@@ -408,11 +460,33 @@ impl PlanPass {
                     layouts.to_device(&context, commands);
                     area_buffer.to_device(&context, commands);
                     numbers.to_device(&context, commands);
+                    projected.to_device(&context, commands);
                 }
                 program.push(commands, 0, &push);
+                if let Some(tip) = input.tip.filter(|_| i == 0) {
+                    let [a, b] = tip.references;
+                    for step in 0..2 {
+                        program.bind(commands, 8 + step);
+                        for (plane, size) in input.pictures[0].iter().enumerate() {
+                            program.push(commands, 0, &[(plane | a << 4 | b << 8) as i32]);
+                            let (width, height) = (size.width, size.height);
+                            let size = match step {
+                                0 => (width / 4, height / 4),
+                                _ => (width / 2 + BORDER, height + 2 * BORDER),
+                            };
+                            program.dispatch(commands, (size.0.div_ceil(8), size.1.div_ceil(8)));
+                        }
+                        wait();
+                    }
+                    let bytes = |count: usize| (count * size_of::<u16>()) as u64;
+                    let region = vk::BufferCopy::default().src_offset(bytes(tip_start));
+                    let region = [region.size(bytes(len_tip))];
+                    context.copy_regions(commands, samples.raw, tip_host.raw, &region);
+                    barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
+                }
                 if i == 0 && references > 0 {
                     program.bind(commands, 5);
-                    for picture in 0..input.pictures.len() {
+                    for picture in 0..count_pictures {
                         program.push(commands, 0, &[picture as i32]);
                         program.dispatch(commands, (small_size.div_ceil(2 * 64), 1));
                     }
@@ -463,7 +537,16 @@ impl PlanPass {
             context.wait(point)?;
             let results = if has_all { values(part, 1) } else { 0..0 };
             let from = starts.host.slice_range(starts_of(part))?;
+            let is_first = part.start == input.parts[0].start;
+            let tip = match input.tip {
+                Some(_) if is_first => {
+                    let samples = tip_host.slice(len_tip)?;
+                    Some(without_borders(input.pictures[0], samples))
+                }
+                _ => None,
+            };
             let output = PlanOutput {
+                tip,
                 starts: from.iter().map(|mvs| mvs.map(unpack)).collect(),
                 found: found.host.slice_range(values(part, references))?,
                 pairs: pairs.host.slice_range(results.clone())?,

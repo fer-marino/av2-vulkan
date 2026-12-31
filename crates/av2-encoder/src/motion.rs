@@ -423,13 +423,15 @@ impl<'a> Search<'a> {
         has_device: bool,
     ) -> Self {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
-        let count = if has_device { 0 } else { columns * rows };
-        let near = (0..count).into_par_iter().map(|i| {
+        if has_device {
+            // The caller can have a pass, so this must not use rayon.
+            return Self { reference, source, starts: Vec::new(), columns, lambda, step };
+        }
+        let near = (0..columns * rows).into_par_iter().map(|i| {
             let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
             near(reference, source, at)
         });
-        let far = if has_device { Vec::new() } else { far(reference, source) };
-        let starts = near.zip(far).map(|(near, far)| [near, far]).collect();
+        let starts = near.zip(far(reference, source)).map(|(near, far)| [near, far]).collect();
         Self { reference, source, starts, columns, lambda, step }
     }
 
@@ -760,7 +762,7 @@ mod tests {
             pictures: &pictures.each_ref().map(std::slice::from_ref),
             names: &[],
             decoded: None,
-            has_tip: false,
+            tip: None,
             bit_depth: 8,
             areas: &[area],
             numbers: &PlanNumbers::default(),
