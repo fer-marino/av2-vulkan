@@ -19,11 +19,11 @@ still run on the CPU.
    of each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). A frame has up to 5 references.
    The stream has the last picture of a group before the other pictures of the group before it.
-   Each frame starts as soon as a fixed part of the stream before it is done: the last picture of a
-   group needs the last one of the group before, and the others need the step before theirs. Up to
-   5 frames are coded at the same time. The headers list the references, because a decoder would
-   else also use frames that were not known. This does not depend on how long each frame takes, so
-   the stream is the same on every run. The next group is prepared in the meantime. An encoder
+   Each frame starts as soon as the frames that it can refer to are done: for the last picture of a
+   group those before the other pictures of the group before, and for the others the steps before
+   theirs. Up to 5 frames are coded at the same time, in any order. The headers list the
+   references, because a decoder would else also use frames that were not known. This does not
+   depend on how long each frame takes, so the stream is the same on every run. The next group is prepared in the meantime. An encoder
    with groups returns pictures up to three groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
@@ -54,7 +54,10 @@ still run on the CPU.
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
-   of the coefficients. It also estimates 13 intra modes from the samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
+   of the coefficients. The estimate is within 5% of the exact cost of the same prediction. The search compares a half or
+   a quarter of the samples of areas with 512 or more, which finds nearly the same vectors. 13 intra
+   modes are compared by their transformed differences to the samples around each area, and the
+   costs of the best 3 for luma and 2 for chroma are estimated. No area waits for
    its neighbors, only parts for the vector of the whole. Where the squared error of the whole is
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
    small film clips. The CPU then adds up the best way to divide
