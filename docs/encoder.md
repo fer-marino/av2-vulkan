@@ -137,10 +137,10 @@ luma to about 34 dB on key frames of the same film.
 ## Speed
 
 With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2026-12-31: 33 pictures of the
-same film with 1920x856 samples (`q` 140, groups of 8) take 6.8 seconds, or 4.9 pictures per
-second, and 1.8 GB of memory. The CPU still does most of the work after the plan of the GPU, but
-about half of its threads are idle on average. With `fast`, they take 3.8 seconds, or 8.7 pictures per
-second, 4.2% more data and 0.1 dB less luma PSNR. The first 1.2 seconds go to the key frame.
+same film with 1920x856 samples (`q` 140, groups of 8) take 6.2 seconds, or 5.3 pictures per
+second, and 1.8 GB of memory. With `fast`, they take 2.9 seconds, or 11.5 pictures per second, 5%
+more data and 0.1 dB less luma PSNR. The first second goes to the key frame, so that longer clips
+are faster: 129 pictures take 9.1 seconds with `fast`, or 14 per second. The CPU is the limit there.
 
 ## What is missing
 
