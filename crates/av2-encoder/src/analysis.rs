@@ -885,7 +885,7 @@ impl<'a> Analysis<'a> {
     /// each superblock, which can only start then.
     pub fn frame(
         &self,
-        find: impl FnOnce(&dyn Fn(usize, Known)) -> Result<(), Error> + Send,
+        find: impl FnOnce(&dyn Fn(usize, Known)) -> Result<(), Error>,
     ) -> Result<(Vec<Tree>, [Plane; 3]), Error> {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
@@ -902,19 +902,17 @@ impl<'a> Analysis<'a> {
             done: Vec::with_capacity(rows * columns),
             states: Vec::new(),
         });
-        ANALYSIS.run(|| {
-            rayon::scope(|scope| {
-                let start = |index: usize, known: Known| {
-                    let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
-                    progress.waiting[index] = Some(known);
-                    let at = (index % columns, index / columns);
-                    progress.start(at, (columns, rows))
-                };
-                find(&|index, known| {
-                    for _ in 0..start(index, known) {
-                        scope.spawn(|scope| self.next(scope, &progress, &first));
-                    }
-                })
+        ANALYSIS.scope(|scope| {
+            let start = |index: usize, known: Known| {
+                let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+                progress.waiting[index] = Some(known);
+                let at = (index % columns, index / columns);
+                progress.start(at, (columns, rows))
+            };
+            find(&|index, known| {
+                for _ in 0..start(index, known) {
+                    scope.spawn(|scope| self.next(scope, &progress, &first));
+                }
             })
         })?;
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());

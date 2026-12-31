@@ -279,14 +279,10 @@ impl TrialPass {
                     before = luma;
                 }
                 let [blocks, nodes] = finished(part);
-                let bytes = |range: &Range<usize>, size: usize| {
-                    (range.start * size) as u64..(range.end * size) as u64
-                };
-                let nodes = count + nodes.start..count + nodes.end;
-                let ranges = [&blocks, &nodes].map(|range| bytes(range, size_of::<f32>()));
-                totals.ranges_to_host(&context, commands, ranges.into_iter());
-                let ranges = [bytes(&blocks, size_of::<[u32; 2]>())];
-                chosen.ranges_to_host(&context, commands, ranges.into_iter());
+                chosen.range_to_host(&context, commands, blocks.clone());
+                for range in [blocks, count + nodes.start..count + nodes.end] {
+                    totals.range_to_host(&context, commands, range);
+                }
             })?;
             points.push(point);
         }

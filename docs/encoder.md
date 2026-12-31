@@ -61,7 +61,9 @@ still run on the CPU.
    a quarter of the samples of areas with 512 or more, which finds nearly the same vectors. 13 intra
    modes are compared by their transformed differences to the samples around each area, and the
    costs of the best 3 for luma and 2 for chroma are estimated. No area waits for
-   its neighbors, only parts for the vector of the whole. Where the squared error of the whole is
+   its neighbors, only parts for the vector of the whole. The device does this for up to
+   four groups of superblock rows one after the other, and the CPU begins with the first ones in the
+   meantime. Where the squared error of the whole is
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
    small film clips. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best, up to two
@@ -81,7 +83,7 @@ still run on the CPU.
    these, blocks of 32x32 samples that are coded without prediction stand for the decoded ones around
    each area, because they have about the same noise. Estimates next to source samples led to up to
    10% more data at low quality. The CPU gets the best four modes and three ways and compares only these, with the
-   exact costs. Without that last comparison key frames take 10% more luma data than those of the
+   exact costs. It begins as soon as the first superblocks are decoded. Without that last comparison key frames take 10% more luma data than those of the
    CPU, and with it about 4%.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,

@@ -8,6 +8,7 @@ use crate::{
 };
 use ash::vk;
 use av2_dsp::plane::Plane;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// How many kinds of prediction have costs: the best reference, the second best one, the
@@ -129,9 +130,11 @@ pub struct PlanInput<'a> {
     pub step: i32,
     /// Finds nothing else than a vector in each reference.
     pub only_vectors: bool,
+    /// The superblocks that are done one after the other, in the order of their numbers
+    pub parts: &'a [Range<usize>],
 }
 
-/// The results for each superblock and area
+/// The results for each superblock of a part and area
 pub struct PlanOutput {
     /// For each reference
     pub found: Vec<Found>,
@@ -232,7 +235,12 @@ impl PlanPass {
         })
     }
 
-    pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
+    /// Passes the results of each of the parts to `finish` as soon as they are known.
+    pub fn run(
+        &mut self,
+        input: &PlanInput,
+        mut finish: impl FnMut(Range<usize>, PlanOutput),
+    ) -> Result<()> {
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
@@ -351,75 +359,89 @@ impl PlanPass {
             depths.push(if i == 0 { 0 } else { depths[area.parent] + 1 });
         }
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
+        // Without references, only the intra modes have results.
+        let has_all = references > 0 && !input.only_vectors;
+        let has_intra = !input.only_vectors;
+        // The values of some superblocks, if there are `each` for each area
+        let values = |part: &Range<usize>, each: usize| {
+            part.start * areas.len() * each..part.end * areas.len() * each
+        };
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
-            let push = [
-                0,
-                areas.len() as i32,
-                references as i32,
-                input.has_tip.into(),
-                columns as i32,
-                input.step,
-                if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
-            ];
-            let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
-            context.copy_regions(commands, upload.raw, samples.raw, &regions);
-            layouts.to_device(&context, commands);
-            area_buffer.to_device(&context, commands);
-            start_buffer.to_device(&context, commands);
-            numbers.to_device(&context, commands);
-            program.push(commands, 0, &push);
-            let intra = || {
-                program.bind(commands, 4);
-                program.dispatch(commands, (areas.len(), superblocks));
-                modes.to_host(&context, commands);
+        let mut points = Vec::new();
+        for (i, part) in input.parts.iter().enumerate() {
+            let point = self.submission.submit(0, [], |commands: Commands| {
+                let push = [
+                    0,
+                    areas.len() as i32,
+                    references as i32,
+                    input.has_tip.into(),
+                    columns as i32,
+                    input.step,
+                    if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
+                ];
+                let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                if i == 0 {
+                    context.copy_regions(commands, upload.raw, samples.raw, &regions);
+                    layouts.to_device(&context, commands);
+                    area_buffer.to_device(&context, commands);
+                    start_buffer.to_device(&context, commands);
+                    numbers.to_device(&context, commands);
+                }
+                program.push(commands, 0, &push);
+                let run = |shader: usize, first: usize, count: usize| {
+                    program.push(commands, 0, &[first as i32]);
+                    program.bind(commands, shader);
+                    program.dispatch_rows(commands, count, part.clone());
+                };
+                // Areas need those around them.
+                let by_level = |shader: usize, each: usize| {
+                    let mut first = 0;
+                    for len in &levels {
+                        run(shader, first, len * each);
+                        wait();
+                        first += len;
+                    }
+                };
+                if references > 0 {
+                    by_level(0, references);
+                    found.range_to_host(&context, commands, values(part, references));
+                }
+                if has_all {
+                    run(1, 0, areas.len());
+                    wait();
+                    by_level(2, 2);
+                    run(3, 0, areas.len() * KINDS);
+                    wait();
+                }
+                if has_intra {
+                    run(4, 0, areas.len());
+                    modes.range_to_host(&context, commands, values(part, 1));
+                }
+                if has_all {
+                    pairs.range_to_host(&context, commands, values(part, 1));
+                    costs.range_to_host(&context, commands, values(part, 1));
+                    warps.range_to_host(&context, commands, values(part, 1));
+                }
+            })?;
+            points.push(point);
+        }
+        for (part, point) in input.parts.iter().zip(points) {
+            context.wait(point)?;
+            let results = if has_all { values(part, 1) } else { 0..0 };
+            let output = PlanOutput {
+                found: found.host.slice_range(values(part, references))?.to_vec(),
+                pairs: pairs.host.slice_range(results.clone())?.to_vec(),
+                costs: costs.host.slice_range(results.clone())?.to_vec(),
+                intra_costs: modes
+                    .host
+                    .slice_range(if has_intra { values(part, 1) } else { 0..0 })?
+                    .to_vec(),
+                warps: warps.host.slice_range(results)?.to_vec(),
             };
-            if references == 0 {
-                return intra();
-            }
-            program.bind(commands, 0);
-            let mut first = 0;
-            for len in &levels {
-                program.push(commands, 0, &[first as i32]);
-                program.dispatch(commands, (len * references, superblocks));
-                wait();
-                first += len;
-            }
-            if input.only_vectors {
-                return found.to_host(&context, commands);
-            }
-            program.push(commands, 0, &[0]);
-            program.bind(commands, 1);
-            program.dispatch(commands, (areas.len(), superblocks));
-            wait();
-            program.bind(commands, 2);
-            let mut first = 0;
-            for len in &levels {
-                program.push(commands, 0, &[first as i32]);
-                program.dispatch(commands, (len * 2, superblocks));
-                wait();
-                first += len;
-            }
-            program.push(commands, 0, &[0]);
-            program.bind(commands, 3);
-            program.dispatch(commands, (areas.len() * KINDS, superblocks));
-            wait();
-            intra();
-            found.to_host(&context, commands);
-            pairs.to_host(&context, commands);
-            costs.to_host(&context, commands);
-            warps.to_host(&context, commands);
-        })?;
+            finish(part.clone(), output);
+        }
         self.submission.wait()?;
         self.kept = kept;
-        // Without references, only the intra modes have results.
-        let results = if references == 0 || input.only_vectors { 0 } else { count };
-        Ok(PlanOutput {
-            found: found.host.slice(count * references)?.to_vec(),
-            pairs: pairs.host.slice(results)?.to_vec(),
-            costs: costs.host.slice(results)?.to_vec(),
-            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
-            warps: warps.host.slice(results)?.to_vec(),
-        })
+        Ok(())
     }
 }

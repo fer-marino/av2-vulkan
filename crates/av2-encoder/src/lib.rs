@@ -34,7 +34,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialInput, TrialOutput, TrialPass};
+use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -535,39 +535,23 @@ impl Past {
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let known = match (self.device.as_deref(), &inter) {
-            (Some(device), Some(inter)) => plan::superblocks(
-                |input| Ok(device.plan().run(input)?),
-                inter,
-                source,
-                bit_depth,
-                &quant,
-                tip_planes.as_ref(),
-                task.fast,
-            )?,
-            _ => {
-                let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
-                (0..count).map(|_| analysis::Known::default()).collect()
-            }
+        let key = match self.device.as_deref() {
+            Some(device) if is_key => Some(plan::Key::new(device, source, bit_depth, &quant)?),
+            _ => None,
         };
-        let (trees, planes) = match self.device.as_deref().filter(|_| is_key) {
-            Some(device) => {
-                let key = plan::Key::new(
-                    |input| Ok(device.plan().run(input)?),
-                    source,
-                    bit_depth,
-                    &quant,
-                )?;
-                let run = |input: &TrialInput, finish: &dyn Fn(usize, &TrialOutput)| {
-                    Ok(lock(&device.trial).run(input, finish)?)
-                };
-                analysis.frame(|finish| key.superblocks(run, finish))?
-            }
-            None => analysis.frame(|finish| {
-                known.into_iter().enumerate().for_each(|(i, known)| finish(i, known));
-                Ok(())
-            })?,
-        };
+        let options = (tip_planes.as_ref(), task.fast);
+        let (trees, planes) =
+            analysis.frame(|finish| match (self.device.as_deref(), &inter, &key) {
+                (Some(device), Some(inter), _) => {
+                    plan::superblocks(device, inter, source, bit_depth, &quant, options, finish)
+                }
+                (Some(device), None, Some(key)) => key.superblocks(device, finish),
+                _ => {
+                    let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
+                    (0..count).for_each(|i| finish(i, analysis::Known::default()));
+                    Ok(())
+                }
+            })?;
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));

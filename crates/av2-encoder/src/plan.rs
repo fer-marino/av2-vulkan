@@ -4,7 +4,7 @@ use crate::analysis::{Area, Inter, Known, PARTITIONS, parts, tx_of};
 use crate::motion::{Mv, ReferenceBits, Search, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
-use crate::{Error, Passes, SUPERBLOCK};
+use crate::{Error, Passes, SUPERBLOCK, lock};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
@@ -107,18 +107,22 @@ pub fn vectors(
         searches.iter().map(move |search| search.starts(at))
     };
     let pictures = [source].into_iter().chain(references.iter().copied());
-    let output = device.plan().run(&PlanInput {
-        pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
-        names: &[],
-        decoded: None,
-        has_tip: false,
-        bit_depth,
-        areas: &areas,
-        starts: &(0..rows * columns).flat_map(starts).collect::<Vec<_>>(),
-        numbers: &PlanNumbers { lambda_root: search.lambda, ..Default::default() },
-        step: search.step,
-        only_vectors: true,
-    })?;
+    let output = run_whole(
+        device,
+        &PlanInput {
+            pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
+            names: &[],
+            decoded: None,
+            has_tip: false,
+            bit_depth,
+            areas: &areas,
+            starts: &(0..rows * columns).flat_map(starts).collect::<Vec<_>>(),
+            numbers: &PlanNumbers { lambda_root: search.lambda, ..Default::default() },
+            step: search.step,
+            only_vectors: true,
+            parts: std::slice::from_ref(&(0..rows * columns)),
+        },
+    )?;
     let vectors = |reference: usize| {
         let blocks = (0..rows * IN_ROW).flat_map(|y| (0..columns * IN_ROW).map(move |x| (x, y)));
         let vector = |(x, y): (usize, usize)| {
@@ -171,6 +175,16 @@ fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
     })
 }
 
+/// The results if the input has a single part
+fn run_whole(device: &Passes, input: &PlanInput) -> Result<PlanOutput, Error> {
+    let mut whole = None;
+    device.plan().run(input, |_, output| whole = Some(output))?;
+    whole.ok_or(Error::Unsupported("a plan without parts"))
+}
+
+/// Into how many parts the superblocks of a frame are divided
+const PARTS: usize = 4;
+
 /// How a device chooses the modes and the division of the superblocks of a key frame
 pub struct Key<'a> {
     source: &'a [Plane; 3],
@@ -183,27 +197,32 @@ pub struct Key<'a> {
 impl<'a> Key<'a> {
     /// Finds good ways to divide the superblocks.
     pub fn new(
-        run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
+        device: &Passes,
         source: &'a [Plane; 3],
         bit_depth: u32,
         quant: &Quantizers,
     ) -> Result<Self, Error> {
+        let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
         let areas = Areas::get();
         let numbers = quant.numbers();
         // The estimates are much better with noise as in decoded samples around the areas.
         let decoded = coded_alone(source, quant);
-        let output = run(&PlanInput {
-            pictures: &[source],
-            names: &[],
-            decoded: Some(&decoded[..]),
-            has_tip: false,
-            bit_depth,
-            areas: &list(),
-            starts: &[],
-            numbers: &numbers,
-            step: 1,
-            only_vectors: false,
-        })?;
+        let output = run_whole(
+            device,
+            &PlanInput {
+                pictures: &[source],
+                names: &[],
+                decoded: Some(&decoded[..]),
+                has_tip: false,
+                bit_depth,
+                areas: &list(),
+                starts: &[],
+                numbers: &numbers,
+                step: 1,
+                only_vectors: false,
+                parts: std::slice::from_ref(&(0..count)),
+            },
+        )?;
         let shape = |costs: &[[f32; 2]]| {
             let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
             shape(areas, costs, quant.lambda, WAYS)
@@ -215,11 +234,7 @@ impl<'a> Key<'a> {
     }
 
     /// Tries these. Passes the superblocks to `finish` as soon as they are complete.
-    pub fn superblocks(
-        &self,
-        try_blocks: impl FnOnce(&TrialInput, &dyn Fn(usize, &TrialOutput)) -> Result<(), Error>,
-        finish: &dyn Fn(usize, Known),
-    ) -> Result<(), Error> {
+    pub fn superblocks(&self, device: &Passes, finish: &dyn Fn(usize, Known)) -> Result<(), Error> {
         let schedule = &self.schedule;
         let complete = Cell::new(0);
         let next = |steps: usize, output: &TrialOutput| {
@@ -241,7 +256,7 @@ impl<'a> Key<'a> {
             steps: &schedule.steps,
             places: schedule.places,
         };
-        try_blocks(&input, &next)
+        Ok(lock(&device.trial).run(&input, next)?)
     }
 }
 
@@ -323,16 +338,17 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
     best(&lists, &|i| ways_of(i).is_some(), 0)
 }
 
-/// What a device finds out about each superblock. `tip` is the interpolation of the frame.
+/// Passes what a device finds out about each superblock to `finish`. `tip` is the interpolation of
+/// the frame.
 pub fn superblocks(
-    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
+    device: &Passes,
     inter: &Inter,
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
-    tip: Option<&[Plane; 3]>,
-    fast: bool,
-) -> Result<Vec<Known>, Error> {
+    (tip, fast): (Option<&[Plane; 3]>, bool),
+    finish: &dyn Fn(usize, Known),
+) -> Result<(), Error> {
     let areas = Areas::get();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
@@ -360,7 +376,13 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     numbers.divided_bits = DIVIDED_BITS;
-    let output = run(&PlanInput {
+    // The first superblocks can be coded while the device looks at the others.
+    let count_parts = (rows / 3).clamp(1, PARTS);
+    let first = |part: usize| part * rows / count_parts * columns;
+    let parts: Vec<_> = (0..count_parts).map(|part| first(part)..first(part + 1)).collect();
+    let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
+    let margin = if fast { 0.0 } else { MARGIN };
+    let input = PlanInput {
         pictures: &pictures,
         names: &names,
         decoded: None,
@@ -371,14 +393,20 @@ pub fn superblocks(
         numbers: &numbers,
         step: inter.step,
         only_vectors: false,
-    })?;
-    let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let margin = if fast { 0.0 } else { MARGIN };
-    let known = |i| known(areas, &output, i, position(i), &single_costs, (quant.lambda, margin));
-    Ok((0..rows * columns).into_par_iter().map(known).collect())
+        parts: &parts,
+    };
+    let limits = (quant.lambda, margin);
+    // This has the pass, so it must not wait for threads of rayon.
+    let run = device.plan().run(&input, |part, output| {
+        for (i, superblock) in part.enumerate() {
+            let at = position(superblock);
+            finish(superblock, known(areas, &output, i, at, &single_costs, limits));
+        }
+    });
+    Ok(run?)
 }
 
-/// What is known about a superblock. `single_costs` are those of each reference. Ways to divide
+/// What is known about a superblock, which has the number `superblock` in its part. `single_costs` are those of each reference. Ways to divide
 /// areas are kept up to `margin`.
 fn known(
     areas: &Areas,

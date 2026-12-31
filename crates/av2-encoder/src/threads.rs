@@ -2,7 +2,7 @@
 //! the device. A thread that waits for a pool gets its turn only after the tasks that the pool has
 //! already begun, and the device would have nothing to do in the meantime.
 
-use rayon::ThreadPool;
+use rayon::{Scope, ThreadPool};
 use std::sync::LazyLock;
 
 /// A pool with as many threads as that of rayon
@@ -28,6 +28,14 @@ impl Pool {
         match &*self.0 {
             Some(pool) => pool.install(work),
             None => work(),
+        }
+    }
+
+    /// Runs `work` on this thread, and the tasks that it spawns in the pool. Waits for these.
+    pub fn scope<'s, R>(&self, work: impl FnOnce(&Scope<'s>) -> R) -> R {
+        match &*self.0 {
+            Some(pool) => pool.in_place_scope(work),
+            None => rayon::in_place_scope(work),
         }
     }
 }

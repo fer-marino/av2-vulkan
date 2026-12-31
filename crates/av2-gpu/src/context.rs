@@ -1100,14 +1100,11 @@ impl<T: Copy> StagedParts<'_, T> {
         context.copy_buffer(commands, self.host.raw, self.device, self.size());
     }
 
-    /// Like `to_host` for some ranges of bytes.
-    pub fn ranges_to_host(
-        &self,
-        context: &Context,
-        commands: Commands,
-        ranges: impl Iterator<Item = Range<u64>>,
-    ) {
-        context.copy_ranges(commands, self.device, self.host.raw, ranges);
+    /// Like `to_host` for some of the values.
+    pub fn range_to_host(&self, context: &Context, commands: Commands, range: Range<usize>) {
+        let size = size_of::<T>();
+        let bytes = (range.start * size) as u64..(range.end * size) as u64;
+        context.copy_ranges(commands, self.device, self.host.raw, std::iter::once(bytes));
         barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
     }
 
