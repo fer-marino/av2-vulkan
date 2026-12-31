@@ -108,6 +108,7 @@ pub fn vectors(
     let pictures = [source].into_iter().chain(references.iter().copied());
     let output = device.plan().run(&PlanInput {
         pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
+        names: &[],
         decoded: None,
         has_tip: false,
         bit_depth,
@@ -183,6 +184,7 @@ pub fn key_superblocks(
     let decoded = coded_alone(source, quant);
     let output = run(&PlanInput {
         pictures: &[source],
+        names: &[],
         decoded: Some(&decoded[..]),
         has_tip: false,
         bit_depth,
@@ -306,6 +308,8 @@ pub fn superblocks(
     let planes = inter.sources.iter().map(|source| source.planes);
     let pictures = [&source[..]].into_iter().chain(planes).chain(tip.map(|tip| &tip[..]));
     let pictures: Vec<&[Plane]> = pictures.collect();
+    let names = inter.sources.iter().map(|source| Some(source.name));
+    let names: Vec<Option<u64>> = [None].into_iter().chain(names).collect();
     let searches = || inter.sources.iter().map(|source| &source.search).chain(&inter.tip);
     let starts = (0..rows * columns).flat_map(|i| searches().map(move |s| s.starts(position(i))));
     let starts: Vec<[Mv; 2]> = starts.collect();
@@ -327,6 +331,7 @@ pub fn superblocks(
     numbers.divided_bits = DIVIDED_BITS;
     let output = run(&PlanInput {
         pictures: &pictures,
+        names: &names,
         decoded: None,
         has_tip: tip.is_some(),
         bit_depth,
@@ -359,7 +364,17 @@ fn known(
         ((x + at.0, y + at.1), size)
     };
     let mut known = Known::default();
-    for i in 0..count {
+    let costs = &output.costs[superblock * count..][..count];
+    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
+    let intra = &output.intra_costs[superblock * count..][..count];
+    let least_costs = costs.iter().zip(intra).map(|(costs, intra)| {
+        // Source samples around a block predict it better than decoded ones, which makes up for the
+        // modes that the device does not know.
+        (least(costs) + lambda).min(intra_cost(*intra, lambda))
+    });
+    let limits = (margin, DIVISIONS);
+    let is_reached = divide(areas, &mut known, (x, y), least_costs.collect(), lambda, limits);
+    for i in (0..count).filter(|&i| is_reached[i]) {
         let (area, at) = (area(i), superblock * count + i);
         let found = &output.found[at * references..][..references];
         if found[0].cost >= UNKNOWN {
@@ -381,30 +396,22 @@ fn known(
             known.pairs.insert((area, refs), Vectors { refs, mvs, warp: None });
         }
     }
-    let costs = &output.costs[superblock * count..][..count];
-    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
-    for (i, costs) in costs.iter().enumerate().filter(|(_, costs)| least(costs) < UNKNOWN) {
-        let most = least(costs) * (1.0 + KIND_MARGIN);
-        known.kinds.insert(area(i), costs.map(|cost| cost <= most));
-    }
-    let intra = &output.intra_costs[superblock * count..][..count];
-    for (i, (costs, intra)) in costs.iter().zip(intra).enumerate() {
-        if intra_cost(*intra, lambda) > least(costs) * (1.0 + INTRA_MARGIN) {
+    for i in (0..count).filter(|&i| is_reached[i]) {
+        let kinds = costs[i];
+        if least(&kinds) < UNKNOWN {
+            let most = least(&kinds) * (1.0 + KIND_MARGIN);
+            known.kinds.insert(area(i), kinds.map(|cost| cost <= most));
+        }
+        if intra_cost(intra[i], lambda) > least(&kinds) * (1.0 + INTRA_MARGIN) {
             known.never_intra.insert(area(i));
         }
     }
-    let costs = costs.iter().zip(intra).map(|(costs, intra)| {
-        // Source samples around a block predict it better than decoded ones, which makes up for the
-        // modes that the device does not know.
-        (least(costs) + lambda).min(intra_cost(*intra, lambda))
-    });
-    let costs = costs.collect();
-    divide(areas, &mut known, (x, y), costs, lambda, (margin, DIVISIONS));
     known
 }
 
 /// Finds good ways to divide each area. `costs` are those of whole areas. The others exceed the
-/// best by up to `margin`, and there are up to `most` that do divide the area.
+/// best by up to `margin`, and there are up to `most` that do divide the area. Returns which areas
+/// these lead to; `known` gets only the ways for them.
 fn divide(
     areas: &Areas,
     known: &mut Known,
@@ -412,11 +419,12 @@ fn divide(
     mut costs: Vec<f32>,
     lambda: f32,
     (margin, most): (f32, usize),
-) {
+) -> Vec<bool> {
     let area = |i: usize| {
         let (at, size) = areas.list[i];
         ((x + at.0, y + at.1), size)
     };
+    let mut found = vec![((Partition::None, 0.0), Vec::new()); costs.len()];
     for &i in &areas.order {
         let whole = (costs[i], Partition::None, 0.0);
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
@@ -431,10 +439,25 @@ fn divide(
         let (whole, divided): (Vec<_>, Vec<Partition>) =
             good.iter().map(|way| way.1).partition(|way| *way == Partition::None);
         let good: Vec<Partition> = divided.into_iter().take(most).chain(whole).collect();
+        found[i] = ((best.1, best.2), good);
+    }
+    let mut is_reached = vec![false; costs.len()];
+    is_reached[0] = true;
+    for &i in areas.order.iter().rev() {
+        if !is_reached[i] {
+            continue;
+        }
+        let (best, good) = (found[i].0, std::mem::take(&mut found[i].1));
+        for (partition, _, parts) in &areas.ways[i] {
+            if good.contains(partition) {
+                parts.iter().for_each(|&part| is_reached[part] = true);
+            }
+        }
         if good.len() == 1 {
-            known.plans.insert(area(i), (best.1, best.2));
+            known.plans.insert(area(i), best);
         } else {
             known.allowed.insert(area(i), good);
         }
     }
+    is_reached
 }

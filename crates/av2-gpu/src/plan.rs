@@ -2,10 +2,11 @@
 //! each reference, and what each kind of prediction costs. Areas are the blocks that a superblock
 //! can be divided into.
 use crate::{
-    Context, MemoryUse, Result,
+    Buffer, Context, MemoryUse, Result,
     context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
     program::{Program, shader},
 };
+use ash::vk;
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
 
@@ -111,6 +112,9 @@ pub struct PlanInput<'a> {
     /// The source, the references, and the interpolation between them if there is one. There are
     /// none for a key frame. They have three planes, or only luma if only vectors are needed.
     pub pictures: &'a [&'a [Plane]],
+    /// Numbers of pictures that come again, which stay in device memory. No other picture may ever
+    /// have the same one. It can have fewer than `pictures`.
+    pub names: &'a [Option<u64>],
     /// About the decoded picture, if it is known. Intra modes predict from this instead of the
     /// source.
     pub decoded: Option<&'a [Plane]>,
@@ -153,7 +157,8 @@ fn with_border(plane: &Plane) -> Vec<u16> {
 
 #[derive(Default)]
 struct Buffers {
-    samples: Staged<u16>,
+    samples: Option<Buffer<u16>>,
+    new_samples: Option<Buffer<u16>>,
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
     starts: Staged<i32>,
@@ -165,11 +170,38 @@ struct Buffers {
     warps: Staged<[Warp; 2]>,
 }
 
+/// How many pictures stay in device memory: some more than a frame can refer to
+const KEPT: usize = 6;
+
+/// The pictures that are in device memory. Each has `len` samples, and those of others come after
+/// the room for [`KEPT`] of these.
+#[derive(Default)]
+struct Kept {
+    len: usize,
+    names: [Option<u64>; KEPT],
+    /// When each was used last
+    used: [u64; KEPT],
+    time: u64,
+}
+
+impl Kept {
+    /// The room for a picture, and whether it is already there
+    fn room(&mut self, name: u64) -> (usize, bool) {
+        self.time += 1;
+        let known = self.names.iter().position(|known| *known == Some(name));
+        let oldest = || (0..KEPT).min_by_key(|&i| self.used[i]).unwrap_or(0);
+        let room = known.unwrap_or_else(oldest);
+        (self.names[room], self.used[room]) = (Some(name), self.time);
+        (room, known.is_some())
+    }
+}
+
 pub struct PlanPass {
     context: Arc<Context>,
     /// With the bit depth that it is for
     program: Option<(u32, Program)>,
     buffers: Buffers,
+    kept: Kept,
     submission: Submission,
 }
 
@@ -195,6 +227,7 @@ impl PlanPass {
             context: context.clone(),
             program: None,
             buffers: Buffers::default(),
+            kept: Kept::default(),
             submission: Submission::new(context)?,
         })
     }
@@ -212,32 +245,75 @@ impl PlanPass {
         let superblocks = columns * rows;
         let references = input.pictures.len() - 1;
         let count = superblocks * input.areas.len();
-        let planes = || input.pictures.iter().copied().chain(input.decoded).flatten();
         let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
         let buffers = &mut self.buffers;
-        let count_samples = planes().map(len).sum();
-        let samples = buffers.samples.reserve(&context, count_samples, MemoryUse::Upload)?;
+        let pictures: Vec<&[Plane]> = input.pictures.iter().copied().chain(input.decoded).collect();
+        let len_of = |picture: &[Plane]| picture.iter().map(len).sum::<usize>();
+        let names = || input.names.iter().copied().chain(std::iter::repeat(None));
+        // If this fails, it is not known what the device has.
+        let mut kept = std::mem::take(&mut self.kept);
+        assert!(input.names.len() <= input.pictures.len());
+        assert!(input.names.iter().flatten().count() <= KEPT);
+        let kept_len =
+            names().zip(&pictures).find_map(|(name, picture)| name.map(|_| len_of(picture)));
+        if kept_len.is_some_and(|len| len != kept.len) {
+            kept = Kept { len: kept_len.unwrap_or(0), ..Kept::default() };
+        }
+        let others = names().zip(&pictures).filter(|(name, _)| name.is_none());
+        let count_samples =
+            KEPT * kept.len + others.map(|(_, picture)| len_of(picture)).sum::<usize>();
+        if buffers.samples.as_ref().is_none_or(|samples| samples.capacity < count_samples) {
+            kept = Kept { len: kept.len, ..Kept::default() };
+        }
+        let samples =
+            Buffer::reserve(&mut buffers.samples, &context, count_samples, MemoryUse::Device)?;
         let mut layouts = Vec::new();
-        let mut start = 0;
-        // Not on threads of rayon: this has the pass, and other tasks of these could wait for it.
-        let all: Vec<&Plane> = planes().collect();
-        let copies: Vec<Vec<u16>> = std::thread::scope(|scope| {
-            let copy = |plane| scope.spawn(move || with_border(plane));
-            let threads: Vec<_> = all.into_iter().map(copy).collect();
-            threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
-        });
-        let mut copies = copies.iter();
-        for picture in input.pictures.iter().copied().chain(input.decoded) {
-            for (plane, copy) in picture.iter().zip(&mut copies) {
-                samples.host.write(start, copy);
+        // The planes that the device does not have, and where they go
+        let mut new: Vec<(&Plane, usize)> = Vec::new();
+        let mut next = KEPT * kept.len;
+        for (name, picture) in names().zip(&pictures) {
+            let (mut start, is_known) = match name {
+                Some(name) => {
+                    let (room, is_known) = kept.room(name);
+                    (room * kept.len, is_known)
+                }
+                None => (next, false),
+            };
+            for plane in *picture {
                 let stride = plane.width + 2 * BORDER;
                 let offset = start + BORDER * stride + BORDER;
                 layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
+                if !is_known {
+                    new.push((plane, start));
+                }
                 start += len(plane);
+            }
+            if name.is_none() {
+                next = start;
             }
             // The shaders expect three.
             layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
+        }
+        // Not on threads of rayon: this has the pass, and other tasks of these could wait for it.
+        let copies: Vec<Vec<u16>> = std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for &(plane, _) in &new {
+                threads.push(scope.spawn(move || with_border(plane)));
+            }
+            threads.into_iter().map(|t| t.join().expect("copying does not panic")).collect()
+        });
+        let count_new = copies.iter().map(Vec::len).sum();
+        let upload =
+            Buffer::reserve(&mut buffers.new_samples, &context, count_new, MemoryUse::Upload)?;
+        let mut regions = Vec::new();
+        let mut from = 0;
+        for (copy, (_, to)) in copies.iter().zip(&new) {
+            upload.write(from, copy);
+            let bytes = |count: usize| (count * size_of::<u16>()) as u64;
+            let region = vk::BufferCopy::default().src_offset(bytes(from));
+            regions.push(region.dst_offset(bytes(*to)).size(bytes(copy.len())));
+            from += copy.len();
         }
         let layouts = buffers.layouts.upload(&context, &layouts)?;
         let areas = input.areas.iter().map(|area| {
@@ -257,7 +333,7 @@ impl PlanPass {
         let modes = buffers.intra_costs.reserve(&context, count, result)?;
         let warps = buffers.warps.reserve(&context, count, result)?;
         program.set_buffers(&[
-            samples.device,
+            samples.raw,
             layouts.device,
             area_buffer.device,
             start_buffer.device,
@@ -287,7 +363,7 @@ impl PlanPass {
                 if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
-            samples.to_device(&context, commands);
+            context.copy_regions(commands, upload.raw, samples.raw, &regions);
             layouts.to_device(&context, commands);
             area_buffer.to_device(&context, commands);
             start_buffer.to_device(&context, commands);
@@ -335,6 +411,7 @@ impl PlanPass {
             warps.to_host(&context, commands);
         })?;
         self.submission.wait()?;
+        self.kept = kept;
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
         Ok(PlanOutput {

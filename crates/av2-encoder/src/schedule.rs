@@ -6,7 +6,6 @@
 //! and not to later groups. All other frames are treated as unknown, even if they are done. So the
 //! stream does not depend on how long each frame takes.
 
-use crate::threads::Urgency;
 use crate::{
     Change, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
     importance, recon,
@@ -24,6 +23,9 @@ use std::thread::JoinHandle;
 /// How many frames are coded at the same time. More take more memory, but the device and the
 /// processors are busy with these.
 const MAX_RUNNING: usize = 5;
+
+/// How many references pictures inside of a group have. They wait for all of these.
+const INNER_REFERENCES: usize = 4;
 
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
 const KEY_FRAME_BOOST: i32 = 18;
@@ -165,7 +167,6 @@ impl Group {
             q_index: (self.settings.q_index - boost).max(1),
             order_hint: self.order_hint(step),
             is_reference: step.is_reference,
-            urgency: if step.level == 0 { Urgency::Urgent } else { Urgency::Usual },
         };
         let coded = past.code(&task, place)?;
         let encoded = past.finish_frame(task.order_hint, task.is_reference, place, coded)?;
@@ -212,6 +213,8 @@ struct Slots {
     hints: [i32; SLOTS],
     /// Which frame of the stream wrote it
     writers: [usize; SLOTS],
+    /// Its level in its group
+    levels: [usize; SLOTS],
     /// The last key frame
     key: Option<usize>,
     /// The first picture that is not shown
@@ -255,7 +258,13 @@ impl Schedule {
             open: None,
             inner: 0..0,
             last_hint: 0,
-            slots: Slots { hints: [-1; SLOTS], writers: [0; SLOTS], key: None, next_shown: 0 },
+            slots: Slots {
+                hints: [-1; SLOTS],
+                writers: [0; SLOTS],
+                levels: [0; SLOTS],
+                key: None,
+                next_shown: 0,
+            },
             running: 0,
             has_failed: false,
             messages: channel(),
@@ -345,13 +354,29 @@ impl Schedule {
         let (index, order_hint) = (self.end(), group.order_hint(step));
         let slots = &mut self.slots;
         if order_hint == 0 {
-            *slots = Slots { hints: [-1; SLOTS], writers: [0; SLOTS], key: None, next_shown: 0 };
+            *slots = Slots {
+                hints: [-1; SLOTS],
+                writers: [0; SLOTS],
+                levels: [0; SLOTS],
+                key: None,
+                next_shown: 0,
+            };
         }
         // A new reference replaces an empty slot, or that of the first picture.
         let count = self.base.sequence.num_ref_frames.into();
         let slot = (0..count).min_by_key(|&i: &usize| slots.hints[i]).unwrap_or(0);
-        let is_unknown = |i: usize| unknown.iter().any(|frames| frames.contains(&slots.writers[i]));
         let is_used = |i: usize| slots.hints[i] >= 0;
+        let is_late = |i: usize| unknown.iter().any(|frames| frames.contains(&slots.writers[i]));
+        let mut useful: Vec<usize> = (0..SLOTS).filter(|&i| is_used(i) && !is_late(i)).collect();
+        if step.level > 0 {
+            // Far ones are of little use, unless they have a good quality.
+            useful.sort_by_key(|&i| {
+                let distance = slots.hints[i].abs_diff(order_hint) as usize;
+                (distance + 2 * slots.levels[i], i)
+            });
+            useful.truncate(INNER_REFERENCES);
+        }
+        let is_unknown = |i: usize| !useful.contains(&i);
         let needs =
             std::array::from_fn(|i| (is_used(i) && !is_unknown(i)).then_some(slots.writers[i]));
         let unknown_slots =
@@ -359,6 +384,7 @@ impl Schedule {
         let place = Place { next_shown: slots.next_shown, slot, unknown_slots };
         if step.is_reference {
             (slots.hints[slot], slots.writers[slot]) = (order_hint, index);
+            slots.levels[slot] = step.level;
         }
         // References are shown as soon as all pictures before them are.
         if order_hint == slots.next_shown {

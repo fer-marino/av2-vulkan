@@ -37,8 +37,8 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use threads::Urgency;
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -153,6 +153,8 @@ const CHROMA_DELTA_Q: i32 = -4;
 
 /// A picture that others can refer to
 struct Slot {
+    /// No other one has the same.
+    name: u64,
     picture: Arc<Frame>,
     reference: Reference,
 }
@@ -166,7 +168,6 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
-    urgency: Urgency,
 }
 
 /// What the frames before a frame in the stream mean for it
@@ -506,6 +507,7 @@ impl Past {
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
+                        name: slot.name,
                         distance,
                     });
                 }
@@ -552,7 +554,7 @@ impl Past {
             )?),
             _ => None,
         };
-        let (trees, planes) = analysis.frame(known, task.urgency);
+        let (trees, planes) = analysis.frame(known);
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
@@ -622,7 +624,9 @@ impl Past {
         }
         if is_reference {
             let reference = self.motion_reference(&picture.planes[0]);
-            self.slots[slot] = Some(Arc::new(Slot { picture: picture.clone(), reference }));
+            static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
+            let name = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
+            self.slots[slot] = Some(Arc::new(Slot { name, picture: picture.clone(), reference }));
         }
         Ok(Encoded { data, is_key, order_hint, planes, picture })
     }

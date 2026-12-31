@@ -2,7 +2,7 @@
 use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
-use crate::threads::{Turn, Urgency};
+use crate::threads::ANALYSIS;
 use crate::transform::satd;
 use crate::trial::Planned;
 use crate::warp::{self, Fitted};
@@ -528,6 +528,8 @@ pub struct Analysis<'a> {
 pub struct Source<'a> {
     pub search: Search<'a>,
     pub planes: &'a [Plane],
+    /// The number of the reference, which no other one has
+    pub name: u64,
     /// How many pictures later than the reference this one is shown
     pub distance: i32,
 }
@@ -881,7 +883,7 @@ impl<'a> Analysis<'a> {
     /// Finds the best way to code all superblocks. Each starts as soon as those are done that it
     /// needs. Also returns the decoded samples without filters. `known` is what is known about
     /// each superblock before, if anything is.
-    pub fn frame(&self, known: Option<Vec<Known>>, urgency: Urgency) -> (Vec<Tree>, [Plane; 3]) {
+    pub fn frame(&self, known: Option<Vec<Known>>) -> (Vec<Tree>, [Plane; 3]) {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let first = State {
@@ -901,13 +903,9 @@ impl<'a> Analysis<'a> {
         };
         let count = progress.start((0, 0), (columns, rows));
         let progress = Mutex::new(progress);
-        let (all, first_state) = (&progress, &first);
-        urgency.run(|| {
+        ANALYSIS.run(|| {
             rayon::scope(|scope| {
-                for _ in 0..count {
-                    let turn = urgency.announce();
-                    scope.spawn(move |scope| self.next(scope, turn, all, first_state, urgency));
-                }
+                (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
             });
         });
         let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -920,15 +918,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Tries a way to code a superblock. The last one of a superblock starts others.
-    fn next<'s>(
-        &'s self,
-        scope: &Scope<'s>,
-        turn: Option<Turn>,
-        progress: &'s Mutex<Progress>,
-        first: &'s State,
-        urgency: Urgency,
-    ) {
-        let _turn = Turn::start(turn);
+    fn next<'s>(&'s self, scope: &Scope<'s>, progress: &'s Mutex<Progress>, first: &'s State) {
         let lock = || progress.lock().unwrap_or_else(|e| e.into_inner());
         let (at, way, mut known, state, news) = {
             let mut progress = lock();
@@ -984,10 +974,7 @@ impl<'a> Analysis<'a> {
                 None => 0,
             }
         };
-        for _ in 0..count {
-            let turn = urgency.announce();
-            scope.spawn(move |scope| self.next(scope, turn, progress, first, urgency));
-        }
+        (0..count).for_each(|_| scope.spawn(move |scope| self.next(scope, progress, first)));
     }
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
