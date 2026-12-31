@@ -92,14 +92,12 @@ pub struct TrialOutput {
     pub ways: Vec<u32>,
     /// The estimated cost of each block, and of each node with the best way
     pub totals: Vec<f32>,
-    /// About the decoded samples
-    pub decoded: [Plane; 3],
 }
 
 #[derive(Default)]
 struct Buffers {
     source: Staged<u16>,
-    decoded: Staged<u16>,
+    decoded: Option<Buffer<u16>>,
     scratch: Option<Buffer<u16>>,
     cells: Option<Buffer<u32>>,
     blocks: Staged<TrialBlock>,
@@ -161,7 +159,7 @@ impl TrialPass {
             source.host.write(layout.offset, &plane.data);
         }
         let (device, back) = (MemoryUse::Device, MemoryUse::Readback);
-        let decoded = buffers.decoded.reserve(&context, samples, back)?;
+        let decoded = Buffer::reserve(&mut buffers.decoded, &context, samples, device)?;
         let scratch = input.places * PLACE_SAMPLES;
         let scratch = Buffer::reserve(&mut buffers.scratch, &context, scratch, device)?;
         let cells = place_cells + input.places * PLACE_CELLS;
@@ -181,7 +179,7 @@ impl TrialPass {
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         program.set_buffers(&[
             source.device,
-            decoded.device,
+            decoded.raw,
             scratch.raw,
             cells.raw,
             blocks.device,
@@ -258,7 +256,6 @@ impl TrialPass {
                     before = luma;
                 }
                 if part[1] == input.steps.len() {
-                    decoded.to_host(&context, commands);
                     totals.to_host(&context, commands);
                     chosen.to_host(&context, commands);
                     best_ways.to_host(&context, commands);
@@ -266,17 +263,10 @@ impl TrialPass {
             })?;
         }
         self.submission.wait()?;
-        let samples = decoded.host.slice(samples)?;
-        let planes = std::array::from_fn(|i| {
-            let mut plane = input.source[i].clone();
-            plane.data.copy_from_slice(&samples[layouts[i].offset..][..layouts[i].len]);
-            plane
-        });
         Ok(TrialOutput {
             chosen: chosen.host.slice(count)?.to_vec(),
             ways: best_ways.host.slice(input.nodes.len())?.to_vec(),
             totals: totals.host.slice(total_count)?.to_vec(),
-            decoded: planes,
         })
     }
 }

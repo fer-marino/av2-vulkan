@@ -71,9 +71,10 @@ still run on the CPU.
    neighbors, compares all 61 luma modes and 10 ways to predict chroma for each, and
    decodes the block with the best. Squares of 16, 32 and 64 samples can be divided in up to 4, 8
    and 8 ways at the same time, each in memory of its own, and the best one is copied to the
-   picture. A first round with one way for each superblock gives an approximate decoded picture.
-   `PlanPass` then estimates the modes again next to these samples, which decides what ways the
-   second round tries. The CPU gets the best four modes and three ways and compares only these, with the
+   picture. Which ways these are follows from the estimates of `PlanPass`. For
+   these, blocks of 32x32 samples that are coded without prediction stand for the decoded ones around
+   each area, because they have about the same noise. Estimates next to source samples led to up to
+   10% more data at low quality. The CPU gets the best four modes and three ways and compares only these, with the
    exact costs. Without that last comparison key frames take 10% more luma data than those of the
    CPU, and with it about 4%.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of

@@ -1,6 +1,6 @@
 //! Lets a device look at all blocks that a frame can have, before it is known what is around them.
 //! What it finds leaves few choices to [`crate::analysis`].
-use crate::analysis::{Area, Inter, Known, PARTITIONS, parts};
+use crate::analysis::{Area, Inter, Known, PARTITIONS, parts, tx_of};
 use crate::motion::{Mv, ReferenceBits, Search, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
@@ -141,60 +141,75 @@ const WAYS: [usize; 3] = [4, 8, 8];
 /// Ways that seem to cost more than this times the best are not tried.
 const MOST_LOSS: f32 = 1.03;
 
+/// What is decoded about if each block has only a residual, of 32x32 luma samples: this has as much
+/// noise and as little detail as the picture that others are predicted from.
+fn coded_alone(source: &[Plane; 3], quant: &Quantizers) -> [Plane; 3] {
+    std::array::from_fn(|i| {
+        let (mut result, plane) = (source[i].clone(), &source[i]);
+        let side = 32 >> usize::from(i > 0);
+        let tx = tx_of((side, side), false);
+        let rows = result.data.par_chunks_mut(plane.stride * side);
+        rows.enumerate().for_each(|(row, data)| {
+            for x in (0..plane.width).step_by(side) {
+                let block = |y: usize| &plane.row(row * side + y)[x..x + side];
+                let sum: u32 = (0..side).flat_map(block).map(|&v| u32::from(v)).sum();
+                let mean = (sum as f32 / (side * side) as f32).round();
+                let residual: Vec<f32> =
+                    (0..side).flat_map(block).map(|&v| f32::from(v) - mean).collect();
+                let levels = quant.code(i, tx, &residual).1;
+                let mut decoded = Plane::new(side, side);
+                decoded.data.fill(mean as u16);
+                quant.add_residual(&mut decoded, i, (0, 0), tx, &levels);
+                for y in 0..side {
+                    data[y * plane.stride + x..][..side].copy_from_slice(&decoded.row(y)[..side]);
+                }
+            }
+        });
+        result
+    })
+}
+
 /// Chooses the modes and the division of all superblocks of a key frame on a device.
 pub fn key_superblocks(
-    mut run: impl FnMut(&PlanInput) -> Result<PlanOutput, Error>,
-    mut try_blocks: impl FnMut(&TrialInput) -> Result<TrialOutput, Error>,
+    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
+    try_blocks: impl FnOnce(&TrialInput) -> Result<TrialOutput, Error>,
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<Vec<Known>, Error> {
     let areas = Areas::get();
-    let list = list();
     let numbers = quant.numbers();
-    let mut decoded: Option<[Plane; 3]> = None;
-    // The estimates are much better with decoded samples around the areas. The first ones find an
-    // approximation of these.
-    loop {
-        let output = run(&PlanInput {
-            pictures: &[source],
-            decoded: decoded.as_ref().map(|planes| &planes[..]),
-            has_tip: false,
-            bit_depth,
-            areas: &list,
-            starts: &[],
-            numbers: &numbers,
-            step: 1,
-            only_vectors: false,
-        })?;
-        let ways = if decoded.is_some() { WAYS } else { [1; 3] };
-        let shape = |costs: &[[f32; 2]]| {
-            let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
-            shape(areas, costs, quant.lambda, ways)
-        };
-        let shapes: Vec<Shape> =
-            output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
-        let schedule = Schedule::new(source, &shapes);
-        let output = try_blocks(&TrialInput {
-            source,
-            bit_depth,
-            numbers: &numbers,
-            blocks: &schedule.blocks,
-            nodes: &schedule.nodes,
-            ways: &schedule.ways,
-            items: &schedule.items,
-            steps: &schedule.steps,
-            places: schedule.places,
-        })?;
-        if decoded.is_some() {
-            return Ok(schedule
-                .planned(&output, quant.lambda)
-                .into_iter()
-                .map(Known::planned)
-                .collect());
-        }
-        decoded = Some(output.decoded);
-    }
+    // The estimates are much better with noise as in decoded samples around the areas.
+    let decoded = coded_alone(source, quant);
+    let output = run(&PlanInput {
+        pictures: &[source],
+        decoded: Some(&decoded[..]),
+        has_tip: false,
+        bit_depth,
+        areas: &list(),
+        starts: &[],
+        numbers: &numbers,
+        step: 1,
+        only_vectors: false,
+    })?;
+    let shape = |costs: &[[f32; 2]]| {
+        let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
+        shape(areas, costs, quant.lambda, WAYS)
+    };
+    let shapes: Vec<Shape> = output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
+    let schedule = Schedule::new(source, &shapes);
+    let output = try_blocks(&TrialInput {
+        source,
+        bit_depth,
+        numbers: &numbers,
+        blocks: &schedule.blocks,
+        nodes: &schedule.nodes,
+        ways: &schedule.ways,
+        items: &schedule.items,
+        steps: &schedule.steps,
+        places: schedule.places,
+    })?;
+    Ok(schedule.planned(&output, quant.lambda).into_iter().map(Known::planned).collect())
 }
 
 /// A way to divide an area by its estimated cost, with the number of the way for each part
