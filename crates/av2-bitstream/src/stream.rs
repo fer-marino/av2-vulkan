@@ -341,6 +341,16 @@ impl StreamParser {
         Ok(())
     }
 
+    /// Puts a reference into a slot, for an encoder that codes frames out of order.
+    pub fn set_reference(&mut self, slot: usize, reference: Arc<RefFrame>) {
+        self.refs[slot] = Some(reference);
+    }
+
+    /// Sets the number of the next frame, which no other frame may have.
+    pub fn set_next_id(&mut self, id: u64) {
+        self.next_id = id;
+    }
+
     /// The reference slots. Frames that are in none of them can be dropped.
     pub fn refs(&self) -> &RefSlots {
         &self.refs

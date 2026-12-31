@@ -1,18 +1,19 @@
 //! Orders the pictures, and codes each as soon as the frames that it needs are done.
 //!
 //! The stream has the last picture of a group, then the other pictures of the group before it, and
-//! so on. A frame needs only a part of those before it in the stream: the last picture of a group
-//! needs the last one of the group before, and other pictures need the list of steps before theirs.
-//! All frames after that are treated as unknown, even if they are done. So the stream does not
-//! depend on how long each frame takes.
+//! so on. A frame can only refer to a part of those before it in the stream: the last picture of a
+//! group not to the other pictures of the group before, and those only to the steps before theirs
+//! and not to later groups. All other frames are treated as unknown, even if they are done. So the
+//! stream does not depend on how long each frame takes.
 
 use crate::{
-    Coded, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise, importance,
-    recon,
+    Change, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
+    importance, recon,
 };
 use av2_bitstream::FrameHeader;
 use av2_dsp::plane::Plane;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -148,8 +149,8 @@ impl Group {
         self.first + step.offset as i32
     }
 
-    /// Waits until the picture is prepared.
-    fn code(&self, step: &Step, past: &Past, place: &Place) -> Result<Coded> {
+    /// Codes a picture as soon as it is prepared. `past` then has it too.
+    fn code(&self, step: &Step, past: &mut Past, place: &Place) -> Result<Finished> {
         let error = || Error::Unsupported("a group that is not prepared");
         let source = self.sources[step.offset].wait().as_ref().ok_or_else(error)?;
         let weights = self.weights.wait().as_ref().ok_or_else(error)?;
@@ -163,25 +164,43 @@ impl Group {
             order_hint: self.order_hint(step),
             is_reference: step.is_reference,
         };
-        past.code(&task, place)
+        let coded = past.code(&task, place)?;
+        let encoded = past.finish_frame(task.order_hint, task.is_reference, place, coded)?;
+        let change = past.slots[place.slot]
+            .clone()
+            .filter(|_| step.is_reference)
+            .and_then(|slot| Some(Change { stored: past.decoder.slot(place.slot)?, slot }));
+        let after_key = encoded.is_key.then(|| past.clone());
+        Ok(Finished { encoded, change, after_key })
     }
 }
 
-/// A frame of the stream that is not done
+/// What is known after a frame is coded
+struct Finished {
+    encoded: Encoded,
+    /// If it is a reference
+    change: Option<Change>,
+    /// The state of the decoder, after a key frame
+    after_key: Option<Past>,
+}
+
+/// A frame of the stream that is not returned yet
 struct Job {
     group: Arc<Group>,
     step: Step,
     place: Place,
-    /// How many frames of the stream have to be done before
-    known: usize,
+    /// Which frame each slot has when this one starts, for the slots that it can refer to
+    needs: [Option<usize>; SLOTS],
+    /// The key frame before this one
+    key: Option<usize>,
     is_started: bool,
-    coded: Option<Box<Coded>>,
+    encoded: Option<Encoded>,
 }
 
 /// What a thread has done. The errors of the outer results are panics.
 enum Message {
     Prepared(std::thread::Result<Result<()>>),
-    Coded(usize, std::thread::Result<Result<Box<Coded>>>),
+    Coded(usize, std::thread::Result<Result<Box<Finished>>>),
 }
 
 /// The slots of the decoder in the order of the stream, whether frames are done or not
@@ -190,24 +209,29 @@ struct Slots {
     hints: [i32; SLOTS],
     /// Which frame of the stream wrote it
     writers: [usize; SLOTS],
+    /// The last key frame
+    key: Option<usize>,
     /// The first picture that is not shown
     next_shown: i32,
 }
 
 /// The frames of the stream
 pub struct Schedule {
-    /// With all frames that are done
-    past: Arc<Past>,
-    /// How it was after so many frames, as far as others need this
-    snapshots: BTreeMap<usize, Arc<Past>>,
-    /// How many frames are done
-    done: usize,
+    /// The state at the start
+    base: Arc<Past>,
+    /// The state after each key frame that others still need. They get the slots that changed since
+    /// then from `changes`.
+    keys: HashMap<usize, Arc<Past>>,
+    /// What the frames that are done left, as far as others need this
+    changes: HashMap<usize, Change>,
+    /// How many frames were returned
+    returned: usize,
     /// The frames after those
     jobs: VecDeque<Job>,
-    /// How many frames the stream has up to the last picture of the last group
-    last: usize,
     /// The last group, if the stream has only its last picture
     open: Option<Arc<Group>>,
+    /// The pictures of the last group that is complete, except its last one
+    inner: Range<usize>,
     /// The order hint of the last picture
     last_hint: i32,
     slots: Slots,
@@ -220,14 +244,15 @@ pub struct Schedule {
 impl Schedule {
     pub fn new(past: Past) -> Self {
         Self {
-            past: Arc::new(past),
-            snapshots: BTreeMap::new(),
-            done: 0,
+            base: Arc::new(past),
+            keys: HashMap::new(),
+            changes: HashMap::new(),
+            returned: 0,
             jobs: VecDeque::new(),
-            last: 0,
             open: None,
+            inner: 0..0,
             last_hint: 0,
-            slots: Slots { hints: [-1; SLOTS], writers: [0; SLOTS], next_shown: 0 },
+            slots: Slots { hints: [-1; SLOTS], writers: [0; SLOTS], key: None, next_shown: 0 },
             running: 0,
             has_failed: false,
             messages: channel(),
@@ -236,7 +261,7 @@ impl Schedule {
     }
 
     pub fn use_device(&mut self, passes: Passes) {
-        Arc::make_mut(&mut self.past).device = Some(Arc::new(passes));
+        Arc::make_mut(&mut self.base).device = Some(Arc::new(passes));
     }
 
     /// Adds a group of pictures after the one that comes before it, which is a key frame that
@@ -254,7 +279,7 @@ impl Schedule {
             pictures,
         });
         self.last_hint = first + count as i32;
-        let (work, past) = (group.clone(), self.past.clone());
+        let (work, past) = (group.clone(), self.base.clone());
         self.spawn(move |sender| {
             let result = catch_unwind(AssertUnwindSafe(|| work.prepare(&past)));
             let is_ok = matches!(result, Ok(Ok(())));
@@ -264,45 +289,64 @@ impl Schedule {
         });
         if is_key {
             self.end_group();
-            self.push(&group, &Step { offset: 0, level: 0, is_reference: true }, self.end());
-            self.last = self.end();
+            self.push(&group, &Step { offset: 0, level: 0, is_reference: true }, 0..0);
+            self.inner = 0..0;
         }
         if let Some([last]) = group.steps.first().map(|steps| &steps[..]) {
-            let before = self.last;
-            self.push(&group, last, before);
-            let last = self.end();
-            self.end_group();
-            self.last = last;
+            let index = self.end();
+            self.push(&group, last, self.inner.clone());
+            self.end_open(index..index + 1);
             self.open = Some(group);
         }
     }
 
     /// Adds the other pictures of the last group.
     pub fn end_group(&mut self) {
+        let end = self.end();
+        self.end_open(end..end);
+    }
+
+    /// The same if the last picture of the next group is already in the stream: `next`.
+    fn end_open(&mut self, next: Range<usize>) {
         let Some(group) = self.open.take() else { return };
-        let mut known = self.last;
+        // The first list does not know the group before, which can be coded at the same time.
+        let mut unknown = vec![self.inner.clone(), next];
+        let start = self.end();
         for steps in &group.steps[1..] {
-            steps.iter().for_each(|step| self.push(&group, step, known));
-            known = self.end();
+            let list = self.end();
+            unknown.push(list..list + steps.len());
+            steps.iter().for_each(|step| self.push_with(&group, step, &unknown));
+            unknown.pop();
+            unknown[0] = 0..0;
         }
+        self.inner = start..self.end();
     }
 
     /// How many frames the stream has
     fn end(&self) -> usize {
-        self.done + self.jobs.len()
+        self.returned + self.jobs.len()
     }
 
-    fn push(&mut self, group: &Arc<Group>, step: &Step, known: usize) {
+    fn push(&mut self, group: &Arc<Group>, step: &Step, unknown: Range<usize>) {
+        self.push_with(group, step, &[unknown]);
+    }
+
+    /// Adds a frame that must not refer to those in `unknown`.
+    fn push_with(&mut self, group: &Arc<Group>, step: &Step, unknown: &[Range<usize>]) {
         let (index, order_hint) = (self.end(), group.order_hint(step));
         let slots = &mut self.slots;
         if order_hint == 0 {
-            *slots = Slots { hints: [-1; SLOTS], writers: [0; SLOTS], next_shown: 0 };
+            *slots = Slots { hints: [-1; SLOTS], writers: [0; SLOTS], key: None, next_shown: 0 };
         }
         // A new reference replaces an empty slot, or that of the first picture.
-        let count = self.past.sequence.num_ref_frames.into();
+        let count = self.base.sequence.num_ref_frames.into();
         let slot = (0..count).min_by_key(|&i: &usize| slots.hints[i]).unwrap_or(0);
-        let is_unknown = |&i: &usize| slots.hints[i] >= 0 && slots.writers[i] >= known;
-        let unknown_slots = (0..SLOTS).filter(is_unknown).map(|i| 1 << i).sum();
+        let is_unknown = |i: usize| unknown.iter().any(|frames| frames.contains(&slots.writers[i]));
+        let is_used = |i: usize| slots.hints[i] >= 0;
+        let needs =
+            std::array::from_fn(|i| (is_used(i) && !is_unknown(i)).then_some(slots.writers[i]));
+        let unknown_slots =
+            (0..SLOTS).filter(|&i| is_used(i) && is_unknown(i)).map(|i| 1 << i).sum();
         let place = Place { next_shown: slots.next_shown, slot, unknown_slots };
         if step.is_reference {
             (slots.hints[slot], slots.writers[slot]) = (order_hint, index);
@@ -314,8 +358,20 @@ impl Schedule {
                 slots.next_shown += 1;
             }
         }
+        let key = slots.key;
+        if order_hint == 0 {
+            slots.key = Some(index);
+        }
         let (group, step) = (group.clone(), step.clone());
-        self.jobs.push_back(Job { group, step, place, known, is_started: false, coded: None });
+        self.jobs.push_back(Job {
+            key,
+            group,
+            step,
+            place,
+            needs,
+            is_started: false,
+            encoded: None,
+        });
     }
 
     /// Codes frames until at most `limit` of them are left. Returns those that are done.
@@ -342,11 +398,27 @@ impl Schedule {
                 Message::Prepared(result) => result.unwrap_or_else(|panic| resume_unwind(panic))?,
                 Message::Coded(index, result) => {
                     self.running -= 1;
-                    let coded = result.unwrap_or_else(|panic| resume_unwind(panic))?;
-                    self.jobs[index - self.done].coded = Some(coded);
+                    let finished = *result.unwrap_or_else(|panic| resume_unwind(panic))?;
+                    if let Some(past) = finished.after_key {
+                        self.keys.insert(index, Arc::new(past));
+                    }
+                    self.changes.extend(finished.change.map(|change| (index, change)));
+                    self.jobs[index - self.returned].encoded = Some(finished.encoded);
                 }
             }
-            self.finish_jobs(&mut encoded)?;
+            // The stream has its order.
+            while let Some(next) = self.jobs.front_mut().and_then(|job| job.encoded.take()) {
+                encoded.push(next);
+                self.jobs.pop_front();
+                self.returned += 1;
+            }
+            let waiting = self.jobs.iter().filter(|job| !job.is_started);
+            let mut needed: Vec<usize> = waiting.flat_map(|job| job.needs).flatten().collect();
+            needed.extend(self.slots.writers);
+            let waiting = self.jobs.iter().filter(|job| !job.is_started);
+            let keys: Vec<_> = waiting.filter_map(|job| job.key).chain(self.slots.key).collect();
+            self.keys.retain(|index, _| keys.contains(index));
+            self.changes.retain(|index, _| needed.contains(index));
         }
     }
 
@@ -354,48 +426,34 @@ impl Schedule {
     /// because most others wait for them.
     fn start_jobs(&mut self) {
         while self.running < MAX_RUNNING {
-            let is_ready = |(_, job): &(usize, &Job)| !job.is_started && job.known <= self.done;
-            let ready = self.jobs.iter().enumerate().filter(is_ready);
-            let Some((index, _)) = ready.min_by_key(|(i, job)| (job.step.level, *i)) else {
-                return;
+            let is_done = |index: &usize| self.changes.contains_key(index);
+            let is_ready = |(_, job): &(usize, &Job)| {
+                !job.is_started
+                    && job.key.is_none_or(|key| self.keys.contains_key(&key))
+                    && job.needs.iter().flatten().all(is_done)
             };
-            let job = &mut self.jobs[index];
-            let past =
-                if job.known == self.done { &self.past } else { &self.snapshots[&job.known] };
-            let (group, step, place) = (job.group.clone(), job.step.clone(), job.place);
-            let (index, past) = (self.done + index, past.clone());
+            let ready = self.jobs.iter().enumerate().filter(is_ready);
+            let Some((at, _)) = ready.min_by_key(|(i, job)| (job.step.level, *i)) else { return };
+            let index = self.returned + at;
+            let key = self.jobs[at].key.and_then(|key| self.keys.get(&key));
+            let mut past = Past::clone(key.unwrap_or(&self.base));
+            past.decoder.set_next_id(index as u64);
+            for (slot, writer) in self.jobs[at].needs.iter().enumerate() {
+                if let Some(change) = writer.and_then(|writer| self.changes.get(&writer)) {
+                    past.decoder.set_slot(slot, &change.stored);
+                    past.slots[slot] = Some(change.slot.clone());
+                }
+            }
+            let job = &mut self.jobs[at];
             job.is_started = true;
+            let (group, step, place) = (job.group.clone(), job.step.clone(), job.place);
             self.running += 1;
             self.spawn(move |sender| {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    group.code(&step, &past, &place).map(Box::new)
-                }));
-                let _ = sender.send(Message::Coded(index, result));
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| group.code(&step, &mut past, &place)));
+                let _ = sender.send(Message::Coded(index, result.map(|done| done.map(Box::new))));
             });
         }
-    }
-
-    /// Gives the frames that are coded to the decoder, in the order of the stream.
-    fn finish_jobs(&mut self, encoded: &mut Vec<Encoded>) -> Result<()> {
-        while let Some(coded) = self.jobs.front_mut().and_then(|job| job.coded.take()) {
-            if self.is_needed(self.done) {
-                self.snapshots.insert(self.done, self.past.clone());
-            }
-            let Some(Job { group, step, place, .. }) = self.jobs.pop_front() else { break };
-            let past = Arc::make_mut(&mut self.past);
-            let order_hint = group.order_hint(&step);
-            encoded.push(past.finish_frame(order_hint, step.is_reference, &place, *coded)?);
-            self.done += 1;
-        }
-        let mut snapshots = std::mem::take(&mut self.snapshots);
-        snapshots.retain(|&known, _| self.is_needed(known));
-        self.snapshots = snapshots;
-        Ok(())
-    }
-
-    /// Whether frames start from the state after so many frames
-    fn is_needed(&self, known: usize) -> bool {
-        known == self.last || self.jobs.iter().any(|job| !job.is_started && job.known == known)
     }
 
     /// These threads are not those of rayon: one of them could wait for the device in the middle of

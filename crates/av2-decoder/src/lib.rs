@@ -337,6 +337,13 @@ impl<R: Clone> FrameStore<R> {
     }
 }
 
+/// A decoded frame in a reference slot
+#[derive(Clone)]
+pub struct StoredSlot {
+    header: Arc<RefFrame>,
+    reference: Reference,
+}
+
 /// Adds the film grain to a frame.
 fn finished_picture((frame, grain): Shown<Reference>) -> Arc<Frame> {
     match grain {
@@ -355,6 +362,24 @@ impl Decoder {
     /// What the store has for a reference slot.
     pub fn reference(&self, slot: usize) -> Option<&Reference> {
         self.store.frames.get(&self.refs().get(slot)?.as_ref()?.id)
+    }
+
+    /// What a slot has, for [`Decoder::set_slot`].
+    pub fn slot(&self, slot: usize) -> Option<StoredSlot> {
+        let header = self.refs().get(slot)?.clone()?;
+        Some(StoredSlot { header, reference: self.reference(slot)?.clone() })
+    }
+
+    /// Puts what another decoder has in a slot into the same slot. An encoder can so decode frames
+    /// out of order, if each one finds the slots that its header names.
+    pub fn set_slot(&mut self, slot: usize, stored: &StoredSlot) {
+        self.store.frames.insert(stored.header.id, stored.reference.clone());
+        self.store.parser.set_reference(slot, stored.header.clone());
+    }
+
+    /// Sets the number of the next frame. No other frame of the stream may have it.
+    pub fn set_next_id(&mut self, id: u64) {
+        self.store.parser.set_next_id(id);
     }
 
     /// Reads the header at the start of a tile group that could follow.
