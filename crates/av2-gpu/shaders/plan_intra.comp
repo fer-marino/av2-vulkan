@@ -143,6 +143,7 @@ void main() {
                     target[y] = samples_at(source, at + offset + ivec2(0, y));
                     unit[y] = row;
                 }
+                if (!is_visible(at + offset, ss)) target = unit;
                 if (is_rough) {
                     ADD(differences[mode], transformed());
                 } else {

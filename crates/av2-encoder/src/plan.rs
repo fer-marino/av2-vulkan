@@ -30,7 +30,7 @@ struct Trust {
 }
 
 const TRUST: Trust =
-    Trust { margin: 0.05, largest: 64 * 64, kind_margin: 0.2, block_bits: 1.0, division_bits: 1.0 };
+    Trust { margin: 0.2, largest: 64 * 64, kind_margin: 0.2, block_bits: 1.0, division_bits: 1.0 };
 /// The same for fast encoding
 const FAST_TRUST: Trust =
     Trust { margin: 0.1, largest: 16 * 16, kind_margin: 0.15, block_bits: 3.0, division_bits: 2.0 };
@@ -170,6 +170,7 @@ fn search(
             numbers: &PlanNumbers {
                 lambda_root: lambda,
                 most_loss: NO_LIMIT,
+                visible: [i32::MAX; 2],
                 ..Default::default()
             },
             step,

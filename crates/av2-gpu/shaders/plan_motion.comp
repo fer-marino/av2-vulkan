@@ -53,6 +53,7 @@ void evaluate(int count, uint reference, int kind) {
         int shift = skip == 4 ? unit_at.y * 2 + unit_at.y / 2 : unit_at.y;
         if (skip > 1) unit_at.x = (unit_at.x + shift % skip) % units.x;
         ivec2 at = area.xy + 4 * unit_at;
+        if (!is_visible(at, 0)) continue;
         predict_unit(picture, at * 16 + 2 * (kind == KEEP ? other_mv : candidates[which]).yx, 0);
         if (PAIRS == 1 && kind != KEEP) {
             [[unroll]] for (int y = 0; y < 4; y++) target[y] = kept[i / count][y];

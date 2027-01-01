@@ -37,6 +37,8 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float divided_bits; // the fewest that it takes to divide an area
     float warp_bits;    // the fewest that a warp has to save
     float most_loss;    // how much worse than the best a reference can be around an area to be tried
+    int visible_width;  // in luma samples
+    int visible_height;
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };
@@ -61,6 +63,11 @@ layout(push_constant) uniform Push {
     int mv_step;
     int intra_layout;    // the first of what intra modes predict from
 };
+
+// Whether samples of a plane from `at` on are shown. Errors of others do not count.
+bool is_visible(ivec2 at, int ss) {
+    return at.x << ss < visible_width && at.y << ss < visible_height;
+}
 
 const float UNKNOWN = 1e30;
 // The cost and the error for references that were not tried, unlike those of others for the area

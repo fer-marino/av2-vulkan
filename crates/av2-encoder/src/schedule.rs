@@ -32,6 +32,8 @@ const KEY_FRAME_BOOST: i32 = 18;
 /// By how much twice the weight lowers the quantizer index. The best quantizer is inverse to the
 /// square root of the weight, and 24 more double it.
 const WEIGHT_BOOST: f32 = 13.0;
+/// By how much the quantizer index of pictures between others is higher, besides
+const BETWEEN_LESS: i32 = 10;
 
 /// How many levels of a group are filtered, and with how many pictures before and after
 const FILTERED_LEVELS: usize = 2;
@@ -137,8 +139,8 @@ impl Group {
         let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
         let bit_depth = sequence.bit_depth.into();
         let pictures: Vec<&Original> = self.pictures.iter().map(|picture| &**picture).collect();
-        let weights =
-            importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)?;
+        let (steps, visible) = (self.steps.concat(), crate::visible(sequence, &pictures[0][0]));
+        let weights = importance::weights(&pictures, &steps, bit_depth, step, visible, device)?;
         let _ = self.weights.set(Some(weights));
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
@@ -172,6 +174,7 @@ impl Group {
         let is_copied = step.offset == 0 && !self.has_filter() && self.settings.key_interval != 1;
         let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
         let boost = boost(weights, step.offset).unwrap_or(other);
+        let boost = boost - if step.level > 0 { BETWEEN_LESS } else { 0 };
         let task = Task {
             source,
             fast: self.settings.fast,

@@ -127,6 +127,8 @@ pub struct PlanNumbers {
     /// References are not tried in an area if they cost this times as much as the best one in the
     /// area around it.
     pub most_loss: f32,
+    /// Width and height of what is shown in luma samples. Errors outside do not count.
+    pub visible: [i32; 2],
 }
 
 /// What a plan consists of

@@ -65,6 +65,9 @@ layout(std430, binding = 12) readonly buffer Numbers {
     float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
     float weights[3];
     float lambda; // squared errors for a bit
+    float others[87]; // for inter frames
+    int visible_width; // in luma samples
+    int visible_height;
 };
 
 layout(push_constant) uniform Push {
@@ -271,6 +274,10 @@ float predicted_cost() {
         }
         [[unroll]] for (int y = 0; y < 4; y++) {
             residual[y] = source_row(planeIndex, ivec2(x0, y0) + offset + ivec2(0, y)) - residual[y];
+        }
+        ivec2 at = ivec2(x0, y0) + offset << (planeIndex > 0 ? 1 : 0);
+        if (at.x >= visible_width || at.y >= visible_height) {
+            residual = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
         }
         store_unit(size, offset, residual);
     }
