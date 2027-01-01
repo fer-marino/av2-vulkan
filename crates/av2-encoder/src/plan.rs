@@ -8,8 +8,8 @@ use crate::{Error, Original, Passes, SUPERBLOCK, lock};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
-    PlanArea, PlanInput, PlanNumbers, PlanOutput, TipInput, TrialInput, TrialOutput, UNKNOWN,
-    Wanted,
+    PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanWay, TipInput, TrialInput, TrialOutput,
+    UNKNOWN, Wanted,
 };
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -44,6 +44,8 @@ struct Areas {
     parents: Vec<usize>,
     /// The ways to divide each one, with the bits and the parts
     ways: Vec<Vec<(Partition, f32, Vec<usize>)>>,
+    /// The same without the names
+    plain_ways: Vec<Vec<PlanWay>>,
     /// From small areas to large ones
     order: Vec<usize>,
 }
@@ -76,7 +78,11 @@ impl Areas {
         }
         let mut order: Vec<usize> = (0..list.len()).collect();
         order.sort_by_key(|&i| list[i].1.width() * list[i].1.height());
-        Self { list, parents, ways, order }
+        let plain = |ways: &Vec<(Partition, f32, Vec<usize>)>| {
+            ways.iter().map(|(_, bits, parts)| (*bits, parts.clone())).collect()
+        };
+        let plain_ways = ways.iter().map(plain).collect();
+        Self { list, parents, ways, plain_ways, order }
     }
 }
 
@@ -152,6 +158,7 @@ fn search(
             tip: None,
             bit_depth,
             areas: &areas,
+            ways: &[],
             numbers: &PlanNumbers {
                 lambda_root: lambda,
                 most_loss: NO_LIMIT,
@@ -265,6 +272,7 @@ impl<'a> Key<'a> {
                 tip: None,
                 bit_depth,
                 areas: &list(),
+                ways: &[],
                 numbers: &numbers,
                 step: 1,
                 wanted: Wanted::All,
@@ -429,6 +437,7 @@ pub fn superblocks(
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
         if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
+    numbers.select_margin = std::env::var("K_S").map_or(0.1, |v| v.parse().unwrap());
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;
@@ -442,6 +451,7 @@ pub fn superblocks(
         tip: tip.as_ref(),
         bit_depth,
         areas: &list(),
+        ways: if fast { &areas.plain_ways } else { &[] },
         numbers: &numbers,
         step: inter.step,
         wanted: Wanted::All,

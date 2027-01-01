@@ -218,7 +218,7 @@ void main() {
             if (past[i] != past[first] && (second < 0 || costs_of[i] < costs_of[second])) second = i;
         }
         // The syntax has no pairs that begin with later references.
-        if (costs_of[first] >= UNKNOWN || second < 0 || min(first, second) >= 3) {
+        if (costs_of[first] >= NOT_TRIED || second < 0 || min(first, second) >= 3) {
             if (gl_LocalInvocationIndex == 0) pairs[out_at].references = -1;
             return;
         }

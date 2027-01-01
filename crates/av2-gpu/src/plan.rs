@@ -127,7 +127,13 @@ pub struct PlanNumbers {
     /// References are not tried in an area if they cost this times as much as the best one in the
     /// area around it.
     pub most_loss: f32,
+    /// Areas are skipped after the motion search if the best division with them costs more than the
+    /// best one by this part of the cost of the area.
+    pub select_margin: f32,
 }
+
+/// A way to divide an area: its bits, and the up to four areas that are its parts
+pub type PlanWay = (f32, Vec<usize>);
 
 /// What a plan consists of
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +162,8 @@ pub struct PlanInput<'a> {
     pub bit_depth: u32,
     /// Parents come first, and areas with fewer areas around them.
     pub areas: &'a [PlanArea],
+    /// The ways to divide each area if unlikely ones are to be skipped, otherwise none
+    pub ways: &'a [Vec<PlanWay>],
     pub numbers: &'a PlanNumbers,
     /// Vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
@@ -233,10 +241,49 @@ fn copy_with_border(plane: &Plane, out: &mut [u16]) {
     }
 }
 
+/// The ways for shaders/plan_select.comp
+fn table_of_ways(ways: &[Vec<PlanWay>]) -> Vec<u32> {
+    const ENTRIES: usize = 32;
+    const NONE: usize = 0xffff;
+    // Areas with no ways are level 0, and others come after all their parts.
+    let mut levels = vec![0; ways.len()];
+    loop {
+        let level = |ways: &Vec<PlanWay>| {
+            let parts = ways.iter().flat_map(|(_, parts)| parts);
+            parts.map(|&part| levels[part] + 1).max().unwrap_or(0)
+        };
+        let new: Vec<usize> = ways.iter().map(level).collect();
+        if new == levels {
+            break;
+        }
+        levels = new;
+    }
+    let count = levels.iter().max().map_or(0, |last| last + 1);
+    assert!(count + 2 <= ENTRIES && ways.len() <= 512);
+    let mut table = vec![count as u32, 0];
+    let mut entries = Vec::new();
+    let mut lists = Vec::new();
+    for level in 0..count {
+        for (area, ways) in ways.iter().enumerate().filter(|(area, _)| levels[*area] == level) {
+            let first = ENTRIES + 2 * levels.len() + lists.len();
+            entries.extend([area as u32, (first | ways.len() << 24) as u32]);
+            for (bits, parts) in ways {
+                assert!(parts.len() <= 4);
+                let part = |i: usize| parts.get(i).copied().unwrap_or(NONE) as u32;
+                lists.extend([bits.to_bits(), part(0) | part(1) << 16, part(2) | part(3) << 16]);
+            }
+        }
+        table.push(entries.len() as u32 / 2);
+    }
+    table.resize(ENTRIES, 0);
+    table.into_iter().chain(entries).chain(lists).collect()
+}
+
 #[derive(Default)]
 struct Buffers {
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
+    ways: Staged<u32>,
     starts: Staged<[i32; 2]>,
     small: Option<Buffer<u16>>,
     numbers: Staged<PlanNumbers>,
@@ -261,7 +308,7 @@ pub struct PlanPass {
 
 impl PlanPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
-        let shaders: [(_, &[u32]); 11] = [
+        let shaders: [(_, &[u32]); 12] = [
             (shader!("plan_motion"), &[0, depth]),
             (shader!("plan_motion"), &[1, depth]),
             (shader!("plan_warp"), &[depth]),
@@ -273,8 +320,9 @@ impl PlanPass {
             (shader!("plan_tip"), &[0, depth]),
             (shader!("plan_tip"), &[1, depth]),
             (shader!("plan_need"), &[KINDS as u32, depth]),
+            (shader!("plan_select"), &[]),
         ];
-        Program::new(context, 13, 28, &shaders)
+        Program::new(context, 14, 28, &shaders)
     }
 
     /// Compiles the shaders for a bit depth, which otherwise the first frame does.
@@ -344,6 +392,7 @@ impl PlanPass {
         });
         let areas: Vec<[u32; 2]> = areas.collect();
         let area_buffer = buffers.areas.upload(&context, &areas)?;
+        let ways = buffers.ways.upload(&context, &table_of_ways(input.ways))?;
         // A quarter of the width and height, with a border
         let small_size = (source.width / 4 + BORDER / 2) * (source.height / 4 + BORDER / 2);
         let count_small = small_size * count_pictures;
@@ -379,6 +428,7 @@ impl PlanPass {
             small,
             projected.device,
             errors,
+            ways.device,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -415,6 +465,7 @@ impl PlanPass {
                     loaded.record(&context, commands);
                     layouts.to_device(&context, commands);
                     area_buffer.to_device(&context, commands);
+                    ways.to_device(&context, commands);
                     numbers.to_device(&context, commands);
                     projected.to_device(&context, commands);
                 }
@@ -468,7 +519,10 @@ impl PlanPass {
                     wait();
                     starts.range_to_host(&context, commands, starts_of(part));
                     by_level(0, references);
-                    found.range_to_host(&context, commands, values(part, references));
+                    if !input.ways.is_empty() {
+                        run(11, 0, 1);
+                        wait();
+                    }
                 }
                 if has_all {
                     // The warps do not need the pairs, so these run at the same time.
@@ -476,6 +530,9 @@ impl PlanPass {
                     by_level(2, 2);
                     run(3, 0, areas.len() * KINDS);
                     wait();
+                }
+                if references > 0 {
+                    found.range_to_host(&context, commands, values(part, references));
                 }
                 if has_needs {
                     // A workgroup looks at four areas.

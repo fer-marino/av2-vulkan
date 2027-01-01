@@ -37,6 +37,7 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float divided_bits; // the fewest that it takes to divide an area
     float warp_bits;    // the fewest that a warp has to save
     float most_loss;    // how much worse than the best a reference can be around an area to be tried
+    float select_margin; // how much worse than the best a division with an area can be
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };
@@ -47,7 +48,7 @@ layout(std430, binding = 7) buffer Costs { float costs[]; };
 
 // Two for each superblock and area: for the best reference and the second best one
 layout(std430, binding = 8) buffer Warps { Warp warps[]; };
-// The squared errors of luma for what is in `found`
+// The squared errors of luma for what is in `found`.
 layout(std430, binding = 12) buffer Errors { float errors[]; };
 // Of luma and of chroma with the best intra modes, for each superblock and area
 layout(std430, binding = 9) writeonly buffer IntraCosts { vec2 intra_costs[]; };

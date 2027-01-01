@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Drops the areas that are in no good division of their superblock by the costs of the vectors, so
+// that the steps after this skip them. A workgroup looks at one superblock.
+#include "atomics.glsl"
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+
+// The number of levels, where the entries of each begin, where the last ones end, and from
+// ENTRIES on two words for each area: its number, and its first way with the number of ways in the
+// highest byte. Areas come after their parts. A way has three words: its bits, and up to four parts
+// with 16 bits each, or NONE.
+layout(std430, binding = 13) readonly buffer Ways { uint ways[]; };
+const uint ENTRIES = 32, NONE = 0xffff;
+
+const int MOST_AREAS = 512;
+
+// About how many bits an area takes, if the vectors and the transformed differences are worth `bits`.
+// Motion does not fit where it takes many. Intra modes are then likely to be better.
+float expected_bits(float bits, uvec2 size) {
+    return min(bits, 0.5 * float(size.x * size.y)) + 4.0;
+}
+
+// Divisions may have this many bits more than the best one besides the part of `select_margin`.
+const float MARGIN_BITS = 20.0;
+
+// What each area costs as a whole, and with its best division, in bits
+shared float whole[MOST_AREAS];
+shared float inside[MOST_AREAS];
+// The least cost of all around an area, in the bits of a float, which compare as integers too
+shared uint outside[MOST_AREAS];
+
+void main() {
+    uint id = gl_LocalInvocationIndex, superblock = gl_WorkGroupID.y;
+    for (uint i = id; i < area_count; i += 64) {
+        float least = UNKNOWN;
+        for (int k = 0; k < reference_count; k++) {
+            float cost = found[found_at(superblock, i, k)].cost;
+            bool is_tip = k >= reference_count - has_tip;
+            if (cost < NOT_TRIED) {
+                float bits = is_tip ? tip_bits + 2.0 : single_bits[k];
+                least = min(least, cost + lambda_root * bits);
+            }
+        }
+        uvec2 size = uvec2(areas[i].x >> 16 & 255, areas[i].x >> 24);
+        whole[i] = least < NOT_TRIED ? expected_bits(least / lambda_root, size) : UNKNOWN;
+        outside[i] = floatBitsToUint(i == 0 ? 0.0 : UNKNOWN);
+    }
+    uint levels = ways[0];
+    // From small areas to large ones, then back
+    [[dont_unroll]] for (uint step = 0; step < 2 * levels; step++) {
+        barrier();
+        bool is_back = step >= levels;
+        uint level = is_back ? 2 * levels - 1 - step : step;
+        for (uint entry = ways[1 + level] + id; entry < ways[2 + level]; entry += 64) {
+            uint area = ways[ENTRIES + 2 * entry], list = ways[ENTRIES + 2 * entry + 1];
+            float around = uintBitsToFloat(outside[area]), best = whole[area];
+            if (is_back && around >= NOT_TRIED) continue;
+            for (uint i = 0; i < list >> 24; i++) {
+                uint at = (list & 0xffffff) + 3 * i;
+                uvec2 pairs_of = uvec2(ways[at + 1], ways[at + 2]);
+                uvec4 parts = uvec4(pairs_of.x & 0xffff, pairs_of.x >> 16,
+                                    pairs_of.y & 0xffff, pairs_of.y >> 16);
+                float cost = uintBitsToFloat(ways[at]);
+                [[unroll]] for (int k = 0; k < 4; k++) {
+                    if (parts[k] != NONE) cost += inside[parts[k]];
+                }
+                best = min(best, cost);
+                if (!is_back || cost >= NOT_TRIED) continue;
+                [[unroll]] for (int k = 0; k < 4; k++) {
+                    if (parts[k] == NONE) continue;
+                    float rest = max(around + cost - inside[parts[k]], 0.0);
+                    atomicMin(outside[parts[k]], floatBitsToUint(rest), gl_ScopeWorkgroup,
+                              gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+                }
+            }
+            if (!is_back) inside[area] = min(best, UNKNOWN);
+        }
+    }
+    barrier();
+    for (uint i = id; i < area_count; i += 64) {
+        float cost = uintBitsToFloat(outside[i]) + whole[i];
+        if (cost <= inside[0] + select_margin * inside[i] + MARGIN_BITS) continue;
+        // The vectors are still good to begin with in its parts.
+        for (int k = 0; k < reference_count; k++) {
+            int at = found_at(superblock, i, k);
+            found[at].cost = max(found[at].cost, NOT_TRIED);
+        }
+    }
+}

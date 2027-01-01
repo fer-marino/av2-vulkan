@@ -761,6 +761,7 @@ mod tests {
             tip: None,
             bit_depth: 8,
             areas: &[area],
+            ways: &[],
             numbers: &PlanNumbers::default(),
             step: 1,
             wanted: Wanted::Vectors,

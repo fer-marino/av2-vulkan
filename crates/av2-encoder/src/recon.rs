@@ -87,6 +87,7 @@ impl Quantizers {
             divided_bits: 0.0,
             warp_bits: 0.0,
             most_loss: crate::plan::NO_LIMIT,
+            select_margin: crate::plan::NO_LIMIT,
         }
     }
 
