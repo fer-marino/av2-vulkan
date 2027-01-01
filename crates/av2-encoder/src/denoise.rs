@@ -2,7 +2,7 @@
 //! not share. References without noise are smaller, and give better predictions.
 use crate::motion::{Mv, Reference, Search};
 use crate::threads::PREPARING;
-use crate::{Error, Passes, lock, plan};
+use crate::{Error, Original, Passes, lock, plan};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
@@ -24,7 +24,7 @@ const QUIET: f32 = 0.4;
 /// Filters one of `pictures` with those up to `range` before and after it. `step` is the distance
 /// between levels. A device does the same with floating point numbers of less precision.
 pub fn filter(
-    pictures: &[&[Plane; 3]],
+    pictures: &[&Original],
     index: usize,
     range: usize,
     bit_depth: u32,
@@ -38,14 +38,16 @@ pub fn filter(
     let mut others: Vec<usize> = around.filter(|&other| other != index).collect();
     others.sort_by_key(|other| other.abs_diff(index));
     let lambda = 0.3 * step;
-    let near: Vec<&[Plane; 3]> = others.iter().map(|&other| pictures[other]).collect();
+    let originals: Vec<&Original> = others.iter().map(|&other| pictures[other]).collect();
+    let near: Vec<&[Plane; 3]> = originals.iter().map(|original| &original.planes).collect();
     if near.is_empty() {
-        return Ok(source.clone());
+        return Ok(source.planes.clone());
     }
     if let Some(device) = device {
-        let luma: Vec<&Plane> = near.iter().map(|planes| &planes[0]).collect();
-        let vectors = &plan::vectors(device, &source[0], &luma, bit_depth, (lambda, 1))?;
-        let input = DenoiseInput { source, others: &near, vectors, bit_depth };
+        let vectors = &plan::vectors(device, source, &originals, bit_depth, (lambda, 1))?;
+        let stored = [source].into_iter().chain(originals).map(|original| Some(&original.stored));
+        let stored: Vec<_> = stored.collect();
+        let input = DenoiseInput { source, others: &near, stored: &stored, vectors, bit_depth };
         return Ok(lock(&device.denoise).run(&input)?);
     }
     let vector = |search: &Search, i: usize| {
@@ -60,12 +62,12 @@ pub fn filter(
     let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
     let vectors: Vec<Vec<Mv>> =
         PREPARING.run(|| searches.iter().map(|search| blocks(search).collect()).collect());
-    Ok(average(&DenoiseInput { source, others: &near, vectors: &vectors, bit_depth }))
+    Ok(average(&DenoiseInput { source, others: &near, stored: &[], vectors: &vectors, bit_depth }))
 }
 
 /// The averages of a picture and others whose blocks are moved
 fn average(input: &DenoiseInput) -> [Plane; 3] {
-    let &DenoiseInput { source, others, vectors, bit_depth } = input;
+    let &DenoiseInput { source, others, vectors, bit_depth, .. } = input;
     let columns = source[0].width / BLOCK;
     // What each picture has for this one, and how much it differs
     let moved = |(other, vectors): (&&[Plane; 3], &Vec<Mv>)| {
@@ -198,6 +200,7 @@ mod tests {
             let input = DenoiseInput {
                 source: &source,
                 others: &others.each_ref(),
+                stored: &[],
                 vectors: &vectors,
                 bit_depth,
             };

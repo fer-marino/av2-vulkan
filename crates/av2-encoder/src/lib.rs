@@ -34,11 +34,10 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, TrialPass};
+use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, Stored, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 /// Width and height of a superblock in luma samples
@@ -154,15 +153,36 @@ const CHROMA_DELTA_Q: i32 = -4;
 
 /// A picture that others can refer to
 struct Slot {
-    /// No other one has the same.
-    name: u64,
     picture: Arc<Frame>,
+    /// The picture on the device
+    stored: Stored,
     reference: Reference,
+}
+
+/// A picture as it is coded
+struct Original {
+    planes: [Plane; 3],
+    /// The same on the device
+    stored: Stored,
+}
+
+impl From<[Plane; 3]> for Original {
+    fn from(planes: [Plane; 3]) -> Self {
+        Self { planes, stored: Stored::default() }
+    }
+}
+
+impl std::ops::Deref for Original {
+    type Target = [Plane; 3];
+
+    fn deref(&self) -> &[Plane; 3] {
+        &self.planes
+    }
 }
 
 /// What is known about a picture before it is coded
 struct Task<'a> {
-    source: &'a [Plane; 3],
+    source: &'a Original,
     /// [`Settings::fast`]
     fast: bool,
     q_index: i32,
@@ -293,11 +313,11 @@ pub struct Encoder {
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
-    waiting: Vec<Arc<[Plane; 3]>>,
+    waiting: Vec<Arc<Original>>,
     /// The key frame before them, if it waits too
-    key: Option<Arc<[Plane; 3]>>,
+    key: Option<Arc<Original>>,
     /// The last picture of the group before
-    before: Option<Arc<[Plane; 3]>>,
+    before: Option<Arc<Original>>,
     schedule: Schedule,
 }
 
@@ -405,7 +425,7 @@ impl Encoder {
 
     /// Takes the next picture. Returns the pictures that are coded now, in the order of the stream.
     pub fn push(&mut self, picture: &Picture) -> Result<Vec<Encoded>> {
-        let source = Arc::new(picture.padded());
+        let source = Arc::new(Original::from(picture.padded()));
         let interval = self.settings.key_interval;
         if self.position > 0 && (interval == 0 || self.position < interval) {
             self.waiting.push(source);
@@ -568,7 +588,7 @@ impl Past {
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
-                        name: slot.name,
+                        stored: &slot.stored,
                         distance,
                     });
                 }
@@ -709,9 +729,11 @@ impl Past {
         }
         if is_reference {
             let reference = self.motion_reference(&picture.planes[0]);
-            static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
-            let name = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
-            self.slots[slot] = Some(Arc::new(Slot { name, picture: picture.clone(), reference }));
+            self.slots[slot] = Some(Arc::new(Slot {
+                picture: picture.clone(),
+                stored: Stored::default(),
+                reference,
+            }));
         }
         Ok(Encoded { data, is_key, order_hint, planes, picture })
     }
@@ -720,6 +742,7 @@ impl Past {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// How many interpolations of the device [`Past::code`] compared with those of the CPU
     pub static COMPARED: AtomicU64 = AtomicU64::new(0);

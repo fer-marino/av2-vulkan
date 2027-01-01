@@ -17,6 +17,7 @@ use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
+use av2_gpu::Stored;
 use rayon::{Scope, prelude::*};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -535,8 +536,8 @@ pub type Scratch = Mutex<Vec<[Plane; 3]>>;
 pub struct Source<'a> {
     pub search: Search<'a>,
     pub planes: &'a [Plane],
-    /// The number of the reference, which no other one has
-    pub name: u64,
+    /// Where the device keeps them
+    pub stored: &'a Stored,
     /// How many pictures later than the reference this one is shown
     pub distance: i32,
 }

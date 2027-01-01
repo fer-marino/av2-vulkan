@@ -7,11 +7,10 @@
 //! stream does not depend on how long each frame takes.
 
 use crate::{
-    Change, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
+    Change, Encoded, Error, Original, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
     importance, recon,
 };
 use av2_bitstream::FrameHeader;
-use av2_dsp::plane::Plane;
 use av2_gpu::{Context, DenoisePass, PlanPass, TrialPass};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -92,12 +91,10 @@ fn boost(weights: &[f32], picture: usize) -> Option<i32> {
     weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)
 }
 
-type Planes = [Plane; 3];
-
 /// Pictures that are prepared together. Values are `None` if this failed.
 struct Group {
     /// The picture before the group, and those of the group
-    pictures: Vec<Arc<Planes>>,
+    pictures: Vec<Arc<Original>>,
     /// Whether the picture before the group is a key frame that belongs to it
     is_key: bool,
     /// The order hint of the picture before the group
@@ -107,7 +104,7 @@ struct Group {
     /// How much other pictures depend on each. Empty if this is not known
     weights: OnceLock<Option<Vec<f32>>>,
     /// The pictures as they are coded, some of them without noise
-    sources: Vec<OnceLock<Option<Arc<Planes>>>>,
+    sources: Vec<OnceLock<Option<Arc<Original>>>>,
     /// Set when nothing is left to prepare
     is_prepared: Arc<OnceLock<()>>,
 }
@@ -128,16 +125,16 @@ impl Group {
         let header = FrameHeader::simple_key_frame(sequence, q_index)?;
         let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
         let bit_depth = sequence.bit_depth.into();
-        let pictures: Vec<&Planes> = self.pictures.iter().map(|picture| &**picture).collect();
-        let luma: Vec<&Plane> = pictures.iter().map(|planes| &planes[0]).collect();
-        let weights = importance::weights(&luma, &self.steps.concat(), bit_depth, step, device)?;
+        let pictures: Vec<&Original> = self.pictures.iter().map(|picture| &**picture).collect();
+        let weights =
+            importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)?;
         let _ = self.weights.set(Some(weights));
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
         for offset in offsets {
             let range = if offset == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
             let clean = denoise::filter(&pictures, offset, range, bit_depth, step, device)?;
-            let _ = self.sources[offset].set(Some(Arc::new(clean)));
+            let _ = self.sources[offset].set(Some(Arc::new(clean.into())));
         }
         Ok(())
     }
@@ -291,7 +288,7 @@ impl Schedule {
 
     /// Adds a group of pictures after the one that comes before it, which is a key frame that
     /// belongs to the group or the last picture of the group before.
-    pub fn add(&mut self, settings: &Settings, pictures: Vec<Arc<Planes>>, is_key: bool) {
+    pub fn add(&mut self, settings: &Settings, pictures: Vec<Arc<Original>>, is_key: bool) {
         let count = pictures.len() - 1;
         let first = if is_key { 0 } else { self.last_hint };
         let group = Arc::new(Group {

@@ -18,6 +18,7 @@ mod inter;
 mod plan;
 mod predict;
 mod program;
+mod stored;
 mod team;
 mod trace;
 mod transform;
@@ -36,6 +37,7 @@ pub use plan::{
     Found, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass, TipInput, UNKNOWN,
     Wanted,
 };
+pub use stored::Stored;
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 pub use trial::{
     NO_PLACE, TrialBlock, TrialInput, TrialNode, TrialOutput, TrialPass, TrialStep, TrialWay,

@@ -3,8 +3,9 @@
 use crate::{
     Buffer, Context, MemoryUse, Result,
     context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
-    plan::{BORDER, copy_with_borders, len_with_border, pack},
+    plan::pack,
     program::{Program, shader},
+    stored::{Item, Pictures, Stored},
 };
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
@@ -20,6 +21,8 @@ pub struct DenoiseInput<'a> {
     pub source: &'a [Plane; 3],
     /// The nearest one comes first. Its differences tell how much noise there is.
     pub others: &'a [&'a [Plane; 3]],
+    /// Where the device keeps the source and the others. It can have fewer.
+    pub stored: &'a [Option<&'a Stored>],
     /// For each of the others and each block of 16x16 samples, in units of 1/8 sample
     pub vectors: &'a [Vec<[i32; 2]>],
     pub bit_depth: u32,
@@ -29,7 +32,7 @@ pub struct DenoisePass {
     context: Arc<Context>,
     /// With the bit depth that it is for
     program: Option<(u32, Program)>,
-    samples: Staged<u16>,
+    pictures: Pictures,
     layouts: Staged<[u32; 4]>,
     vectors: Staged<i32>,
     counts: Staged<u32>,
@@ -55,7 +58,7 @@ impl DenoisePass {
         Ok(Self {
             context: context.clone(),
             program: None,
-            samples: Staged::default(),
+            pictures: Pictures::new(context)?,
             layouts: Staged::default(),
             vectors: Staged::default(),
             counts: Staged::default(),
@@ -74,32 +77,26 @@ impl DenoisePass {
         }
         let program = &self.program.as_ref().expect("just made").1;
 
-        let planes: Vec<&Plane> =
-            [input.source].iter().chain(input.others).flat_map(|picture| *picture).collect();
-        let mut offset = 0;
-        let layout = |plane: &&Plane| {
-            let stride = plane.width + 2 * BORDER;
-            let first = offset + BORDER * stride + BORDER;
-            offset += len_with_border(plane);
-            [first, stride, plane.width, plane.height].map(|v| v as u32)
-        };
-        let layouts: Vec<[u32; 4]> = planes.iter().map(layout).collect();
+        let mut items = Vec::new();
+        for (i, planes) in [input.source].iter().chain(input.others).enumerate() {
+            let stored = input.stored.get(i).copied().flatten();
+            items.push(Item { planes: *planes, used: 3, stored });
+        }
         let vectors: Vec<i32> = input.vectors.iter().flatten().map(|&mv| pack(mv)).collect();
         let sizes = input.source.each_ref().map(|plane| (plane.width, plane.height));
         let count: usize = sizes.iter().map(|(width, height)| width * height).sum();
         assert_eq!(input.vectors.len(), input.others.len());
         assert_eq!(vectors.len() * 256, sizes[0].0 * sizes[0].1 * input.others.len());
 
-        let samples = self.samples.reserve(&context, offset, MemoryUse::Upload)?;
-        copy_with_borders(&planes, samples.host.slice_mut(offset));
-        let layouts = self.layouts.upload(&context, &layouts)?;
+        let loaded = self.pictures.load(&context, &items, 0)?;
+        let layouts = self.layouts.upload(&context, &loaded.layouts)?;
         let vectors = self.vectors.upload(&context, &vectors)?;
         let counts = self.counts.upload(&context, &[0; COUNTS])?;
         let moved = Buffer::reserve(&mut self.moved, &context, count, MemoryUse::Device)?;
         let sums = Buffer::reserve(&mut self.sums, &context, count, MemoryUse::Device)?;
         let results = self.results.reserve(&context, count, MemoryUse::Readback)?;
         program.set_buffers(&[
-            samples.device,
+            loaded.samples,
             layouts.device,
             vectors.device,
             moved.raw,
@@ -109,8 +106,8 @@ impl DenoisePass {
         ]);
 
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
-            samples.to_device(&context, commands);
+        self.submission.submit(0, loaded.after.iter().copied(), |commands: Commands| {
+            loaded.record(&context, commands);
             layouts.to_device(&context, commands);
             vectors.to_device(&context, commands);
             counts.to_device(&context, commands);

@@ -8,6 +8,7 @@ use crate::{
         barrier,
     },
     program::{Program, shader},
+    stored::{Item, Pictures, Stored},
 };
 use ash::vk;
 use av2_dsp::plane::Plane;
@@ -144,9 +145,9 @@ pub struct PlanInput<'a> {
     /// The source, the references, and the interpolation between them if there is one. There are
     /// none for a key frame. They have three planes, or only luma if only vectors are needed.
     pub pictures: &'a [&'a [Plane]],
-    /// Numbers of pictures that come again, which stay in device memory. No other picture may ever
-    /// have the same one. It can have fewer than `pictures`.
-    pub names: &'a [Option<u64>],
+    /// Where the device keeps those that come again. It can have fewer than `pictures`, which have all
+    /// their planes then.
+    pub stored: &'a [Option<&'a Stored>],
     /// About the decoded picture, if it is known. Intra modes predict from this instead of the
     /// source.
     pub decoded: Option<&'a [Plane]>,
@@ -234,8 +235,6 @@ fn copy_with_border(plane: &Plane, out: &mut [u16]) {
 
 #[derive(Default)]
 struct Buffers {
-    samples: Option<Buffer<u16>>,
-    new_samples: Option<Buffer<u16>>,
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
     starts: Staged<[i32; 2]>,
@@ -251,39 +250,12 @@ struct Buffers {
     projected: Staged<[i32; 2]>,
     tip: Option<Buffer<u16>>,
 }
-
-/// How many pictures stay in device memory: some more than a frame can refer to
-const KEPT: usize = 6;
-
-/// The pictures that are in device memory. Each has `len` samples, and those of others come after
-/// the room for [`KEPT`] of these.
-#[derive(Default)]
-struct Kept {
-    len: usize,
-    names: [Option<u64>; KEPT],
-    /// When each was used last
-    used: [u64; KEPT],
-    time: u64,
-}
-
-impl Kept {
-    /// The room for a picture, and whether it is already there
-    fn room(&mut self, name: u64) -> (usize, bool) {
-        self.time += 1;
-        let known = self.names.iter().position(|known| *known == Some(name));
-        let oldest = || (0..KEPT).min_by_key(|&i| self.used[i]).unwrap_or(0);
-        let room = known.unwrap_or_else(oldest);
-        (self.names[room], self.used[room]) = (Some(name), self.time);
-        (room, known.is_some())
-    }
-}
-
 pub struct PlanPass {
     context: Arc<Context>,
     /// With the bit depth that it is for
     program: Option<(u32, Program)>,
     buffers: Buffers,
-    kept: Kept,
+    pictures: Pictures,
     submission: Submission,
 }
 
@@ -315,7 +287,7 @@ impl PlanPass {
             context: context.clone(),
             program: None,
             buffers: Buffers::default(),
-            kept: Kept::default(),
+            pictures: Pictures::new(context)?,
             submission: Submission::new(context)?,
         })
     }
@@ -342,80 +314,30 @@ impl PlanPass {
         let count = superblocks * input.areas.len();
 
         let buffers = &mut self.buffers;
-        let pictures: Vec<&[Plane]> = input.pictures.iter().copied().chain(input.decoded).collect();
-        let len_of = |picture: &[Plane]| picture.iter().map(len_with_border).sum::<usize>();
-        let names = || input.names.iter().copied().chain(std::iter::repeat(None));
-        // If this fails, it is not known what the device has.
-        let mut kept = std::mem::take(&mut self.kept);
-        assert!(input.names.len() <= input.pictures.len());
-        assert!(input.names.iter().flatten().count() <= KEPT);
-        let kept_len =
-            names().zip(&pictures).find_map(|(name, picture)| name.map(|_| len_of(picture)));
-        if kept_len.is_some_and(|len| len != kept.len) {
-            kept = Kept { len: kept_len.unwrap_or(0), ..Kept::default() };
+        let mut items = Vec::new();
+        for (i, planes) in input.pictures.iter().enumerate() {
+            let used = if input.wanted == Wanted::All { planes.len() } else { 1 };
+            items.push(Item { planes, used, stored: input.stored.get(i).copied().flatten() });
         }
-        let len_tip = if input.tip.is_some() { len_of(input.pictures[0]) } else { 0 };
-        let others = names().zip(&pictures).filter(|(name, _)| name.is_none());
-        let count_samples =
-            KEPT * kept.len + others.map(|(_, picture)| len_of(picture)).sum::<usize>() + len_tip;
-        if buffers.samples.as_ref().is_none_or(|samples| samples.capacity < count_samples) {
-            kept = Kept { len: kept.len, ..Kept::default() };
-        }
-        let samples =
-            Buffer::reserve(&mut buffers.samples, &context, count_samples, MemoryUse::Device)?;
-        let mut layouts = Vec::new();
-        // The planes that the device does not have, and where they go
-        let mut new: Vec<(&Plane, usize)> = Vec::new();
-        let mut next = KEPT * kept.len;
-        for (name, picture) in names().zip(&pictures) {
-            let (mut start, is_known) = match name {
-                Some(name) => {
-                    let (room, is_known) = kept.room(name);
-                    (room * kept.len, is_known)
-                }
-                None => (next, false),
-            };
-            for plane in *picture {
-                let stride = plane.width + 2 * BORDER;
-                let offset = start + BORDER * stride + BORDER;
-                layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
-                if !is_known {
-                    new.push((plane, start));
-                }
-                start += len_with_border(plane);
-            }
-            if name.is_none() {
-                next = start;
-            }
-            // The shaders expect three.
-            layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
-        }
+        items.extend(input.decoded.map(|planes| Item { planes, used: planes.len(), stored: None }));
+        let len_tip = match input.tip {
+            Some(_) => input.pictures[0].iter().map(len_with_border).sum(),
+            None => 0,
+        };
+        let mut loaded = self.pictures.load(&context, &items, len_tip)?;
         // It takes the place after the references, and is as large as the picture.
-        let tip_start = next;
+        let tip_start = loaded.end;
         if input.tip.is_some() {
             assert!(input.decoded.is_none() && input.pictures[0].len() == 3);
-            for plane in input.pictures[0] {
-                let stride = plane.width + 2 * BORDER;
-                let offset = next + BORDER * stride + BORDER;
-                layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
-                next += len_with_border(plane);
-            }
+            let layouts = (0..3).map(|i| {
+                let [first, rest @ ..] = loaded.layouts[i];
+                [first + tip_start as u32, rest[0], rest[1], rest[2]]
+            });
+            let layouts: Vec<[u32; 4]> = layouts.collect();
+            loaded.layouts.extend(layouts);
         }
-        let planes: Vec<&Plane> = new.iter().map(|&(plane, _)| plane).collect();
-        let count_new = planes.iter().map(|plane| len_with_border(plane)).sum();
-        let upload =
-            Buffer::reserve(&mut buffers.new_samples, &context, count_new, MemoryUse::Upload)?;
-        copy_with_borders(&planes, upload.slice_mut(count_new));
-        let mut regions = Vec::new();
-        let mut from = 0;
-        for &(plane, to) in &new {
-            let len = len_with_border(plane);
-            let bytes = |count: usize| (count * size_of::<u16>()) as u64;
-            let region = vk::BufferCopy::default().src_offset(bytes(from));
-            regions.push(region.dst_offset(bytes(to)).size(bytes(len)));
-            from += len;
-        }
-        let layouts = buffers.layouts.upload(&context, &layouts)?;
+        let layouts = &loaded.layouts;
+        let layouts = buffers.layouts.upload(&context, layouts)?;
         let areas = input.areas.iter().map(|area| {
             let bytes = [area.at.0, area.at.1, area.size.0, area.size.1].map(|v| v as u8);
             [u32::from_le_bytes(bytes), area.parent as u32]
@@ -444,7 +366,7 @@ impl PlanPass {
         let projected = buffers.projected.upload(&context, &projected)?;
         let tip_host = Buffer::reserve(&mut buffers.tip, &context, len_tip, result)?;
         program.set_buffers(&[
-            samples.raw,
+            loaded.samples,
             layouts.device,
             area_buffer.device,
             starts.device,
@@ -477,7 +399,8 @@ impl PlanPass {
         self.submission.reset()?;
         let mut points = Vec::new();
         for (i, part) in input.parts.iter().enumerate() {
-            let point = self.submission.submit(0, [], |commands: Commands| {
+            let after = if i == 0 { &loaded.after[..] } else { &[] }.iter().copied();
+            let point = self.submission.submit(0, after, |commands: Commands| {
                 let push = [
                     0,
                     areas.len() as i32,
@@ -489,7 +412,7 @@ impl PlanPass {
                 ];
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
                 if i == 0 {
-                    context.copy_regions(commands, upload.raw, samples.raw, &regions);
+                    loaded.record(&context, commands);
                     layouts.to_device(&context, commands);
                     area_buffer.to_device(&context, commands);
                     numbers.to_device(&context, commands);
@@ -514,7 +437,7 @@ impl PlanPass {
                     let bytes = |count: usize| (count * size_of::<u16>()) as u64;
                     let region = vk::BufferCopy::default().src_offset(bytes(tip_start));
                     let region = [region.size(bytes(len_tip))];
-                    context.copy_regions(commands, samples.raw, tip_host.raw, &region);
+                    context.copy_regions(commands, loaded.samples, tip_host.raw, &region);
                     barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
                 }
                 if i == 0 && references > 0 {
@@ -604,7 +527,6 @@ impl PlanPass {
             finish(part.clone(), output);
         }
         self.submission.wait()?;
-        self.kept = kept;
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use crate::analysis::{Area, Inter, Known, PARTITIONS, parts, tx_of};
 use crate::motion::{Mv, ReferenceBits, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
-use crate::{Error, Passes, SUPERBLOCK, lock};
+use crate::{Error, Original, Passes, SUPERBLOCK, lock};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
@@ -98,8 +98,8 @@ fn list() -> Vec<PlanArea> {
 /// bit is worth `lambda` absolute differences.
 pub fn vectors(
     device: &Passes,
-    source: &Plane,
-    references: &[&Plane],
+    source: &Original,
+    references: &[&Original],
     bit_depth: u32,
     (lambda, step): (f32, i32),
 ) -> Result<Vec<Vec<Mv>>, Error> {
@@ -110,8 +110,8 @@ pub fn vectors(
 /// first reference, to the second one and to their average
 pub fn needs(
     device: &Passes,
-    source: &Plane,
-    references: &[&Plane],
+    source: &Original,
+    references: &[&Original],
     bit_depth: u32,
     (lambda, step): (f32, i32),
 ) -> Result<(Vec<Vec<Mv>>, Vec<[f32; 4]>), Error> {
@@ -120,8 +120,8 @@ pub fn needs(
 
 fn search(
     device: &Passes,
-    source: &Plane,
-    references: &[&Plane],
+    source: &Original,
+    references: &[&Original],
     bit_depth: u32,
     (lambda, step): (f32, i32),
     wanted: Wanted,
@@ -132,7 +132,7 @@ fn search(
     if count == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
+    let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let parts = (0..IN_ROW * IN_ROW).map(|i| PlanArea {
         at: (i % IN_ROW * BLOCK, i / IN_ROW * BLOCK),
         size: (BLOCK, BLOCK),
@@ -140,12 +140,14 @@ fn search(
     });
     let whole = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
-    let pictures = [source].into_iter().chain(references.iter().copied());
+    let pictures = || [source].into_iter().chain(references.iter().copied());
+    let planes: Vec<&[Plane]> = pictures().map(|picture| &picture.planes[..]).collect();
+    let stored: Vec<_> = pictures().map(|picture| Some(&picture.stored)).collect();
     let (found, costs) = run_whole(
         device,
         &PlanInput {
-            pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
-            names: &[],
+            pictures: &planes,
+            stored: &stored,
             decoded: None,
             tip: None,
             bit_depth,
@@ -256,7 +258,7 @@ impl<'a> Key<'a> {
             device,
             &PlanInput {
                 pictures: &[source],
-                names: &[],
+                stored: &[],
                 decoded: Some(&decoded[..]),
                 tip: None,
                 bit_depth,
@@ -387,7 +389,7 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
 pub fn superblocks(
     device: &Passes,
     inter: &Inter,
-    source: &[Plane; 3],
+    source: &Original,
     bit_depth: u32,
     quant: &Quantizers,
     (fast, level, set_tip): (bool, usize, &dyn Fn([Plane; 3])),
@@ -399,8 +401,8 @@ pub fn superblocks(
     let planes = inter.sources.iter().map(|source| source.planes);
     let pictures = [&source[..]].into_iter().chain(planes);
     let pictures: Vec<&[Plane]> = pictures.collect();
-    let names = inter.sources.iter().map(|source| Some(source.name));
-    let names: Vec<Option<u64>> = [None].into_iter().chain(names).collect();
+    let stored = inter.sources.iter().map(|source| source.stored);
+    let stored: Vec<_> = [&source.stored].into_iter().chain(stored).map(Some).collect();
 
     let count = inter.sources.len();
     let is_past = |reference: usize| inter.sources[reference].distance > 0;
@@ -430,7 +432,7 @@ pub fn superblocks(
     let margins = if fast { [0.0, FAST_KIND_MARGIN] } else { [MARGIN, KIND_MARGIN] };
     let input = PlanInput {
         pictures: &pictures,
-        names: &names,
+        stored: &stored,
         decoded: None,
         tip: tip.as_ref(),
         bit_depth,

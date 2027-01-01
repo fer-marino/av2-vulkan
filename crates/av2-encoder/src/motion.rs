@@ -756,7 +756,7 @@ mod tests {
         let mut starts = Vec::new();
         let input = PlanInput {
             pictures: &pictures.each_ref().map(std::slice::from_ref),
-            names: &[],
+            stored: &[],
             decoded: None,
             tip: None,
             bit_depth: 8,
