@@ -278,6 +278,10 @@ impl Filters<'_> {
         if lossless(0) {
             return;
         }
+        let skips = |(i, j): (usize, usize)| self.block(0, row + i, col + j).skip;
+        if !params.on_skip_txfm && [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().all(skips) {
+            return;
+        }
         let bit_depth = self.bit_depth();
         let shift = bit_depth - 8;
         let (luma_direction, variance) = cdef::direction(&planes[0], col * 4, row * 4, bit_depth);

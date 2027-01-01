@@ -118,6 +118,9 @@ pub fn vectors(
     Ok(search(device, source, references, bit_depth, (lambda, step), Wanted::Vectors)?.0)
 }
 
+/// What [`PlanPass`] finds of pictures that need each other: the vectors and the costs
+type Needs = (Vec<Vec<Mv>>, Vec<[f32; 4]>);
+
 /// [`vectors`], and for each block the transformed differences to the best simple intra mode, to the
 /// first reference, to the second one and to their average
 pub fn needs(
@@ -126,7 +129,7 @@ pub fn needs(
     references: &[&Original],
     bit_depth: u32,
     (lambda, step): (f32, i32),
-) -> Result<(Vec<Vec<Mv>>, Vec<[f32; 4]>), Error> {
+) -> Result<Needs, Error> {
     search(device, source, references, bit_depth, (lambda, step), Wanted::Needs)
 }
 
@@ -137,7 +140,7 @@ fn search(
     bit_depth: u32,
     (lambda, step): (f32, i32),
     wanted: Wanted,
-) -> Result<(Vec<Vec<Mv>>, Vec<[f32; 4]>), Error> {
+) -> Result<Needs, Error> {
     const BLOCK: usize = 16;
     const IN_ROW: usize = SUPERBLOCK / BLOCK;
     let count = references.len();
