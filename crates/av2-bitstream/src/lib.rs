@@ -17,6 +17,7 @@ mod frame;
 mod header_writer;
 mod inter_header;
 mod ivf;
+mod level_bits;
 mod motion;
 mod multi_frame;
 mod obu;
@@ -41,6 +42,7 @@ pub use frame::*;
 pub use header_writer::{write_obu, write_tiles};
 pub use inter_header::*;
 pub use ivf::{IvfFrame, IvfHeader, extract_obu_bytes, is_ivf, parse_ivf};
+pub use level_bits::{LevelBits, LevelContext};
 pub use motion::*;
 pub use obu::{GLOBAL_XLAYER_ID, Obu, ObuHeader, ObuIter, ObuType};
 pub use sequence::{
@@ -50,7 +52,7 @@ pub use sequence::{
 pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
-pub use tile_data::{Partition, transform_types};
+pub use tile_data::{Partition, TCQ_NEXT_STATE, transform_types};
 pub use tile_writer::{LumaTransform, Motion, TileSymbols, WarpChoice, WarpDelta, likely_y_modes};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -33,7 +33,8 @@ const PARITY_HIDING_THRESHOLD: usize = 4;
 /// Longest Golomb prefix that a conforming stream can contain.
 const MAX_GOLOMB_LENGTH: u32 = 20;
 
-const TCQ_NEXT_STATE: [[u8; 2]; 8] =
+/// The states of trellis coded quantization after an even and an odd level
+pub const TCQ_NEXT_STATE: [[u8; 2]; 8] =
     [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
 
 /// Tx_Type_Inv_Long[is_long_side_dct][tall]

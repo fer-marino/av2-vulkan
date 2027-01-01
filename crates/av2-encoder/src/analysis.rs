@@ -1418,13 +1418,16 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 (Choice::Inter(..), None) => unreachable!("motion without a prediction"),
             }
             let tx = tx_size(&site);
-            let levels = tried[plane].take().unwrap_or_else(|| {
+            let mut levels = tried[plane].take().unwrap_or_else(|| {
                 let residual = residual(&self.source[plane], &planes[plane], &site);
                 match plane {
                     0 => self.quant.code_luma(tx, luma_mode, &residual).1,
                     _ => self.quant.code(plane, tx, &residual).1,
                 }
             });
+            if plane == 0 {
+                self.quant.finish(tx, luma_mode.is_some(), &mut levels);
+            }
             self.quant.add_residual(&mut planes[plane], plane, (x, y), tx, &levels);
             levels
         })
