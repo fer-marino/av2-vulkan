@@ -74,8 +74,8 @@ fn coding_order(count: usize) -> Vec<Vec<Step>> {
         let longest = halves.iter().map(|(first, last)| last - first).max();
         let at_once = match longest {
             Some(..=2) => 4,
-            Some(..=4) => 2,
-            _ => 1,
+            Some(..=4) => crate::knob("K_A4", 2.0) as usize,
+            _ => crate::knob("K_A8", 1.0) as usize,
         };
         for parts in halves.chunks(at_once) {
             between(parts, level + 1, order);

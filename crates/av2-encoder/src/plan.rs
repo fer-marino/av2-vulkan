@@ -274,7 +274,7 @@ impl<'a> Key<'a> {
         )?;
         let shape = |costs: &[[f32; 2]]| {
             let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
-            shape(areas, costs, quant.lambda, WAYS[usize::from(fast)])
+            shape(areas, costs, quant.lambda, WAYS[usize::from(fast && crate::knob("K_W", 1.0) != 0.0)])
         };
         let shapes: Vec<Shape> = intra_costs.par_chunks(areas.list.len()).map(shape).collect();
         let schedule = Schedule::new(source, &shapes);
@@ -428,13 +428,13 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
-        if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
+        if fast { [crate::knob("K_F1", FAST_LIMITS[0]), crate::knob("K_F2", FAST_LIMITS[1]), crate::knob("K_F3", FAST_LIMITS[2])] } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;
     let parts: Vec<_> = (0..count_parts).map(|part| first(part)..first(part + 1)).collect();
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let margins = if fast { [0.0, FAST_KIND_MARGIN] } else { [MARGIN, KIND_MARGIN] };
+    let margins = if fast { [crate::knob("K_M", 0.0), crate::knob("K_KM", FAST_KIND_MARGIN)] } else { [MARGIN, KIND_MARGIN] };
     let input = PlanInput {
         pictures: &pictures,
         stored: &stored,

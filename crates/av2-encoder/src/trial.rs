@@ -390,7 +390,7 @@ impl Schedule {
         superblock: usize,
         (lambda, fast): (f32, bool),
     ) -> Planned {
-        let options = (lambda, MOST_WAYS[usize::from(fast)]);
+        let options = (lambda, if fast { crate::knob("K_MW", 1.0) as usize } else { MOST_WAYS[0] });
         self.best(output, &self.shapes[superblock], &self.first[superblock], options)
     }
 
