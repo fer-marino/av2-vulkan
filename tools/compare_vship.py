@@ -13,7 +13,7 @@ CL = {'dinner': ('Chimera-DinnerScene_3840x2160_2997fps_10bit_420.yuv', 30000, '
       'dance': ('ElFuente-RitualDance_3840x2160_60fps_10bit_420.yuv', 60000, '6de5e5f16dff32cdc0c4cf4d672b02f9'),
       'crosswalk': ('ElFuente-Crosswalk_3840x2160_60fps_10bit_420.yuv', 60000, '02dca5beefda0e6c27bc9e11ede4beb4')}
 w, h, N, FS = 960, 544, 33, 960 * 544 * 3
-AQ, OQ = (90, 125, 160, 195), (80, 110, 140, 170, 200)
+AQ, OQ = (90, 125, 160, 195), (140, 155, 170, 185, 200, 215, 230, 245)
 def run(c, **k):
     r = subprocess.run(c, capture_output=True, text=True, errors='replace', **k)
     if r.returncode: raise RuntimeError(f'{c}\n{r.stdout[-500:]}\n{r.stderr[-800:]}')
