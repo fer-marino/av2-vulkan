@@ -239,7 +239,7 @@ fn copy_with_border(plane: &Plane, out: &mut [u16]) {
 struct Buffers {
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
-    starts: Staged<[i32; 2]>,
+    starts: Staged<[i32; 6]>,
     small: Option<Buffer<u16>>,
     numbers: Staged<PlanNumbers>,
     found: Staged<Found>,
@@ -511,7 +511,7 @@ impl PlanPass {
             };
             let output = PlanOutput {
                 tip,
-                starts: from.iter().map(|mvs| mvs.map(unpack)).collect(),
+                starts: from.iter().map(|mvs| [mvs[0], mvs[1]].map(unpack)).collect(),
                 found: found.host.slice_range(values(part, references))?,
                 pairs: pairs.host.slice_range(results.clone())?,
                 costs: costs.host.slice_range(if has_needs {

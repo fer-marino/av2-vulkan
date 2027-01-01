@@ -21,7 +21,8 @@ struct Warp {
 
 // x, y, width and height in bytes, and the area that this one is a part of. Larger ones first.
 layout(std430, binding = 2) readonly buffer Areas { uvec2 areas[]; };
-// Two vectors for each superblock and reference
+// For each superblock and reference: a near and a far vector, and far ones of its quarters
+const int STARTS = 6;
 layout(std430, binding = 3) buffer Starts { int starts[]; };
 layout(std430, binding = 4) readonly buffer Numbers {
     float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
@@ -120,7 +121,7 @@ void starts_of(uint superblock, uint area, uint reference, out ivec2 result[3]) 
         result[n++] = unpack_mv(found[found_at(superblock, area, reference)].mv);
     }
     for (int i = 0; n < 3; n++, i = min(i + 1, 1)) {
-        result[n] = unpack_mv(starts[(superblock * reference_count + reference) * 2 + i]);
+        result[n] = unpack_mv(starts[(superblock * reference_count + reference) * STARTS + i]);
     }
 }
 

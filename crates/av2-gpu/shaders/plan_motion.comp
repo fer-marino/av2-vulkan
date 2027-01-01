@@ -115,7 +115,7 @@ const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. There is one place in the shader that
 // evaluates candidates, because compilers copy all functions to where they are called.
-void find(uint reference, ivec2 near[3], int step) {
+void find(uint reference, ivec2 near[3], ivec2 own, int step) {
     PlaneLayout picture = layouts[3 * (reference + 1)];
     bool is_start = true;
     int round = 0;
@@ -129,9 +129,9 @@ void find(uint reference, ivec2 near[3], int step) {
         bool is_exact = step >= COARSE_STEPS;
         int count = is_done || keeps ? 1 : 0;
         if (is_done) candidates[0] = best;
-        else if (!keeps) for (int i = 0; i < (is_start ? 4 : 8); i++) {
+        else if (!keeps) for (int i = 0; i < (is_start ? 5 : 8); i++) {
             ivec2 mv = best + DISTANCES[step] * AROUND[i];
-            if (is_start) mv = i < 3 ? near[i] : best;
+            if (is_start) mv = i < 3 ? near[i] : i == 4 && step == 0 ? own : best;
             // Half of those around the last middle are around this one too.
             ivec2 from = abs(mv - before);
             int distance = DISTANCES[step];
@@ -229,15 +229,22 @@ void main() {
         }
     }
     for (int list = PAIRS == 1 ? 1 : 0; list >= 0; list--) {
-        ivec2 near[3];
+        ivec2 near[3], own;
         if (PAIRS == 1) {
             other = references[1 - list];
             other_mv = mvs[1 - list];
             near = ivec2[3](mvs[list], mvs[list], mvs[list]);
+            own = mvs[list];
         } else {
             starts_of(superblock, index, references[0], near);
+            own = near[0];
+            if (max(area.z, area.w) <= 32) {
+                ivec2 quarter = area.xy % 64 / 32;
+                own = unpack_mv(starts[(superblock * reference_count + references[0]) * STARTS + 2
+                    + quarter.x + 2 * quarter.y]);
+            }
         }
-        find(references[list], near, PAIRS == 1 ? COARSE_STEPS : 0);
+        find(references[list], near, own, PAIRS == 1 ? COARSE_STEPS : 0);
         mvs[list] = best;
     }
     if (gl_LocalInvocationIndex != 0) return;
