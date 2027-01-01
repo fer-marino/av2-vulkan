@@ -153,6 +153,7 @@ impl Quantizers {
     ) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(0, residual);
         let mut best: (f32, Option<Levels>) = (empty, None);
+        let mut best_more = 0.0;
         // Coefficients would take more bits than this.
         if empty < 6.0 * self.lambda {
             return best;
@@ -183,6 +184,7 @@ impl Quantizers {
                         });
                         let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
                         let coefs = if self.tcq { coefs.to_vec() } else { Vec::new() };
+                        best_more = lost + bits;
                         best = (cost, Some(Levels { values, tx_type, secondary, luma, coefs }));
                     }
                 };
@@ -215,6 +217,23 @@ impl Quantizers {
                 consider(&coefs, lost + more, Some(*secondary), Some(count));
             }
         }
+        if self.is_key
+            && let (_, Some(levels)) = &mut best
+        {
+            // Key frames have few trials, so these can have their final levels.
+            let (coefs, more) = (std::mem::take(&mut levels.coefs), best_more);
+            if !coefs.is_empty() {
+                let (cost, found) = self.final_levels(size, intra.is_some(), levels, &coefs);
+                let cost = cost + energy(&coefs) + more + self.lambda * EMPTY_BITS;
+                match found.filter(|_| cost < empty) {
+                    Some(values) => {
+                        levels.values = values;
+                        best.0 = cost;
+                    }
+                    None => return (empty, None),
+                }
+            }
+        }
         best
     }
 
@@ -223,18 +242,29 @@ impl Quantizers {
     pub fn finish(&self, size: TxSize, is_intra: bool, levels: &mut Option<Levels>) {
         let Some(found) = levels.as_mut().filter(|found| !found.coefs.is_empty()) else { return };
         let coefs = std::mem::take(&mut found.coefs);
-        // See code_luma().
-        let is_simple = found.tx_type == DCT && found.secondary.is_none();
-        let values = self
-            .trellis(size, &coefs)
-            .filter(|values| is_simple || !is_intra || values[1..].iter().any(|&v| v != 0));
-        match values {
+        match self.final_levels(size, is_intra, found, &coefs).1 {
             Some(values) => found.values = values,
             None => *levels = None,
         }
     }
 
-    fn trellis(&self, size: TxSize, coefs: &[f32]) -> Option<Vec<i32>> {
+    /// The levels for trellis coded quantization, and their cost compared to none
+    fn final_levels(
+        &self,
+        size: TxSize,
+        is_intra: bool,
+        levels: &Levels,
+        coefs: &[f32],
+    ) -> (f32, Option<Vec<i32>>) {
+        // See code_luma().
+        let is_simple = levels.tx_type == DCT && levels.secondary.is_none();
+        let found = self
+            .trellis(size, coefs)
+            .filter(|(_, values)| is_simple || !is_intra || values[1..].iter().any(|&v| v != 0));
+        found.map_or((0.0, None), |(cost, values)| (cost, Some(values)))
+    }
+
+    fn trellis(&self, size: TxSize, coefs: &[f32]) -> Option<(f32, Vec<i32>)> {
         let steps = self.orthonormal_steps(0, size);
         let w = size.coded_dims().0;
         let may_be_last = |&at: &usize| coefs[at].abs() >= 0.5 * steps[usize::from(at > 0)];

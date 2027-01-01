@@ -32,9 +32,9 @@ pub struct Trellis<'a> {
 }
 
 impl Trellis<'_> {
-    /// Returns the levels with the least cost, if it is less than that of none. Needs the last
+    /// Returns the levels with the least cost, and the cost compared to none, if it is less. Needs the last
     /// diagonal that may have a level.
-    pub fn levels(&self, size: TxSize, coefs: &[f32], last: usize) -> Option<Vec<i32>> {
+    pub fn levels(&self, size: TxSize, coefs: &[f32], last: usize) -> Option<(f32, Vec<i32>)> {
         let (w, h) = size.coded_dims();
         let scan = scan(w.ilog2(), h.ilog2(), TxClass::TwoD);
         let place = |pos: u16| (usize::from(pos) % w, usize::from(pos) / w);
@@ -161,7 +161,7 @@ impl Trellis<'_> {
                 break;
             }
         }
-        Some(levels)
+        Some((cost, levels))
     }
 }
 
