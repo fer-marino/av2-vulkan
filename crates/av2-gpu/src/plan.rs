@@ -117,6 +117,18 @@ pub struct PlanNumbers {
     pub most_loss: f32,
 }
 
+/// What a plan consists of
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    All,
+    /// Only a vector in each reference
+    Vectors,
+    /// Vectors, and as the first `costs` of each area but the first of a superblock the transformed
+    /// differences to intra modes, to the first reference, to the second and to their average.
+    /// These areas have 16x16 samples, and only the first two references count.
+    Needs,
+}
+
 pub struct PlanInput<'a> {
     /// The source, the references, and the interpolation between them if there is one. There are
     /// none for a key frame. They have three planes, or only luma if only vectors are needed.
@@ -135,8 +147,7 @@ pub struct PlanInput<'a> {
     pub numbers: &'a PlanNumbers,
     /// Vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
-    /// Finds nothing else than a vector in each reference.
-    pub only_vectors: bool,
+    pub wanted: Wanted,
     /// The superblocks that are done one after the other, in the order of their numbers
     pub parts: &'a [Range<usize>],
 }
@@ -265,7 +276,7 @@ pub struct PlanPass {
 
 impl PlanPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
-        let shaders: [(_, &[u32]); 10] = [
+        let shaders: [(_, &[u32]); 11] = [
             (shader!("plan_motion"), &[0, depth]),
             (shader!("plan_motion"), &[1, depth]),
             (shader!("plan_warp"), &[depth]),
@@ -276,6 +287,7 @@ impl PlanPass {
             (shader!("plan_start"), &[2]),
             (shader!("plan_tip"), &[0, depth]),
             (shader!("plan_tip"), &[1, depth]),
+            (shader!("plan_need"), &[KINDS as u32, depth]),
         ];
         Program::new(context, 12, 28, &shaders)
     }
@@ -437,8 +449,9 @@ impl PlanPass {
         }
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
         // Without references, only the intra modes have results.
-        let has_all = references > 0 && !input.only_vectors;
-        let has_intra = !input.only_vectors;
+        let has_all = references > 0 && input.wanted == Wanted::All;
+        let has_intra = input.wanted == Wanted::All;
+        let has_needs = references > 0 && input.wanted == Wanted::Needs;
         // The values of some superblocks, if there are `each` for each area
         let values = |part: &Range<usize>, each: usize| {
             part.start * areas.len() * each..part.end * areas.len() * each
@@ -524,6 +537,12 @@ impl PlanPass {
                     run(3, 0, areas.len() * KINDS);
                     wait();
                 }
+                if has_needs {
+                    // A workgroup looks at four areas.
+                    assert!(areas.len() % 4 == 1);
+                    run(10, 1, areas.len() / 4);
+                    costs.range_to_host(&context, commands, values(part, 1));
+                }
                 if has_intra {
                     run(4, 0, areas.len());
                     modes.range_to_host(&context, commands, values(part, 1));
@@ -553,7 +572,11 @@ impl PlanPass {
                 starts: from.iter().map(|mvs| mvs.map(unpack)).collect(),
                 found: found.host.slice_range(values(part, references))?,
                 pairs: pairs.host.slice_range(results.clone())?,
-                costs: costs.host.slice_range(results.clone())?,
+                costs: costs.host.slice_range(if has_needs {
+                    values(part, 1)
+                } else {
+                    results.clone()
+                })?,
                 intra_costs: modes.host.slice_range(if has_intra {
                     values(part, 1)
                 } else {

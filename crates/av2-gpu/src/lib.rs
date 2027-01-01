@@ -34,6 +34,7 @@ pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use plan::{
     Found, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass, TipInput, UNKNOWN,
+    Wanted,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 pub use trial::{

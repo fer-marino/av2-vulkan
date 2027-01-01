@@ -668,7 +668,7 @@ fn far(reference: &Reference, source: &Plane) -> Vec<Mv> {
 mod tests {
     use super::*;
     use av2_dsp::inter::{Bounds, Position, Precision, translate};
-    use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanPass};
+    use av2_gpu::{PlanArea, PlanInput, PlanNumbers, PlanPass, Wanted};
 
     fn noise(width: usize, height: usize) -> Plane {
         let mut plane = Plane::new(width, height);
@@ -761,7 +761,7 @@ mod tests {
             areas: &[area],
             numbers: &PlanNumbers::default(),
             step: 1,
-            only_vectors: true,
+            wanted: Wanted::Vectors,
             parts: &[0..3, 3..6],
         };
         pass.run(&input, |_, output| starts.extend(output.starts)).unwrap();

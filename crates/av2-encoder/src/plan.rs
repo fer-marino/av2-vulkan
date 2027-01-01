@@ -9,6 +9,7 @@ use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
     PlanArea, PlanInput, PlanNumbers, PlanOutput, TipInput, TrialInput, TrialOutput, UNKNOWN,
+    Wanted,
 };
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -102,11 +103,34 @@ pub fn vectors(
     bit_depth: u32,
     (lambda, step): (f32, i32),
 ) -> Result<Vec<Vec<Mv>>, Error> {
+    Ok(search(device, source, references, bit_depth, (lambda, step), Wanted::Vectors)?.0)
+}
+
+/// [`vectors`], and for each block the transformed differences to the best simple intra mode, to the
+/// first reference, to the second one and to their average
+pub fn needs(
+    device: &Passes,
+    source: &Plane,
+    references: &[&Plane],
+    bit_depth: u32,
+    (lambda, step): (f32, i32),
+) -> Result<(Vec<Vec<Mv>>, Vec<[f32; 4]>), Error> {
+    search(device, source, references, bit_depth, (lambda, step), Wanted::Needs)
+}
+
+fn search(
+    device: &Passes,
+    source: &Plane,
+    references: &[&Plane],
+    bit_depth: u32,
+    (lambda, step): (f32, i32),
+    wanted: Wanted,
+) -> Result<(Vec<Vec<Mv>>, Vec<[f32; 4]>), Error> {
     const BLOCK: usize = 16;
     const IN_ROW: usize = SUPERBLOCK / BLOCK;
     let count = references.len();
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
     let parts = (0..IN_ROW * IN_ROW).map(|i| PlanArea {
@@ -117,7 +141,7 @@ pub fn vectors(
     let whole = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
     let pictures = [source].into_iter().chain(references.iter().copied());
-    let found = run_whole(
+    let (found, costs) = run_whole(
         device,
         &PlanInput {
             pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
@@ -132,21 +156,21 @@ pub fn vectors(
                 ..Default::default()
             },
             step,
-            only_vectors: true,
+            wanted,
             parts: std::slice::from_ref(&(0..rows * columns)),
         },
-        |output| output.found.to_vec(),
+        |output| (output.found.to_vec(), output.costs.to_vec()),
     )?;
-    let vectors = |reference: usize| {
-        let blocks = (0..rows * IN_ROW).flat_map(|y| (0..columns * IN_ROW).map(move |x| (x, y)));
-        let vector = |(x, y): (usize, usize)| {
-            let superblock = y / IN_ROW * columns + x / IN_ROW;
-            let area = 1 + y % IN_ROW * IN_ROW + x % IN_ROW;
-            found[(superblock * areas.len() + area) * count + reference].mv()
-        };
-        blocks.map(vector).collect()
+    let blocks = (0..rows * IN_ROW).flat_map(|y| (0..columns * IN_ROW).map(move |x| (x, y)));
+    let index = |(x, y): (usize, usize)| {
+        let superblock = y / IN_ROW * columns + x / IN_ROW;
+        superblock * areas.len() + 1 + y % IN_ROW * IN_ROW + x % IN_ROW
     };
-    Ok((0..count).map(vectors).collect())
+    let indices: Vec<usize> = blocks.map(index).collect();
+    let vectors =
+        |reference: usize| indices.iter().map(|i| found[i * count + reference].mv()).collect();
+    let costs = indices.iter().filter_map(|&i| costs.get(i)?.first_chunk().copied());
+    Ok(((0..count).map(vectors).collect(), costs.collect()))
 }
 
 /// The least cost of an area with intra modes
@@ -198,7 +222,7 @@ fn run_whole<T>(
 ) -> Result<T, Error> {
     let mut whole = None;
     // Frames need this soon, but not as soon as those of level 0.
-    let level = usize::from(input.only_vectors);
+    let level = usize::from(input.wanted != Wanted::All);
     device.plans.with(level, |pass| pass.run(input, |_, output| whole = Some(take(output))))?;
     whole.ok_or(Error::Unsupported("a plan without parts"))
 }
@@ -239,7 +263,7 @@ impl<'a> Key<'a> {
                 areas: &list(),
                 numbers: &numbers,
                 step: 1,
-                only_vectors: false,
+                wanted: Wanted::All,
                 parts: std::slice::from_ref(&(0..count)),
             },
             |output| output.intra_costs.to_vec(),
@@ -413,7 +437,7 @@ pub fn superblocks(
         areas: &list(),
         numbers: &numbers,
         step: inter.step,
-        only_vectors: false,
+        wanted: Wanted::All,
         parts: &parts,
     };
     let limits = (quant.lambda, margins);

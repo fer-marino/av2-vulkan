@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// How well areas of 16x16 samples can be predicted: the transformed differences to the best of three
+// intra modes, which predict from the source, to one or two references at the vectors that are
+// found, and to their average. The same as satd() of the encoder. A workgroup looks at four areas.
+#include "atomics.glsl"
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint KINDS = 6; // places for each area in `costs`
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
+
+const int UNITS = 16; // in an area
+const int AREAS = 64 / UNITS;
+const int DC = 0, V = 1, H = 2, FIRST = 3, SECOND = 4, AVERAGE = 5, WAYS = 6;
+
+shared uint edges[AREAS];
+// For each area, way and unit: the sum without the average, and the average
+shared vec2 parts[AREAS * WAYS * UNITS];
+
+// Hadamard transform of four values
+vec4 transform(vec4 r) {
+    vec4 s = vec4(r.x + r.y, r.x - r.y, r.z + r.w, r.z - r.w);
+    return vec4(s.x + s.z, s.y + s.w, s.x - s.z, s.y - s.w);
+}
+
+// Transforms 4x4 values. Returns the sum of the absolute results but the first, and that one.
+vec2 sums_of(vec4 r0, vec4 r1, vec4 r2, vec4 r3) {
+    vec4 a = r0 + r1, b = r0 - r1, c = r2 + r3, d = r2 - r3;
+    vec4 first = transform(a + c);
+    vec4 sum = abs(transform(b + d)) + abs(transform(a - c)) + abs(transform(b - d));
+    vec4 rest = vec4(0.0, abs(first.yzw));
+    return vec2(dot(sum + rest, vec4(1.0)), first.x);
+}
+
+// Stores the difference between `target` and `unit`.
+void store(int area, int way, int unit_index) {
+    parts[(area * WAYS + way) * UNITS + unit_index] = sums_of(
+        target[0] - unit[0], target[1] - unit[1], target[2] - unit[2], target[3] - unit[3]);
+}
+
+float cost_of(int area, int way) {
+    float sum = 0.0;
+    vec4 averages[4];
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        int i = (area * WAYS + way) * UNITS + 4 * y;
+        vec2 a = parts[i], b = parts[i + 1], c = parts[i + 2], d = parts[i + 3];
+        sum += a.x + b.x + c.x + d.x;
+        averages[y] = vec4(a.y, b.y, c.y, d.y) / 4.0;
+    }
+    vec2 of_averages = sums_of(averages[0], averages[1], averages[2], averages[3]);
+    return (sum + of_averages.x + abs(of_averages.y)) / 4.0;
+}
+
+void main() {
+    max_sample = float((1 << BIT_DEPTH) - 1);
+    int id = int(gl_LocalInvocationIndex), area = id / UNITS, unit_index = id % UNITS;
+    uint superblock = gl_WorkGroupID.y, index = first + gl_WorkGroupID.x * AREAS + area;
+    uint packed = areas[index].x;
+    ivec2 at = 64 * ivec2(superblock % columns, superblock / columns)
+        + ivec2(packed & 255, packed >> 8 & 255);
+    ivec2 unit_at = at + 4 * ivec2(unit_index % 4, unit_index / 4);
+    PlaneLayout source = layouts[0];
+    [[unroll]] for (int y = 0; y < 4; y++) target[y] = samples_at(source, unit_at + ivec2(0, y));
+
+    if (id < AREAS) edges[id] = 0;
+    barrier();
+    uint own = 0;
+    if (at.y > 0) own += uint(samples_at(source, at + ivec2(unit_index, -1)).x);
+    if (at.x > 0) own += uint(samples_at(source, at + ivec2(-1, unit_index)).x);
+    ADD(edges[area], own);
+    barrier();
+    int count = (at.y > 0 ? 16 : 0) + (at.x > 0 ? 16 : 0);
+    vec4 average = vec4(count > 0 ? float(edges[area]) / float(count) : 128.0);
+    vec4 above = at.y > 0 ? samples_at(source, ivec2(unit_at.x, at.y - 1)) : average;
+    [[dont_unroll]] for (int way = DC; way <= H; way++) {
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            vec4 left = at.x > 0 ? vec4(samples_at(source, ivec2(at.x - 1, unit_at.y + y)).x)
+                                 : average;
+            unit[y] = way == DC ? average : way == V ? above : left;
+        }
+        store(area, way, unit_index);
+    }
+    vec4 before[4] = {vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0)};
+    [[dont_unroll]] for (int i = 0; i < min(reference_count, 2); i++) {
+        ivec2 mv = unpack_mv(found[found_at(superblock, index, i)].mv);
+        predict_unit(layouts[3 * (i + 1)], unit_at * 16 + 2 * mv.yx, 0);
+        store(area, FIRST + i, unit_index);
+        if (i == 1) {
+            [[unroll]] for (int y = 0; y < 4; y++) unit[y] = (unit[y] + before[y]) / 2.0;
+            store(area, AVERAGE, unit_index);
+        } else {
+            [[unroll]] for (int y = 0; y < 4; y++) before[y] = unit[y];
+        }
+    }
+    barrier();
+    if (unit_index >= 4) return;
+    // The best intra mode, both references and their average
+    uint to = (superblock * area_count + index) * KINDS + unit_index;
+    if (unit_index == 0) {
+        costs[to] = min(cost_of(area, DC), min(cost_of(area, V), cost_of(area, H)));
+    } else {
+        bool is_known = unit_index == 1 || reference_count > 1;
+        costs[to] = is_known ? cost_of(area, FIRST + unit_index - 1) : UNKNOWN;
+    }
+}

@@ -45,7 +45,10 @@ pub fn weights(
     let references: Vec<Option<Reference>> = pictures
         .iter()
         .enumerate()
-        .map(|(i, plane)| is_reference(i).then(|| Reference::of_few_blocks(plane, bit_depth)))
+        .map(|(i, plane)| {
+            (device.is_none() && is_reference(i))
+                .then(|| Reference::of_few_blocks(plane, bit_depth))
+        })
         .collect();
     let origins = |(i, step): (usize, &Step)| {
         // The nearest pictures before and after this one that are coded earlier
@@ -54,32 +57,28 @@ pub fn weights(
         let future = coded().filter(|&offset| offset > step.offset).min();
         let near: Vec<usize> = past.into_iter().chain(future).collect();
         let source = pictures[step.offset];
+        if let Some(device) = device {
+            let references: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
+            let (vectors, costs) =
+                plan::needs(device, source, &references, bit_depth, (lambda, 2))?;
+            let origin = |(i, costs): (usize, &[f32; 4])| {
+                let from = near.iter().zip(&vectors).map(|(&picture, mvs)| (picture, mvs[i]));
+                origin(&from.collect::<Vec<_>>(), *costs, floor)
+            };
+            return Ok(costs.iter().enumerate().map(origin).collect());
+        }
         let searches = near.iter().filter_map(|&i| references[i].as_ref());
-        let searches: Vec<Search> = searches
-            .map(|reference| Search::new(reference, source, lambda, 2, device.is_some()))
-            .collect();
-        let vectors = match device {
-            Some(device) => {
-                let pictures: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
-                Some(plan::vectors(device, source, &pictures, bit_depth, (lambda, 2))?)
-            }
-            None => None,
-        };
+        let searches: Vec<Search> =
+            searches.map(|reference| Search::new(reference, source, lambda, 2, false)).collect();
         let block = |i: usize| {
             let at = (i % columns * BLOCK, i / columns * BLOCK);
-            let vector = |(k, search): (usize, &Search)| match &vectors {
-                Some(vectors) => vectors[k][i],
-                None => {
-                    let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
-                    search.block(at, (BLOCK, BLOCK), &starts).1
-                }
+            let vector = |search: &Search| {
+                let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
+                search.block(at, (BLOCK, BLOCK), &starts).1
             };
-            let found: Vec<(usize, &Search, Mv)> = near
-                .iter()
-                .zip(searches.iter().enumerate())
-                .map(|(&picture, search)| (picture, search.1, vector(search)))
-                .collect();
-            origin(source, &found, at, floor)
+            let mvs: Vec<Mv> = searches.iter().map(vector).collect();
+            let from: Vec<(usize, Mv)> = near.iter().copied().zip(mvs.iter().copied()).collect();
+            origin(&from, costs(source, &searches, &mvs, at), floor)
         };
         Ok((0..rows * columns).into_par_iter().map(block).collect())
     };
@@ -159,36 +158,39 @@ fn intra_cost(source: &Plane, at @ (x, y): (usize, usize)) -> f32 {
     best
 }
 
-fn origin(
-    source: &Plane,
-    vectors: &[(usize, &Search, Mv)],
-    at: (usize, usize),
-    floor: f32,
-) -> Origin {
-    let intra = intra_cost(source, at) + 1.0;
+/// The transformed differences of a block to intra modes, to one or two references, and to their
+/// average
+fn costs(source: &Plane, searches: &[Search], mvs: &[Mv], at: (usize, usize)) -> [f32; 4] {
+    let mut costs = [intra_cost(source, at), f32::MAX, f32::MAX, f32::MAX];
+    let mut scratches = vec![Scratch::default(); searches.len()];
+    let mut found = Vec::new();
+    for ((search, &mv), scratch) in searches.iter().zip(mvs).zip(&mut scratches) {
+        let (samples, stride) = search.reference.block(at, mv, (BLOCK, BLOCK), scratch);
+        found.push((samples, stride));
+        costs[found.len()] =
+            difference(source, at, |row, col| f32::from(samples[row * stride + col]));
+    }
+    if let [(first, a_stride), (second, b_stride)] = found[..] {
+        costs[3] = difference(source, at, |row, col| {
+            let [a, b] = [first[row * a_stride + col], second[row * b_stride + col]];
+            (f32::from(a) + f32::from(b)) / 2.0
+        });
+    }
+    costs
+}
+
+/// Chooses between one or two pictures with their vectors by the costs from [`costs`].
+fn origin(from: &[(usize, Mv)], [intra, first, second, both]: [f32; 4], floor: f32) -> Origin {
+    let intra = intra + 1.0;
     let mut best = Origin { intra, known: 0.0, from: Vec::new() };
     let mut least = intra;
-    let mut consider = |cost: f32, from: &[(usize, Mv)]| {
+    let singles = from.chunks(1).zip([first, second]);
+    for (from, cost) in singles.chain((from.len() == 2).then_some((from, both))) {
         let cost = (cost - floor).max(0.0);
         if cost < least {
             least = cost;
             best.from = from.to_vec();
         }
-    };
-    let mut found = Vec::new();
-    let mut scratches = vec![Scratch::default(); vectors.len()];
-    for (&(picture, search, mv), scratch) in vectors.iter().zip(&mut scratches) {
-        let (samples, stride) = search.reference.block(at, mv, (BLOCK, BLOCK), scratch);
-        let cost = difference(source, at, |row, col| f32::from(samples[row * stride + col]));
-        consider(cost, &[(picture, mv)]);
-        found.push((picture, mv, samples, stride));
-    }
-    if let [(a, a_mv, first, a_stride), (b, b_mv, second, b_stride)] = found[..] {
-        let average = |row: usize, col: usize| {
-            let [a, b] = [first[row * a_stride + col], second[row * b_stride + col]];
-            (f32::from(a) + f32::from(b)) / 2.0
-        };
-        consider(difference(source, at, average), &[(a, a_mv), (b, b_mv)]);
     }
     best.known = (1.0 - least / intra).max(0.0);
     best
