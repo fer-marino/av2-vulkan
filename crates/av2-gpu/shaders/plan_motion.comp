@@ -16,6 +16,8 @@ const ivec2 AROUND[8] = {ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
                          ivec2(-1, -1), ivec2(-1, 1), ivec2(1, -1), ivec2(1, 1)};
 
 shared uint sums[MOST];
+// For pairs: what the units that are compared should be after the prediction with the other vector
+shared vec4 kept[64][4];
 
 ivec4 area; // x and y in the picture, width, height
 ivec2 candidates[MOST];
@@ -28,6 +30,7 @@ ivec2 limited(ivec2 mv, PlaneLayout p) {
 }
 
 const int SAMPLES = 0, TRANSFORMED = 1, SQUARED = 2; // what differences are compared
+const int KEEP = 3; // fills `kept` instead
 
 // The costs of the first `count` candidates without their bits, in `sums`. In units of 1/8, but
 // squared errors are whole.
@@ -41,7 +44,7 @@ void evaluate(int count, uint reference, int kind) {
     // A part of the samples of large areas is enough to compare vectors.
     int skip = kind == SQUARED || all < 32 ? 1 : all < 128 ? 2 : 4;
     int items = all / skip * count;
-    PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
+    PlaneLayout source = layouts[0], picture = layouts[3 * ((kind == KEEP ? other : reference) + 1)];
     for (int i = int(id); i < items; i += 64) {
         int which = i % count, c = i / count;
         c *= skip;
@@ -50,14 +53,16 @@ void evaluate(int count, uint reference, int kind) {
         int shift = skip == 4 ? unit_at.y * 2 + unit_at.y / 2 : unit_at.y;
         if (skip > 1) unit_at.x = (unit_at.x + shift % skip) % units.x;
         ivec2 at = area.xy + 4 * unit_at;
-        [[unroll]] for (int y = 0; y < 4; y++) target[y] = samples_at(source, at + ivec2(0, y));
-        [[dont_unroll]] for (int list = other >= 0 ? 1 : 0; list >= 0; list--) {
-            ivec2 mv = list == 1 ? other_mv : candidates[which];
-            PlaneLayout from = picture;
-            if (list == 1) from = layouts[3 * (other + 1)];
-            predict_unit(from, at * 16 + 2 * mv.yx, 0);
+        predict_unit(picture, at * 16 + 2 * (kind == KEEP ? other_mv : candidates[which]).yx, 0);
+        if (PAIRS == 1 && kind != KEEP) {
+            [[unroll]] for (int y = 0; y < 4; y++) target[y] = kept[i / count][y];
+        } else {
+            [[unroll]] for (int y = 0; y < 4; y++) target[y] = samples_at(source, at + ivec2(0, y));
+        }
+        if (PAIRS == 1 && kind == KEEP) {
             // The error is half of the difference to this.
-            if (list == 1) for (int y = 0; y < 4; y++) target[y] = 2.0 * target[y] - unit[y];
+            [[unroll]] for (int y = 0; y < 4; y++) kept[i][y] = 2.0 * target[y] - unit[y];
+            continue;
         }
         uint sum = 0;
         if (kind == TRANSFORMED) {
@@ -116,13 +121,14 @@ void find(uint reference, ivec2 near[3], int step) {
     ivec2 before = ivec2(0); // the middle of the last round
     best = ivec2(0);
     best_cost = 1e30;
+    bool keeps = PAIRS == 1;
     while (true) {
         bool is_done = step >= STEPS;
         if (is_done && other >= 0) break;
         bool is_exact = step >= COARSE_STEPS;
-        int count = is_done ? 1 : 0;
+        int count = is_done || keeps ? 1 : 0;
         if (is_done) candidates[0] = best;
-        else for (int i = 0; i < (is_start ? 4 : 8); i++) {
+        else if (!keeps) for (int i = 0; i < (is_start ? 4 : 8); i++) {
             ivec2 mv = best + DISTANCES[step] * AROUND[i];
             if (is_start) mv = i < 3 ? near[i] : best;
             // Half of those around the last middle are around this one too.
@@ -138,7 +144,12 @@ void find(uint reference, ivec2 near[3], int step) {
             if (is_new) candidates[count++] = mv;
         }
         before = best;
-        evaluate(count, reference, is_done ? SQUARED : is_exact ? TRANSFORMED : SAMPLES);
+        int kind = keeps ? KEEP : is_done ? SQUARED : is_exact ? TRANSFORMED : SAMPLES;
+        evaluate(count, reference, kind);
+        if (keeps) {
+            keeps = false;
+            continue;
+        }
         if (is_done) {
             best_error = float(sums[0]);
             break;
