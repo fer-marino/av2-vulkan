@@ -43,8 +43,6 @@ pub struct Found {
     /// Without the bits for the reference. At least [`UNKNOWN`] if the area was skipped, because it
     /// is not worth it to divide the one around it.
     pub cost: f32,
-    /// The squared error of luma
-    pub error: f32,
 }
 
 impl Found {
@@ -83,8 +81,21 @@ pub(crate) fn pack([row, column]: [i32; 2]) -> i32 {
 pub struct Warp {
     pub reference: i32,
     pub bits: f32,
-    pub moved: [f32; 2],
-    pub model: [f32; 4],
+    moved: i32,
+    model: [i32; 2],
+}
+
+impl Warp {
+    /// The movement of the center in samples, in y and in x
+    pub fn moved(&self) -> [f32; 2] {
+        unpack(self.moved).map(|v| v as f32 / 8.0)
+    }
+
+    /// How the movement in x and in y changes with the distances from the center in x and y
+    pub fn model(&self) -> [f32; 4] {
+        let [[a, b], [c, d]] = self.model.map(unpack);
+        [a, b, c, d].map(|v| v as f32 / 64.0)
+    }
 }
 
 /// Mirrors `Numbers` in shaders/plan.glsl.
@@ -231,6 +242,8 @@ struct Buffers {
     small: Option<Buffer<u16>>,
     numbers: Staged<PlanNumbers>,
     found: Staged<Found>,
+    /// For each of `found`
+    errors: Option<Buffer<f32>>,
     pairs: Staged<Pair>,
     costs: Staged<[f32; KINDS]>,
     intra_costs: Staged<[f32; 2]>,
@@ -289,7 +302,7 @@ impl PlanPass {
             (shader!("plan_tip"), &[1, depth]),
             (shader!("plan_need"), &[KINDS as u32, depth]),
         ];
-        Program::new(context, 12, 28, &shaders)
+        Program::new(context, 13, 28, &shaders)
     }
 
     /// Compiles the shaders for a bit depth, which otherwise the first frame does.
@@ -418,6 +431,9 @@ impl PlanPass {
         let result = MemoryUse::Readback;
         let starts = buffers.starts.reserve(&context, superblocks * references, result)?;
         let found = buffers.found.reserve(&context, count * references, result)?;
+        let count_errors = count * references;
+        let errors =
+            Buffer::reserve(&mut buffers.errors, &context, count_errors, MemoryUse::Device)?.raw;
         let pairs = buffers.pairs.reserve(&context, count, result)?;
         let costs = buffers.costs.reserve(&context, count, result)?;
         let modes = buffers.intra_costs.reserve(&context, count, result)?;
@@ -440,6 +456,7 @@ impl PlanPass {
             modes.device,
             small,
             projected.device,
+            errors,
         ]);
 
         // The areas with the same number of areas around them do not need each other.

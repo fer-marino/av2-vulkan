@@ -497,8 +497,7 @@ fn known(
         }
         for warp in &output.warps[at] {
             if warp.reference >= 0 {
-                let [x, y] = warp.moved;
-                known.warps.insert((area, warp.reference as usize), (warp.model, [y, x]));
+                known.warps.insert((area, warp.reference as usize), (warp.model(), warp.moved()));
             }
         }
         if let Some((references, mvs)) = output.pairs[at].get() {

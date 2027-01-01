@@ -6,7 +6,6 @@
 struct Found {
     int mv;      // row in the low half, column in the high half, in units of 1/8 sample
     float cost;  // without the bits for the reference. At least UNKNOWN if the area was skipped
-    float error; // the squared error of luma
 };
 struct Pair {
     int references; // the first and 16 times the second, or -1
@@ -16,8 +15,8 @@ struct Pair {
 struct Warp {
     int reference; // or -1
     float bits;    // for the vector and the model
-    vec2 moved;    // the movement of the center in samples: x and y
-    vec4 model;    // how the movement in x and in y changes with the distances from it in x and y
+    int moved;     // the movement of the center as a vector
+    int model[2];  // four numbers as in pack_model()
 };
 
 // x, y, width and height in bytes, and the area that this one is a part of. Larger ones first.
@@ -48,6 +47,8 @@ layout(std430, binding = 7) buffer Costs { float costs[]; };
 
 // Two for each superblock and area: for the best reference and the second best one
 layout(std430, binding = 8) buffer Warps { Warp warps[]; };
+// The squared errors of luma for what is in `found`
+layout(std430, binding = 12) buffer Errors { float errors[]; };
 // Of luma and of chroma with the best intra modes, for each superblock and area
 layout(std430, binding = 9) writeonly buffer IntraCosts { vec2 intra_costs[]; };
 
@@ -72,6 +73,15 @@ const float NEW_BITS = 2.1;
 ivec2 unpack_mv(int v) { return ivec2(bitfieldExtract(v, 0, 16), v >> 16); }
 int pack_mv(ivec2 mv) { return (mv.x & 0xffff) | (mv.y << 16); }
 
+// How the movement of a warp in x and in y changes with the distances from its center in x and y.
+// These are multiples of 1 / MODEL_UNITS.
+const float MODEL_UNITS = 64.0;
+int[2] pack_model(vec4 model) {
+    ivec4 units = ivec4(round(model * MODEL_UNITS));
+    return int[2](pack_mv(units.xy), pack_mv(units.zw));
+}
+vec4 unpack_model(int v[2]) { return vec4(unpack_mv(v[0]), unpack_mv(v[1])) / MODEL_UNITS; }
+
 // About how many bits a difference of vectors takes
 float difference_bits(ivec2 d) {
     d = abs(d / mv_step);
@@ -88,8 +98,8 @@ bool is_hopeless(uint superblock, uint area) {
     if (area == 0) return false;
     float least = UNKNOWN;
     for (int i = 0; i < reference_count; i++) {
-        Found around = found[found_at(superblock, areas[area].y, i)];
-        if (around.cost < UNKNOWN) least = min(least, around.error);
+        int around = found_at(superblock, areas[area].y, i);
+        if (found[around].cost < UNKNOWN) least = min(least, errors[around]);
         else return true;
     }
     return weights[0] * least < lambda * divided_bits;

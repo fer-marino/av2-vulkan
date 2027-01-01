@@ -12,7 +12,6 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint BIT_DEPTH = 8;
 
 const int ROUNDS = 3;
-const float UNITS = 64.0; // in 1
 const float MAX_DELTA = 14.0;
 const float NEW_WARP_BITS = 3.5;
 
@@ -168,9 +167,9 @@ float fit(inout Model best, bool has_parent, Model parent) {
     Model last = Model(vec2(1e9), vec4(0.0));
     float difference = 0.0;
     while (true) {
-        vec4 units = clamp(round((m.model - base) * UNITS), -MAX_DELTA, MAX_DELTA);
+        vec4 units = clamp(round((m.model - base) * MODEL_UNITS), -MAX_DELTA, MAX_DELTA);
         if (!is_affine) units.zw = vec2(-units.y, units.x);
-        m.model = base + units / UNITS;
+        m.model = base + units / MODEL_UNITS;
         ivec2 mv = ivec2(round(m.moved.yx * 8.0 / float(mv_step))) * mv_step;
         m.moved = vec2(mv.yx) / 8.0;
         float bits = NEW_WARP_BITS + model_bits(units, is_affine) + vector_bits(near, mv);
@@ -217,9 +216,9 @@ void main() {
         + ivec2(packed & 255, packed >> 8 & 255);
     size = ivec2(packed >> 16 & 255, packed >> 24);
     reference = best_references(superblock, index)[which];
-    Warp result = Warp(reference, 0.0, vec2(0.0), vec4(0.0));
+    Warp result = Warp(reference, 0.0, 0, int[2](0, 0));
     if (reference >= 0) {
-        float error = found[found_at(superblock, index, reference)].error;
+        float error = errors[found_at(superblock, index, reference)];
         if (weights[0] * error < lambda * warp_bits) result.reference = reference = -1;
     }
     if (reference >= 0) {
@@ -232,19 +231,20 @@ void main() {
             uint around = areas[index].y, packed_around = areas[around].x;
             for (uint i = 0; i < 2; i++) {
                 Warp warp = warps[(superblock * area_count + around) * 2 + i];
-                if (warp.reference != reference || warp.model == vec4(0.0)) continue;
+                if (warp.reference != reference || (warp.model[0] | warp.model[1]) == 0) continue;
+                vec2 from = vec2(unpack_mv(warp.moved).yx) / 8.0;
+                vec4 model = unpack_model(warp.model);
                 vec2 middle = vec2(at % 64) + 0.5 * vec2(size)
                     - vec2(packed_around & 255, packed_around >> 8 & 255)
                     - 0.5 * vec2(packed_around >> 16 & 255, packed_around >> 24);
-                parent.moved = warp.moved
-                    + vec2(dot(warp.model.xy, middle), dot(warp.model.zw, middle));
-                parent.model = warp.model;
+                parent.moved = from + vec2(dot(model.xy, middle), dot(model.zw, middle));
+                parent.model = model;
                 has_parent = true;
             }
         }
         result.bits = fit(best, has_parent, parent);
-        result.moved = best.moved;
-        result.model = best.model;
+        result.moved = pack_mv(ivec2(round(best.moved.yx * 8.0)));
+        result.model = pack_model(best.model);
     }
     if (gl_LocalInvocationIndex == 0) warps[(superblock * area_count + index) * 2 + which] = result;
 }

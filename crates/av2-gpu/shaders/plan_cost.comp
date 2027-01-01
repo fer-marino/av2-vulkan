@@ -85,8 +85,8 @@ float choose(uint superblock, uint index, uint kind) {
         if (warp.reference < 0) return -1.0;
         references[0] = warp.reference;
         is_warped = true;
-        moved = warp.moved;
-        model = warp.model;
+        moved = vec2(unpack_mv(warp.moved).yx) / 8.0;
+        model = unpack_model(warp.model);
         return single_bits[warp.reference] + warp.bits;
     }
     int reference = best_references(superblock, index)[kind == BEST ? 0 : 1];

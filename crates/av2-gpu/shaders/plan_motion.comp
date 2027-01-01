@@ -173,7 +173,7 @@ void main() {
     uint out_at = superblock * area_count + index;
     if (PAIRS == 0 && is_hopeless(superblock, index)) {
         if (gl_LocalInvocationIndex == 0) {
-            found[found_at(superblock, index, references[0])] = Found(0, UNKNOWN, 0.0);
+            found[found_at(superblock, index, references[0])] = Found(0, UNKNOWN);
         }
         return;
     }
@@ -187,8 +187,9 @@ void main() {
         Found own = found[found_at(superblock, around, references[0])];
         if (own.cost > most_loss * least) {
             if (gl_LocalInvocationIndex == 0) {
-                found[found_at(superblock, index, references[0])] =
-                    Found(own.mv, NOT_TRIED, NOT_TRIED);
+                int to = found_at(superblock, index, references[0]);
+                found[to] = Found(own.mv, NOT_TRIED);
+                errors[to] = NOT_TRIED;
             }
             return;
         }
@@ -232,7 +233,8 @@ void main() {
         int vectors[2] = {pack_mv(mvs[0]), pack_mv(mvs[1])};
         pairs[out_at] = Pair(references[0] + 16 * references[1], vectors);
     } else {
-        found[found_at(superblock, index, references[0])] =
-            Found(pack_mv(best), best_cost, best_error);
+        int to = found_at(superblock, index, references[0]);
+        found[to] = Found(pack_mv(best), best_cost);
+        errors[to] = best_error;
     }
 }
