@@ -204,7 +204,7 @@ impl SequenceHeader {
             uv_ac_delta_q_enabled: false,
             disable_loopfilters_across_tiles: false,
             enable_cdef: true,
-            enable_gdf: false,
+            enable_gdf: !mono,
             gdf_unit_matches_sb_size: false,
             enable_restoration: false,
             lr_tools_disable: [0; 2],
@@ -822,8 +822,18 @@ impl FrameHeader {
             }
         }
         if seq.enable_gdf {
-            require(self.gdf.is_none() && !single, "GDF")?;
-            w.flag(false);
+            require(!single, "single picture with GDF")?;
+            w.flag(self.gdf.is_some());
+        }
+        if let Some(gdf) = &self.gdf {
+            // Whether blocks have flags is only said where there is more than one.
+            require(!gdf.per_block, "GDF for a part of the frame")?;
+            let size = gdf.block_size;
+            if self.mi_cols * 4 > size || self.mi_rows * 4 > size {
+                w.flag(false);
+            }
+            w.f(2, gdf.pic_qc_idx.into());
+            w.f(2, gdf.pix_scale as u32 - 1);
         }
         if seq.enable_cdef {
             if !single {

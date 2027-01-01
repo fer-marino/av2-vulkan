@@ -1,6 +1,6 @@
 //! Chooses the parameters of the in-loop filters by trying them.
 use crate::{Result, squared_errors, visible};
-use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader};
+use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader, GdfParams};
 use av2_decoder::{Stage, filter};
 use av2_dsp::plane::Plane;
 use av2_gpu::FilterTrials;
@@ -78,16 +78,42 @@ pub fn choose(
     let (luma, chroma) = (best(&errors, 0..1), best(&errors, 1..3));
     strength.y_sec = secondary[luma].y_sec;
     strength.uv_sec = secondary[chroma].uv_sec;
-    let errors = [errors[luma][0], errors[chroma][1], errors[chroma][2]];
+    let mut errors = [errors[luma][0], errors[chroma][1], errors[chroma][2]];
+
+    // The detail filter: the table, then the strength
+    let with_detail = |pic_qc_idx: u8, pix_scale: i32| {
+        let mut header = with_cdef(strength);
+        header.gdf = Some(GdfParams { block_size: 128, per_block: false, pic_qc_idx, pix_scale });
+        header
+    };
+    let mut detailed = None;
+    if frame.sequence.enable_gdf {
+        let mut try_all = |headers: [FrameHeader; 4]| -> Result<usize> {
+            let found = match &mut device {
+                Some(device) => device.errors(frame, None, &headers, Stage::Restoration)?,
+                None => on_host(&deblocked, &headers),
+            };
+            let index = best(&found, 0..1);
+            if found[index][0] < errors[0] {
+                errors[0] = found[index][0];
+                detailed = Some(headers[index].clone());
+            }
+            Ok(index)
+        };
+        let table = try_all([0, 1, 2, 3].map(|table| with_detail(table, 2)))? as u8;
+        try_all([1, 2, 3, 4].map(|scale| with_detail(table, scale)))?;
+    }
+    let chosen = detailed.unwrap_or_else(|| with_cdef(strength));
 
     let filtered = match &mut device {
         Some(device) => {
             let mut filtered = planes.to_vec();
-            device.finish(frame, &with_cdef(strength), &mut filtered, Stage::Cdef)?;
+            device.finish(frame, &chosen, &mut filtered, Stage::Restoration)?;
             filtered
         }
-        None => run(&deblocked, &with_cdef(strength)),
+        None => run(&deblocked, &chosen),
     };
+    header.gdf = chosen.gdf;
     let filtered = <[Plane; 3]>::try_from(filtered).expect("there are three planes");
     header.deblock = [true; 4];
     header.deblock_delta_q = deltas;

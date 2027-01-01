@@ -4,13 +4,15 @@ use super::*;
 /// Tries parameters of the in-loop filters for a frame of an encoder.
 pub struct FilterTrials {
     filters: FilterPass,
-    errors: [Program; 2],
+    errors: [Program; 3],
     /// The frame without filters
     input: Option<Buffer<u16>>,
     /// The picture that the frame should look like
     source: Option<Buffer<u16>>,
     /// What [`FilterInput::side`] is for each header of a submission
     sides: Option<Buffer<i32>>,
+    /// The same for [`FilterInput::frame`]
+    infos: Option<Buffer<FrameInfo>>,
     sums: Option<Buffer<u32>>,
     counts: ListCounts,
     /// Width and height of the part of each plane whose errors count
@@ -27,10 +29,11 @@ impl FilterTrials {
         let program = || Program::new(context, 3, 20, &[(shader!("squared_errors"), &[])]);
         Ok(Self {
             filters: FilterPass::new(context)?,
-            errors: [program()?, program()?],
+            errors: [program()?, program()?, program()?],
             input: None,
             source: None,
             sides: None,
+            infos: None,
             sums: None,
             counts: ListCounts::default(),
             visible: Vec::new(),
@@ -91,8 +94,7 @@ impl FilterTrials {
         let len = per_header * headers.len();
         let sums = Buffer::reserve(&mut self.sums, &context, len, MemoryUse::Readback)?.raw;
         let source = self.source.as_ref().expect("start() comes first").raw;
-        let [a, b, _] = self.filters.raw_samples;
-        for (program, samples) in self.errors.iter().zip([a, b]) {
+        for (program, samples) in self.errors.iter().zip(self.filters.raw_samples) {
             program.set_buffers(&[samples, source, sums]);
         }
 
@@ -177,10 +179,11 @@ impl FilterTrials {
             let layouts = &self.filters.layouts;
             inputs.push(FilterInput::with_lists(&frame, layouts, Some(self.counts)));
         }
-        // The headers only differ in the side information. Deblocking uses its start, which is the
-        // same with and without the parameters of the other filters.
-        let shared = inputs.last().expect("there is a header");
-        self.filters.frame.write(0, &[shared.frame]);
+        // The headers differ in these and in the side information.
+        let infos = inputs.iter().map(|input| input.frame).collect::<Vec<_>>();
+        let frames = Buffer::reserve(&mut self.infos, &context, infos.len(), MemoryUse::Upload)?;
+        frames.write(0, &infos);
+        let (frames, info) = (frames.raw, self.filters.frame.raw);
         let len = inputs.iter().map(|input| input.side.len()).max().unwrap_or(0);
         let sides =
             Buffer::reserve(&mut self.sides, &context, len * inputs.len(), MemoryUse::Upload)?;
@@ -202,6 +205,9 @@ impl FilterTrials {
         let select = |commands: Commands, i: usize, words: usize| {
             let region = vk::BufferCopy::default().src_offset((i * len) as u64 * 4);
             context.copy_regions(commands, sides, side, &[region.size(words as u64 * 4)]);
+            let size = size_of::<FrameInfo>() as u64;
+            let region = vk::BufferCopy::default().src_offset(i as u64 * size).size(size);
+            context.copy_regions(commands, frames, info, &[region]);
         };
         context.run::<0>(None, |commands| {
             if !this.has_units {
