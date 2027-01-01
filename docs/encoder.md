@@ -72,7 +72,8 @@ still run on the CPU.
    the best one around an area are not tried in it. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best, up to two
    divisions, and the kinds of motion within 20% of the best. With `fast`, these are ways within 10%
-   for areas of up to 256 samples, only the best way for others, and kinds within 15%. Of all vectors
+   for areas of up to 256 samples, only the best way for others, and kinds within 15%. In frames that no other frame uses, which are
+   half of all, it is only the best way, and the device skips intra modes where they cost more than motion. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
    are coded to compare them. This takes about 4 to 6% more data in
    groups of 16 pictures. The ways to divide a whole superblock are
