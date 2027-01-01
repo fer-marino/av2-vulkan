@@ -280,14 +280,19 @@ impl<'a> Key<'a> {
     }
 
     /// Tries these. Passes the superblocks to `finish` as soon as they are complete.
-    pub fn superblocks(&self, device: &Passes, finish: &dyn Fn(usize, Known)) -> Result<(), Error> {
+    pub fn superblocks(
+        &self,
+        device: &Passes,
+        fast: bool,
+        finish: &dyn Fn(usize, Known),
+    ) -> Result<(), Error> {
         let schedule = &self.schedule;
         let complete = Cell::new(0);
         let next = |steps: usize, output: &TrialOutput| {
             let new = complete.replace(steps)..steps;
             for (i, end) in schedule.ends.iter().enumerate() {
                 if new.contains(&(end - 1)) {
-                    finish(i, Known::planned(schedule.planned(output, i, self.lambda)));
+                    finish(i, Known::planned(schedule.planned(output, i, (self.lambda, fast))));
                 }
             }
         };

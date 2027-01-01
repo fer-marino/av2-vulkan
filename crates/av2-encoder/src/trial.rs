@@ -10,9 +10,10 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// How many of the ways to divide a square that a device tried are compared exactly, and how much
-/// they may cost compared to the best by its estimate
-const MOST_WAYS: usize = 3;
+/// How many of the ways to divide a square that a device tried are compared exactly, usually and
+/// with the fast setting, which takes a third of the time for 1% more data. And how much they may
+/// cost compared to the best by its estimate
+const MOST_WAYS: [usize; 2] = [3, 1];
 const MOST_LOSS: f32 = 1.05;
 
 /// How an area may be divided
@@ -383,8 +384,14 @@ impl Schedule {
     }
 
     /// What is left to compare of a superblock. `lambda` is what a bit costs.
-    pub fn planned(&self, output: &TrialOutput, superblock: usize, lambda: f32) -> Planned {
-        self.best(output, &self.shapes[superblock], &self.first[superblock], lambda)
+    pub fn planned(
+        &self,
+        output: &TrialOutput,
+        superblock: usize,
+        (lambda, fast): (f32, bool),
+    ) -> Planned {
+        let options = (lambda, MOST_WAYS[usize::from(fast)]);
+        self.best(output, &self.shapes[superblock], &self.first[superblock], options)
     }
 
     fn best(
@@ -392,7 +399,7 @@ impl Schedule {
         output: &TrialOutput,
         shape: &Numbered,
         first: &[usize; 2],
-        lambda: f32,
+        (lambda, most_ways): (f32, usize),
     ) -> Planned {
         match shape {
             Numbered::Block(area, number) => {
@@ -414,8 +421,10 @@ impl Schedule {
                 Planned::Block(*area, luma, chroma.collect())
             }
             Numbered::Parts(size, partition, bits, parts) => {
-                let parts =
-                    parts.iter().map(|part| self.best(output, part, first, lambda)).collect();
+                let parts = parts
+                    .iter()
+                    .map(|part| self.best(output, part, first, (lambda, most_ways)))
+                    .collect();
                 Planned::Parts(*size, *partition, *bits, parts)
             }
             Numbered::Best(area, number, ways) => {
@@ -431,9 +440,10 @@ impl Schedule {
                 costs.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let limit = MOST_LOSS * costs[0].0;
                 costs.retain(|(cost, _)| *cost <= limit);
-                costs.truncate(MOST_WAYS);
-                let mut best =
-                    costs.iter().map(|&(_, i)| self.best(output, &ways[i], first, lambda));
+                costs.truncate(most_ways);
+                let mut best = costs
+                    .iter()
+                    .map(|&(_, i)| self.best(output, &ways[i], first, (lambda, most_ways)));
                 if costs.len() == 1 {
                     return best.next().expect("there is one");
                 }
