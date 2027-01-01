@@ -159,7 +159,8 @@ impl Context {
             .application_name(c"av2-vulkan")
             .api_version(vk::API_VERSION_1_3);
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let supported_instance = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let supported_instance =
+            complete(|| unsafe { entry.enumerate_instance_extension_properties(None) })?;
         let mut extensions: Vec<*const c_char> = instance_extensions
             .iter()
             .copied()
@@ -872,6 +873,19 @@ fn runs_all_workgroups(properties: &vk::PhysicalDeviceProperties) -> bool {
     }
 }
 
+/// Calls `list` again while its result is incomplete. On Windows, even counting the extensions of
+/// instances can fail that way while other threads open Vulkan, and ash does not repeat that.
+fn complete<T>(mut list: impl FnMut() -> ash::prelude::VkResult<T>) -> ash::prelude::VkResult<T> {
+    const ATTEMPTS: usize = 100;
+    for _ in 1..ATTEMPTS {
+        match list() {
+            Err(vk::Result::INCOMPLETE) => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+    list()
+}
+
 /// Prefers discrete over integrated over other devices. `filter` restricts the
 /// choice to devices whose name contains its value; `None` accepts every device.
 fn select_device(
@@ -1290,5 +1304,20 @@ impl<T: Copy> Drop for Buffer<T> {
                 None => self.context.device.free_memory(self.memory, None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_lists_are_read_again() {
+        let mut results = vec![Ok(14), Err(vk::Result::INCOMPLETE), Err(vk::Result::INCOMPLETE)];
+        assert_eq!(complete(|| results.pop().unwrap()), Ok(14));
+        let lost = vk::Result::ERROR_INITIALIZATION_FAILED;
+        let mut results = vec![Ok(14), Err(lost)];
+        assert_eq!(complete(|| results.pop().unwrap()), Err(lost));
+        assert_eq!(complete(|| Err::<(), _>(vk::Result::INCOMPLETE)), Err(vk::Result::INCOMPLETE));
     }
 }
