@@ -13,6 +13,8 @@ pub struct FilterTrials {
     sides: Option<Buffer<i32>>,
     sums: Option<Buffer<u32>>,
     counts: ListCounts,
+    /// Width and height of the part of each plane whose errors count
+    visible: Vec<[usize; 2]>,
     /// Whether shaders made the words of the units of this frame
     has_units: bool,
 }
@@ -31,13 +33,20 @@ impl FilterTrials {
             sides: None,
             sums: None,
             counts: ListCounts::default(),
+            visible: Vec::new(),
             has_units: false,
         })
     }
 
     /// Starts with a frame of up to 10 bits. `planes` are its samples without filters. `source`
-    /// has the same size.
-    pub fn start(&mut self, frame: &CodedFrame, planes: &[Plane], source: &[Plane]) -> Result<()> {
+    /// has the same size. Only errors within `visible` count, which is a width and height of luma.
+    pub fn start(
+        &mut self,
+        frame: &CodedFrame,
+        planes: &[Plane],
+        source: &[Plane],
+        visible: [usize; 2],
+    ) -> Result<()> {
         assert!(frame.sequence.bit_depth <= 10);
         let layouts = PlaneLayout::of(planes);
         assert!(planes.iter().zip(source).all(|(a, b)| (a.width, a.height) == (b.width, b.height)));
@@ -45,6 +54,12 @@ impl FilterTrials {
         let input = FilterInput::new(frame, &layouts);
         self.filters.prepare(frame, &input)?;
         (self.counts, self.has_units) = (input.counts, false);
+        self.visible = (planes.iter())
+            .map(|plane| {
+                let all = [(planes[0].width, plane.width), (planes[0].height, plane.height)];
+                [0, 1].map(|i| (visible[i] * all[i].1).div_ceil(all[i].0).min(all[i].1))
+            })
+            .collect();
         let context = &self.filters.context;
         let count = self.filters.sample_count();
         for (slot, planes) in [(&mut self.input, planes), (&mut self.source, source)] {
@@ -69,8 +84,8 @@ impl FilterTrials {
     ) -> Result<Vec<[u64; 3]>> {
         let layouts = self.filters.layouts.clone();
         let squares =
-            |plane: &PlaneLayout| (plane.width.div_ceil(SQUARE), plane.height.div_ceil(SQUARE));
-        let counts: Vec<_> = layouts.iter().map(|p| squares(p).0 * squares(p).1).collect();
+            |[width, height]: [usize; 2]| (width.div_ceil(SQUARE), height.div_ceil(SQUARE));
+        let counts: Vec<_> = self.visible.iter().map(|&v| squares(v).0 * squares(v).1).collect();
         let per_header: usize = counts.iter().sum();
         let context = self.filters.context.clone();
         let len = per_header * headers.len();
@@ -86,10 +101,11 @@ impl FilterTrials {
             barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
             program.bind(commands, 0);
             let mut at = i * per_header;
-            for (plane, count) in layouts.iter().zip(&counts) {
-                let [width, height, stride, offset] = plane.words();
-                program.push(commands, 0, &[width, height, stride, offset, at as i32]);
-                program.dispatch(commands, squares(plane));
+            for ((plane, &visible), count) in layouts.iter().zip(&this.visible).zip(&counts) {
+                let [width, height] = visible;
+                let words = [width, height, plane.stride, plane.offset, at];
+                program.push(commands, 0, &words.map(|v| v as i32));
+                program.dispatch(commands, squares(visible));
                 at += count;
             }
         };

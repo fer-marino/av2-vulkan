@@ -172,6 +172,18 @@ fn visible(sequence: &SequenceHeader, luma: &Plane) -> [usize; 2] {
     [luma.width - right, luma.height - bottom]
 }
 
+/// The squared errors of each plane where it is shown. `visible` is what is shown of luma.
+fn squared_errors(planes: &[Plane], source: &[Plane; 3], visible: [usize; 2]) -> [u64; 3] {
+    std::array::from_fn(|i| {
+        let [width, height] = visible.map(|v| v.div_ceil(1 << usize::from(i > 0)));
+        let row = |y: usize| {
+            let samples = planes[i].row(y)[..width].iter().zip(&source[i].row(y)[..width]);
+            samples.map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum::<u64>()
+        };
+        (0..height).map(row).sum()
+    })
+}
+
 /// A picture as it is coded
 struct Original {
     planes: [Plane; 3],
@@ -581,7 +593,7 @@ impl Past {
         frame.refs = self.decoder.refs().clone();
         let shown = av2_decoder::reconstruct(&frame, &refs, &mut |_, _| ())?.picture;
         let planes: [Plane; 3] = std::array::from_fn(|i| shown.planes[i].clone());
-        let errors = std::array::from_fn(|i| filters::squared_errors(&planes[i], &task.source[i]));
+        let errors = squared_errors(&planes, task.source, visible(seq, &planes[0]));
         Ok(Some((data, planes, errors)))
     }
 
@@ -716,7 +728,7 @@ impl Past {
         // The interpolation for predictions is close to what a decoder shows.
         let cost = quant.frame_cost(errors, data.len());
         let is_hopeless = tip_planes.get().is_some_and(|tip: &[Plane; 3]| {
-            let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
+            let errors = squared_errors(tip, source, visible(&seq, &source[0]));
             quant.frame_cost(errors, 0) > TIP_LOSS * cost
         });
         if !task.is_reference

@@ -1,5 +1,5 @@
 //! Chooses the parameters of the in-loop filters by trying them.
-use crate::Result;
+use crate::{Result, squared_errors, visible};
 use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader};
 use av2_decoder::{Stage, filter};
 use av2_dsp::plane::Plane;
@@ -21,12 +21,10 @@ pub fn choose(
         frame.header = Arc::new(header.clone());
         filter(&frame, planes.to_vec(), &None, &mut |_, _| ()).planes
     };
+    let visible = visible(&frame.sequence, &source[0]);
     // The squared errors of each plane for each header
     let on_host = |planes: &[Plane], headers: &[FrameHeader]| -> Vec<[u64; 3]> {
-        let errors = |header: &FrameHeader| {
-            let filtered = run(planes, header);
-            std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]))
-        };
+        let errors = |header: &FrameHeader| squared_errors(&run(planes, header), source, visible);
         headers.par_iter().map(errors).collect()
     };
     let best = |errors: &[[u64; 3]], planes: std::ops::Range<usize>| {
@@ -43,7 +41,7 @@ pub fn choose(
     let headers = DEBLOCK_DELTAS.map(|delta| with_deblock([delta; 4]));
     let errors = match &mut device {
         Some(device) => {
-            device.start(frame, planes, source)?;
+            device.start(frame, planes, source, visible)?;
             device.errors(frame, None, &headers, Stage::Deblocking)?
         }
         None => on_host(planes, &headers),
@@ -97,10 +95,4 @@ pub fn choose(
     header.cdef =
         has_cdef.then(|| CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });
     Ok((header, filtered, errors))
-}
-
-pub fn squared_errors(a: &Plane, b: &Plane) -> u64 {
-    let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(b.height);
-    let square = |(a, b): (&u16, &u16)| u64::from(a.abs_diff(*b)).pow(2);
-    rows.map(|(a, b_row)| a.iter().zip(&b_row[..b.width]).map(square).sum::<u64>()).sum()
 }
