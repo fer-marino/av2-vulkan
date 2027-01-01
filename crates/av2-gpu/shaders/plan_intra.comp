@@ -124,10 +124,16 @@ void main() {
         [[dont_unroll]] for (int k = part < 3 ? -1 : 0; k < count; k++) {
             bool is_rough = k < 0;
             int modes = is_rough ? MODES : 1;
+            // A part of the samples of large areas is enough to compare modes.
+            int all = units.x * units.y, skip = !is_rough || all < 32 ? 1 : all < 128 ? 2 : 4;
             own_energy = 0.0;
-            for (int i = int(id); i < units.x * units.y * modes; i += 64) {
-                int mode = is_rough ? i % modes : chosen[k], c = i / modes;
-                ivec2 offset = 4 * ivec2(c % units.x, c / units.x);
+            for (int i = int(id); i < all / skip * modes; i += 64) {
+                int mode = is_rough ? i % modes : chosen[k], c = i / modes * skip;
+                ivec2 offset = ivec2(c % units.x, c / units.x);
+                // They are at other places in each row.
+                int shift = skip == 4 ? offset.y * 2 + offset.y / 2 : offset.y;
+                if (skip > 1) offset.x = (offset.x + shift % skip) % units.x;
+                offset *= 4;
                 vec2 slope = SLOPES[mode];
                 [[unroll]] for (int y = 0; y < 4; y++) {
                     vec4 row;
