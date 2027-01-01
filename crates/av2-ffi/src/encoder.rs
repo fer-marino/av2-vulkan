@@ -19,7 +19,8 @@ pub struct Av2EncoderSettings {
     pub height: c_int,
     /// Quantizer index in `1..=255` (default `120`). More is worse and smaller.
     pub qp: c_int,
-    /// Keyframe interval in frames (default `30`), or `0` for only one at the start.
+    /// Most frames from one keyframe to the next (default `30`), or `0` for only one at the start.
+    /// If more than 8, there is also one where a scene begins.
     pub keyint: c_int,
     /// 0: CPU. 1 (default): GPU if available, else CPU. 2: GPU only.
     pub use_gpu: c_int,

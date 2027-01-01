@@ -5,7 +5,9 @@
     cargo run --release --bin av2enc -- in.y4m out.obu <q> [frames] [key frame interval] [group] [fast]
 
 `q` is base_q_idx of the inter frames: 1 to 255, or 303 with 10 bits. 24 more double the
-distance between levels. Without an interval, only the first frame is a key frame.
+distance between levels. Without an interval, only the first frame is a key frame. With one of more than 8, a key frame also
+comes where `cuts.rs` finds a new scene, which ends the group before. At the same quality, a small clip
+of 25 pictures with a cut took roughly 2 to 5% less data with it.
 `group` is the number of pictures that are coded together, 1 to 16. With 1 there is no delay;
 more take less data. With `fast`, the GPU alone decides how pictures are divided into blocks:
 about 60% less work for the CPU, and 4% more data. The library has the same as `Encoder` in `crates/av2-encoder`.

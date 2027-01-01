@@ -129,8 +129,9 @@ typedef struct Av2EncoderSettings {
     int width;                  /* visible luma width (must be positive) */
     int height;                 /* visible luma height (must be positive) */
     int qp;                     /* quantizer index in [1, 255] (default 120) */
-    int keyint;                 /* keyframe interval in frames (default 30),
-                                   or 0 for only one at the start */
+    int keyint;                 /* most frames from one keyframe to the next (default 30), or 0 for
+                                   only one at the start. If more than 8, there is also one where a
+                                   scene begins. */
     int use_gpu;                /* 0: CPU. 1 (default): GPU if available, else CPU. 2: GPU only. */
     const char *gpu_name;       /* optional Vulkan device name substring, or NULL */
     int group;                  /* how many pictures are coded together, [1, 16] (default 1). More
