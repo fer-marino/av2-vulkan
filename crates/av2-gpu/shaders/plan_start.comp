@@ -42,10 +42,11 @@ void make_smaller() {
     small[first * stride / 2 * small_rows() + word] = average(p, at) | average(p, at + ivec2(4, 0)) << 16;
 }
 
-// The sum of the absolute differences of blocks. All sizes are in words, but the rows.
+// The sum of the absolute differences in every second row of blocks. All sizes are in words, but the
+// rows.
 uint near_difference(int source, int reference, ivec2 strides) {
     uint sum = 0;
-    for (int y = 0; y < 64; y++) {
+    for (int y = 0; y < 64; y += 2) {
         for (int x = 0; x < 32; x += 4) {
             ivec4 i = ivec4(0, 1, 2, 3) + source + x, j = ivec4(0, 1, 2, 3) + reference + x;
             uvec4 a = uvec4(samples[i.x], samples[i.y], samples[i.z], samples[i.w]);
@@ -54,8 +55,8 @@ uint near_difference(int source, int reference, ivec2 strides) {
                 + uvec4(abs(ivec4(a >> 16) - ivec4(b >> 16)));
             sum += d.x + d.y + d.z + d.w;
         }
-        source += strides.x;
-        reference += strides.y;
+        source += 2 * strides.x;
+        reference += 2 * strides.y;
     }
     return sum;
 }
