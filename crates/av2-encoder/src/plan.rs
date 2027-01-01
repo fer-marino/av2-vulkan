@@ -518,7 +518,7 @@ fn known(
             let most = least(&kinds) * (1.0 + kind_margin);
             known.kinds.insert(area(i), kinds.map(|cost| cost <= most));
         }
-        if intra_cost(intra[i], lambda) > least(&kinds) * (1.0 + INTRA_MARGIN) {
+        if intra_cost(intra[i], lambda) > least(&kinds) * (1.0 + knob("K_I", INTRA_MARGIN)) {
             known.never_intra.insert(area(i));
         }
     }
@@ -582,4 +582,12 @@ fn divide(
         }
     }
     is_reached
+}
+
+/// For measurements
+pub fn knob(name: &'static str, usual: f32) -> f32 {
+    static K: std::sync::OnceLock<[f32; 2]> = std::sync::OnceLock::new();
+    let k = K.get_or_init(|| ["K_I", "K_T"].map(|name| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(-1.0)));
+    let v = k[usize::from(name == "K_T")];
+    if v < 0.0 { usual } else { v }
 }
