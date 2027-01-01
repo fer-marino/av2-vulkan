@@ -636,7 +636,7 @@ impl Past {
                 (Some(device), Some(inter), _) => {
                     plan::superblocks(device, inter, source, bit_depth, &quant, options, finish)
                 }
-                (Some(device), None, Some(key)) => key.superblocks(device, finish),
+                (Some(device), None, Some(key)) => key.superblocks(device, task.fast, finish),
                 _ => {
                     let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
                     (0..count).for_each(|i| finish(i, analysis::Known::default()));
