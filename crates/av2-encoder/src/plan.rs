@@ -106,6 +106,15 @@ fn list() -> Vec<PlanArea> {
     list.map(area).collect()
 }
 
+/// The signs of two distances, doubled for the greater one
+fn flow_directions(distances: [i32; 2]) -> [i32; 2] {
+    let [a, b] = distances.map(i32::abs);
+    if a == 0 || b == 0 {
+        return [0; 2];
+    }
+    [distances[0].signum() * (1 + i32::from(a > b)), distances[1].signum() * (1 + i32::from(b > a))]
+}
+
 /// A vector for each block of 16x16 samples in each reference. They are multiples of `step`, and a
 /// bit is worth `lambda` absolute differences.
 pub fn vectors(
@@ -443,6 +452,7 @@ pub fn superblocks(
     let tip = inter.has_tip.then(|| TipInput {
         references: inter.closest,
         vectors: inter.tip_vectors((source[0].width, source[0].height)),
+        directions: inter.flow.map_or([0; 2], flow_directions),
     });
     let mut numbers = quant.numbers();
     for i in 0..count {

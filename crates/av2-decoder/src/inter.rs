@@ -618,7 +618,7 @@ impl<'a> InterPredictor<'a> {
             unit.deltas.fill((i / 4, j / 4), (r.h / 4, r.w / 4), [[0; 2]; 2]);
             let predictions = self.bilinear(r, unit.refs, mvs, area.as_ref());
             let [first, second] = &predictions;
-            let threshold = if self.is_tip_output() { 15 } else { 6 };
+            let threshold = if self.is_tip_output() { 15 } else { TIP_FLOW_THRESHOLD };
             if from_tip && inter::sad(first, second, r.w, false, self.bit_depth) < threshold {
                 let mvs = Vectors::Eighths(mvs);
                 return self.predict_subblock(planes, unit, r, mvs, area.as_ref());
@@ -906,6 +906,42 @@ impl<'a> InterPredictor<'a> {
         }
     }
 }
+
+/// The references of interpolated (TIP) blocks and how much later than these the frame is shown, if
+/// optical flow refines such blocks. The sequence must allow to refine them.
+pub fn tip_flow_references(header: &InterHeader) -> Option<([usize; 2], [i32; 2])> {
+    let closest = header.closest.map(|reference| reference.map_or(NONE, |i| i as i8));
+    let refines = header.opfl_refine != OpflRefine::None && allows_optflow(header, closest);
+    let closest = closest.map(|reference| reference as usize);
+    refines.then(|| (closest, closest.map(|reference| header.frame_distance[reference])))
+}
+
+/// How optical flow changes the two vectors of a part of 8x8 luma samples in an interpolated (TIP)
+/// block that has no search, in units of 1/16 sample. `planes` are the luma planes of the references,
+/// and `distances` how much later than these the frame is shown.
+pub fn tip_flow(
+    planes: [&Plane; 2],
+    distances: [i32; 2],
+    bit_depth: u32,
+    at: (usize, usize),
+    mvs: Mvs,
+) -> FlowDelta {
+    let size = (TIP_FLOW_PART, TIP_FLOW_PART);
+    let [first, second] = [0, 1].map(|list| {
+        let position = Position::new(at, inter::displacement(mvs[list], (0, 0)), [UNSCALED; 2]);
+        let (bounds, filter) = (Bounds::of(planes[list]), interp_filter::BILINEAR);
+        inter::translate(planes[list], &bounds, &position, size, filter, Precision::Single)
+    });
+    if inter::sad(&first, &second, size.0, false, bit_depth) < TIP_FLOW_THRESHOLD {
+        return [[0; 2]; 2];
+    }
+    inter::optical_flow([&first, &second], size, size.0, distances, bit_depth)[0]
+}
+
+/// The width and height of the parts of TIP blocks with optical flow
+const TIP_FLOW_PART: usize = 8;
+/// The least difference of both predictions of such a part for optical flow
+const TIP_FLOW_THRESHOLD: i32 = 6;
 
 /// AvailU and AvailL of a block: whether its neighbors are in the same tile.
 fn available(h: &FrameHeader, row: usize, col: usize) -> (bool, bool) {

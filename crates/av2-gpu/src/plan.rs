@@ -172,6 +172,9 @@ pub struct TipInput {
     pub references: [usize; 2],
     /// The movement to both for each block of 8x8 luma samples, in units of 1/8 sample
     pub vectors: Vec<[[i32; 2]; 2]>,
+    /// For the refinement by optical flow: the signs of the distances from both references, which
+    /// are doubled for the farther one. Without it, these are 0.
+    pub directions: [i32; 2],
 }
 
 /// The results for each superblock of a part and area
@@ -263,7 +266,7 @@ pub struct PlanPass {
 
 impl PlanPass {
     fn program(context: &Arc<Context>, depth: u32) -> Result<Program> {
-        let shaders: [(_, &[u32]); 11] = [
+        let shaders: [(_, &[u32]); 12] = [
             (shader!("plan_motion"), &[0, depth]),
             (shader!("plan_motion"), &[1, depth]),
             (shader!("plan_warp"), &[depth]),
@@ -275,6 +278,7 @@ impl PlanPass {
             (shader!("plan_tip"), &[0, depth]),
             (shader!("plan_tip"), &[1, depth]),
             (shader!("plan_need"), &[KINDS as u32, depth]),
+            (shader!("plan_flow"), &[depth]),
         ];
         Program::new(context, 13, 28, &shaders)
     }
@@ -363,8 +367,9 @@ impl PlanPass {
         let modes = buffers.intra_costs.reserve(&context, count, result)?;
         let warps = buffers.warps.reserve(&context, count, result)?;
         let projected = input.tip.iter().flat_map(|tip| &tip.vectors).map(|mvs| mvs.map(pack));
-        // Buffers are never empty.
-        let projected: Vec<[i32; 2]> = projected.chain([[0; 2]]).collect();
+        // Buffers are never empty. Optical flow fills the second half.
+        let mut projected: Vec<[i32; 2]> = projected.collect();
+        projected.resize(2 * projected.len().max(1), [0; 2]);
         let projected = buffers.projected.upload(&context, &projected)?;
         let tip_host = Buffer::reserve(&mut buffers.tip, &context, len_tip, result)?;
         program.set_buffers(&[
@@ -423,10 +428,17 @@ impl PlanPass {
                 program.push(commands, 0, &push);
                 if let Some(tip) = input.tip.filter(|_| i == 0) {
                     let [a, b] = tip.references;
+                    let directions = tip.directions.map(|direction| (direction + 2) as usize);
+                    let packed = a << 4 | b << 8 | directions[0] << 12 | directions[1] << 16;
+                    let (width, height) = (source.width, source.height);
+                    program.bind(commands, 11);
+                    program.push(commands, 0, &[packed as i32]);
+                    program.dispatch(commands, (width / 8, height / 8));
+                    wait();
                     for step in 0..2 {
                         program.bind(commands, 8 + step);
                         for (plane, size) in input.pictures[0].iter().enumerate() {
-                            program.push(commands, 0, &[(plane | a << 4 | b << 8) as i32]);
+                            program.push(commands, 0, &[(plane | packed) as i32]);
                             let (width, height) = (size.width, size.height);
                             let size = match step {
                                 0 => (width / 4, height / 4),

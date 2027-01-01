@@ -11,7 +11,7 @@ use av2_bitstream::{
     BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
     WarpChoice, WarpParams, interp_filter, likely_y_modes,
 };
-use av2_decoder::warp_limits;
+use av2_decoder::{tip_flow, warp_limits};
 use av2_dsp::cfl::{self, Alpha, MultiSource};
 use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
@@ -573,6 +573,8 @@ pub struct Inter<'a> {
     pub closest: [usize; 2],
     /// Whether blocks can use it
     pub has_tip: bool,
+    /// How much later than both the picture is shown, if optical flow refines the interpolation
+    pub flow: Option<[i32; 2]>,
     /// The search in the interpolation of the whole frame, once there is one
     pub tip: OnceLock<Search<'a>>,
     /// The interpolation itself, once all planes are known
@@ -617,13 +619,22 @@ impl Inter<'_> {
             for x in (0..size.0).step_by(part) {
                 let at = (at.0 + x, at.1 + y);
                 let mvs = self.candidates.tip_mvs((at.1 << ss >> 2, at.0 << ss >> 2), mv);
+                let change = self.flow.map_or([[0; 2]; 2], |distances| {
+                    let planes = self.closest.map(|source| &self.sources[source].planes[0]);
+                    let at = (at.0 << ss, at.1 << ss);
+                    tip_flow(planes, distances, bit_depth, at, mvs)
+                });
                 let lists = [0, 1].map(|list| {
                     let plane = &self.sources[self.closest[list]].planes[plane];
-                    let moved = inter::displacement(mvs[list], (ss as u32, ss as u32));
+                    let (ss, size) = ((ss as u32, ss as u32), (part, part));
+                    // Only the samples that the vectors without optical flow need are read.
+                    let moved = inter::displacement(mvs[list], ss);
                     let position = Position::new(at, moved, [UNSCALED; 2]);
-                    let (bounds, filter) = (Bounds::of(plane), interp_filter::SHARP);
-                    let precision = Precision::Compound;
-                    let size = (part, part);
+                    let bounds = Bounds::of(plane).around(&position, size);
+                    let refined = [0, 1].map(|c| 2 * mvs[list][c] + change[list][c]);
+                    let moved = inter::displacement_16th(refined, ss);
+                    let position = Position::new(at, moved, [UNSCALED; 2]);
+                    let (filter, precision) = (interp_filter::SHARP, Precision::Compound);
                     let samples =
                         inter::translate(plane, &bounds, &position, size, filter, precision);
                     (samples, inside(plane, &position, size))

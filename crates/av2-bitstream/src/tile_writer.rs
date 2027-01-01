@@ -9,8 +9,8 @@ use crate::tile_data::{
     TileContext, allowed_parts, intra_y_mode, max_level, parse_tile,
 };
 use crate::{
-    Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader, TipFrameMode,
-    ref_frame,
+    Cdfs, FrameHeader, InterHeader, OpflRefine, ParsedFrame, RefSlots, Result, SequenceHeader,
+    TipFrameMode, allows_optflow, ref_frame,
 };
 use av2_dsp::intra::mode;
 use av2_dsp::scan::{TxClass, scan};
@@ -241,6 +241,10 @@ impl TileSymbols {
                 [true, true] => NEW_NEWMV,
             };
             self.push(usize::from(mode - NEAR_NEARMV));
+            if header.opfl_refine == OpflRefine::Switchable && allows_optflow(header, refs) {
+                // No optical flow
+                self.push(0);
+            }
             lists += usize::from(!is_new[0]);
         } else {
             if header.allow_warpmv_mode {

@@ -34,7 +34,7 @@ use av2_bitstream::{
     ObuIter, ObuType, OpflRefine, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter,
     motion_mode, write_obu, write_tiles,
 };
-use av2_decoder::{Decoder, Frame, StoredSlot};
+use av2_decoder::{Decoder, Frame, StoredSlot, tip_flow_references};
 use av2_dsp::plane::Plane;
 use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, Stored, TrialPass};
 use motion::{Reference, Search};
@@ -566,6 +566,7 @@ impl Past {
         {
             inter.tip.mode = TipFrameMode::AsReference;
             inter.tip.allow_hole_fill = seq.enable_tip_hole_fill;
+            inter.opfl_refine = OpflRefine::Switchable;
             return parsed(&header.write_inter_frame(seq)?);
         }
         Ok(header)
@@ -651,6 +652,7 @@ impl Past {
                     candidates,
                     closest,
                     has_tip,
+                    flow: tip_flow_references(inter).map(|(_, distances)| distances),
                     tip: OnceLock::new(),
                     tip_planes: &tip_planes,
                     step,

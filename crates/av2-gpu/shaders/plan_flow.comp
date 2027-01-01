@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// How optical flow changes the movement to both references for each 8x8 luma samples of an
+// interpolated picture, sections 7.13.3.8 to 7.13.3.12. There is a workgroup for each.
+#include "atomics.glsl"
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BIT_DEPTH = 8;
+
+// The movement for each block, then how it changes in units of 1/16 sample
+layout(std430, binding = 11) buffer Projected { ivec2 projected[]; };
+
+int round2(int v, int shift) { return (v + (1 << shift >> 1)) >> shift; }
+int round2Signed(int v, int shift) { return v < 0 ? -round2(-v, shift) : round2(v, shift); }
+#include "flow.glsl"
+
+const int THRESHOLD = 6; // the least difference of both predictions
+
+shared int blended[64];
+shared int difference;
+shared int sums[5];
+
+int sample_at(PlaneLayout p, ivec2 at) {
+    at = clamp(at, ivec2(0), ivec2(p.width, p.height) - 1);
+    uint i = p.offset + at.y * p.stride + at.x;
+    return int(samples[i >> 1] >> 16 * (i & 1) & 0xffff);
+}
+
+// `position` is in units of 1/16 sample.
+int bilinear(PlaneLayout p, ivec2 position) {
+    ivec2 at = position >> 4, f = position & 15;
+    int above = (16 - f.x) * sample_at(p, at) + f.x * sample_at(p, at + ivec2(1, 0));
+    int below = (16 - f.x) * sample_at(p, at + ivec2(0, 1)) + f.x * sample_at(p, at + ivec2(1, 1));
+    return ((16 - f.y) * above + f.y * below + 128) >> 8;
+}
+
+// The derivative at the position `k` of 8 with a distance of `along` in blended[]
+int gradient(int i, int along, int k) {
+    int near = blended[i + along * (min(k + 1, 7) - k)] - blended[i + along * (max(k - 1, 0) - k)];
+    int far = blended[i + along * (min(k + 2, 7) - k)] - blended[i + along * (max(k - 2, 0) - k)];
+    int v = 42 * near - 5 * far;
+    return round2Signed(k == 0 || k == 7 ? 2 * v : v, 7);
+}
+
+// `first` has the references from bit 4 and 8 on, and their directions from bit 12 and 16 on.
+void main() {
+    PlaneLayout source = layouts[0];
+    ivec2 blocks = ivec2(source.width, source.height) >> 3, block = ivec2(gl_WorkGroupID.xy);
+    int index = block.y * blocks.x + block.x, to = blocks.x * blocks.y + index;
+    int id = int(gl_LocalInvocationID.x);
+    if (id == 0) {
+        projected[to] = ivec2(0);
+        difference = 0;
+    }
+    if (id < 5) sums[id] = 0;
+    barrier();
+    ivec2 directions = (ivec2(first >> 12, first >> 16) & 15) - 2;
+    if (directions.x == 0) return;
+
+    ivec2 at = ivec2(id & 7, id >> 3), position = 16 * (8 * block + at);
+    ivec2 mvs = projected[index];
+    int a = bilinear(layouts[3 * (1 + (first >> 4 & 15))], position + 2 * unpack_mv(mvs.x).yx);
+    int b = bilinear(layouts[3 * (1 + (first >> 8 & 15))], position + 2 * unpack_mv(mvs.y).yx);
+    int more = int(BIT_DEPTH) - 8;
+    blended[id] = round2Signed(directions.x * a - directions.y * b, more);
+    ADD(difference, abs(a - b));
+    barrier();
+    if (difference >> more < THRESHOLD) return;
+    int u = gradient(id, 1, at.x), v = gradient(id, 8, at.y), w = round2Signed(a - b, more);
+    ADD(sums[0], u * u + 1);
+    ADD(sums[1], v * v + 1);
+    ADD(sums[2], u * v);
+    ADD(sums[3], u * w);
+    ADD(sums[4], v * w);
+    barrier();
+    if (id > 0) return;
+    ivec2 flow = solveFlow(sums[0], sums[1], sums[2], sums[3], sums[4]).yx;
+    projected[to] = ivec2(pack_mv(clamp(-flow * directions.x, -16, 16)),
+        pack_mv(clamp(-flow * directions.y, -16, 16)));
+}

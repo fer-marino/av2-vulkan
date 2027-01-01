@@ -118,16 +118,36 @@ const float DIVISOR = 128.0;
 const float MORE = 16.0;
 #else
 const float DIVISOR = 2048.0;
-const float MORE = 1.0;
+#endif
+
+#ifdef INTERPOLATES
+// The least and the greatest position that is read, x and y
+ivec4 limits;
+
+float limited_sample(uint row, int x) {
+    uint at = row + clamp(x, limits.x, limits.z);
+    return float(samples[at >> 1] >> 16 * (at & 1) & 0xffff);
+}
 #endif
 
 // Predicts a unit. `position` is in units of 1/16 sample.
 void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
+#ifndef INTERPOLATES
     // Keep what is read in the border.
     ivec2 at = clamp(position >> 4, ivec2(16 - BORDER), ivec2(p.width, p.height) + BORDER - 24);
+#else
+    ivec2 at = position >> 4;
+#endif
     ivec2 phase = position & 15;
     if (phase == ivec2(0)) {
-        [[unroll]] for (int y = 0; y < 4; y++) unit[y] = MORE * samples_at(p, at + ivec2(0, y));
+        [[unroll]] for (int y = 0; y < 4; y++) {
+#ifdef INTERPOLATES
+            uint row = p.offset + clamp(at.y + y, limits.y, limits.w) * p.stride;
+            [[unroll]] for (int x = 0; x < 4; x++) unit[y][x] = MORE * limited_sample(row, at.x + x);
+#else
+            unit[y] = samples_at(p, at + ivec2(0, y));
+#endif
+        }
         return;
     }
 #ifndef INTERPOLATES
@@ -162,16 +182,13 @@ void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
     vec4 a = TAPS[index], b = TAPS[index + 1];
     vec4 rows[11];
     [[unroll]] for (int y = 0; y < 11; y++) {
-        uint first_sample = p.offset + (at.y + y - 3) * p.stride + at.x - 3, word = first_sample >> 1;
-        uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
-        uvec2 w = uvec2(samples[word + 4], samples[word + 5]);
-        if ((first_sample & 1) == 1) {
-            v = v >> 16 | uvec4(v.yzw, w.x) << 16;
-            w = w >> 16 | uvec2(w.y, 0) << 16;
+        uint row = p.offset + clamp(at.y + y - 3, limits.y, limits.w) * p.stride;
+        vec4 s, t, u;
+        [[unroll]] for (int x = 0; x < 4; x++) {
+            s[x] = limited_sample(row, at.x - 3 + x);
+            t[x] = limited_sample(row, at.x + 1 + x);
+            u[x] = limited_sample(row, at.x + 5 + x);
         }
-        vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
-        vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
-        vec4 u = vec4(w.x & 0xffff, w.x >> 16, w.y & 0xffff, 0);
         rows[y] = floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy)
             + a.w * vec4(s.w, t.xyz) + b.x * t + b.y * vec4(t.yzw, u.x)
             + b.z * vec4(t.zw, u.xy) + b.w * vec4(t.w, u.xyz) + 4.0) / 8.0);
