@@ -15,6 +15,7 @@
 
 mod analysis;
 mod coder;
+mod cuts;
 mod denoise;
 mod filters;
 mod importance;
@@ -117,7 +118,8 @@ pub struct Settings {
     /// base_q_idx of inter frames: 1 to 255, or 303 with 10 bits. More is worse, and 24 more
     /// double the distance between levels.
     pub q_index: i32,
-    /// Every how many pictures a key frame comes, or 0 for only one at the start
+    /// After how many pictures a key frame comes at the latest, or 0 for only one at the start. With
+    /// more than 8, it comes earlier where a scene begins.
     pub key_interval: u32,
     /// How many pictures are coded together, 1 to [`MAX_GROUP`]. With more than one, the last of
     /// them comes first, and those between refer to pictures on both sides. This takes less data,
@@ -146,6 +148,9 @@ const REFERENCES: usize = 5;
 
 /// Up to this quantizer index with 8 bits, vectors have 1/8 sample, and 1/4 above it.
 const MAX_PRECISE_Q: i32 = 130;
+
+/// How many pictures there are at least from a key frame to one for a new scene
+const LEAST_SCENE: u32 = 8;
 
 /// mv_precision of vectors with 1/4 sample. One more is for 1/8.
 const QUARTER_SAMPLE: u8 = 5;
@@ -312,8 +317,11 @@ struct Change {
 /// Encodes pictures of the same size.
 pub struct Encoder {
     settings: Settings,
+    bit_depth: u8,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
+    /// The last picture, if key frames depend on it
+    last: Option<cuts::Thumbnail>,
     /// The last pictures, which are not coded yet
     waiting: Vec<Arc<Original>>,
     /// The key frame before them, if it waits too
@@ -388,7 +396,9 @@ impl Encoder {
         sequence.monotonic_output_order = settings.group == 1;
         Ok(Self {
             settings,
+            bit_depth,
             position: 0,
+            last: None,
             waiting: Vec::new(),
             key: None,
             before: None,
@@ -431,7 +441,13 @@ impl Encoder {
     pub fn push(&mut self, picture: &Picture) -> Result<Vec<Encoded>> {
         let source = Arc::new(Original::from(picture.padded()));
         let interval = self.settings.key_interval;
-        if self.position > 0 && (interval == 0 || self.position < interval) {
+        let is_cut = interval > LEAST_SCENE && {
+            let next = cuts::Thumbnail::new(&source[0], self.bit_depth);
+            let last = self.last.replace(next);
+            let is_cut = last.zip(self.last.as_ref()).is_some_and(|(a, b)| a.is_before_cut(b));
+            is_cut && self.position >= LEAST_SCENE
+        };
+        if self.position > 0 && !is_cut && (interval == 0 || self.position < interval) {
             self.waiting.push(source);
             self.position += 1;
             if self.waiting.len() < self.settings.group {

@@ -123,6 +123,30 @@ fn groups_of_all_sizes() {
     }
 }
 
+/// A new scene begins with a key frame, also inside a group.
+#[test]
+fn key_frames_at_cuts() {
+    let size = (64, 64);
+    let scenes = [picture(104, 84, 8), {
+        let mut other = picture(104, 84, 8);
+        other.planes[0].data.iter_mut().for_each(|v| *v = 255 - *v / 8);
+        other
+    }];
+    for (key_interval, expected) in [(100, vec![0, 10]), (0, vec![0])] {
+        let settings = Settings { q_index: 150, key_interval, group: 4, fast: true };
+        let mut encoder = Encoder::new(size, 8, settings).unwrap();
+        let mut encoded = Vec::new();
+        for i in 0..13 {
+            let scene = &scenes[usize::from(i >= 10)];
+            encoded.extend(encoder.push(&moved(scene, size, i % 10)).unwrap());
+        }
+        encoded.extend(encoder.finish().unwrap());
+        assert_eq!(encoded.len(), 13);
+        let keys = (0..13).filter(|&i| encoded[i].is_key).collect::<Vec<_>>();
+        assert_eq!(keys, expected);
+    }
+}
+
 #[test]
 fn groups_of_pictures_with_a_device() {
     let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
