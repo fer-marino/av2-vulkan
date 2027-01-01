@@ -77,6 +77,27 @@ const int GROUP = 64;
 shared uint best_costs[GROUP];
 shared int best_places[GROUP];
 
+const int NEAR_RADIUS = 16, WIDE_RADIUS = 48;
+const int NEAR_STEPS = 2 * NEAR_RADIUS + 1, WIDE_STEPS = WIDE_RADIUS + 1;
+// How far blocks can be outside a small picture. A CPU has this border too.
+const int OUTSIDE = 20;
+
+// The vector of a candidate: all in the near part of the small picture, then every second one in a
+// wider part
+ivec2 far_mv(int i) {
+    if (i < NEAR_STEPS * NEAR_STEPS) return ivec2(i % NEAR_STEPS, i / NEAR_STEPS) - NEAR_RADIUS;
+    i -= NEAR_STEPS * NEAR_STEPS;
+    return 2 * ivec2(i % WIDE_STEPS, i / WIDE_STEPS) - WIDE_RADIUS;
+}
+
+// Whether a candidate from the wider part is in the picture and was not tried before
+bool is_new(int i, ivec2 mv, ivec2 at) {
+    if (i < NEAR_STEPS * NEAR_STEPS) return true;
+    ivec2 size = ivec2(layouts[0].width, layouts[0].height) / 4;
+    return any(greaterThan(abs(mv), ivec2(NEAR_RADIUS))) && all(greaterThanEqual(at + mv, ivec2(-OUTSIDE)))
+        && all(lessThanEqual(at + mv + 16, size + OUTSIDE));
+}
+
 void main() {
     if (STEP == SMALLER) {
         make_smaller();
@@ -85,9 +106,9 @@ void main() {
     int superblock = int(gl_WorkGroupID.y), reference = int(gl_WorkGroupID.x);
     ivec2 at = ivec2(superblock % columns, superblock / columns);
     PlaneLayout p = layouts[0], q = layouts[3 * (reference + 1)];
-    // Vectors from -16 to 16 samples
-    int distance = STEP == NEAR ? 2 : 1;
-    int steps = 32 / distance + 1;
+    // Near vectors are from -16 to 16 samples.
+    const int steps = 17;
+    int count = STEP == NEAR ? steps * steps : NEAR_STEPS * NEAR_STEPS + WIDE_STEPS * WIDE_STEPS;
     int stride = small_stride();
     int small_first = (16 * at.y + SMALL_BORDER) * stride + 16 * at.x + SMALL_BORDER;
     int near_source = int(p.offset + 64 * at.y * p.stride + 64 * at.x) / 2;
@@ -96,8 +117,9 @@ void main() {
     uint id = gl_LocalInvocationID.x;
     uint least = 0xffffffffu;
     int best = 0;
-    for (int i = int(id); i < steps * steps; i += GROUP) {
-        ivec2 mv = distance * ivec2(i % steps, i / steps) - 16;
+    for (int i = int(id); i < count; i += GROUP) {
+        ivec2 mv = STEP == NEAR ? 2 * ivec2(i % steps, i / steps) - 16 : far_mv(i);
+        if (STEP == FAR && !is_new(i, mv, 16 * at)) continue;
         uint cost;
         if (STEP == NEAR) {
             int reference_at = near_first + mv.y * int(q.stride / 2) + mv.x / 2;
@@ -125,7 +147,7 @@ void main() {
             best = best_places[i];
         }
     }
-    ivec2 mv = distance * ivec2(best / steps, best % steps) - 16;
+    ivec2 mv = STEP == NEAR ? 2 * ivec2(best % steps, best / steps) - 16 : far_mv(best);
     int to = (superblock * reference_count + reference) * 2 + int(STEP - NEAR);
-    starts[to] = pack_mv(STEP == NEAR ? 8 * mv : 32 * mv);
+    starts[to] = pack_mv(STEP == NEAR ? 8 * mv.yx : 32 * mv.yx);
 }

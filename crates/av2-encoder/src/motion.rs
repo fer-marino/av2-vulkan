@@ -113,6 +113,8 @@ const BORDER: usize = 80;
 /// are moved
 const COARSE_BLOCK: usize = SUPERBLOCK / 4;
 const COARSE_RADIUS: i32 = 16;
+/// The same for every second position
+const WIDE_RADIUS: i32 = 48;
 
 /// Samples with a border of copies
 struct Extended {
@@ -647,17 +649,31 @@ fn far(reference: &Reference, source: &Plane) -> Vec<Mv> {
             let (x, y) = (i % columns * COARSE_BLOCK, i / columns * COARSE_BLOCK);
             let block = &source[y * width + x..];
             let mut best = (u32::MAX, [0; 2]);
+            let mut consider = |row: i32, col: i32| {
+                let at = |at: usize, v: i32| (at + SMALL_BORDER).wrapping_add_signed(v as isize);
+                let samples = &reference[at(y, row) * stride + at(x, col)..];
+                let size = (COARSE_BLOCK, COARSE_BLOCK);
+                // Small movements are better if nothing else differs.
+                let sad =
+                    16 * sad(block, width, samples, stride, size) + (row.abs() + col.abs()) as u32;
+                if sad < best.0 {
+                    best = (sad, [row * 32, col * 32]);
+                }
+            };
             for row in -COARSE_RADIUS..=COARSE_RADIUS {
                 for col in -COARSE_RADIUS..=COARSE_RADIUS {
-                    let at =
-                        |at: usize, v: i32| (at + SMALL_BORDER).wrapping_add_signed(v as isize);
-                    let samples = &reference[at(y, row) * stride + at(x, col)..];
-                    let size = (COARSE_BLOCK, COARSE_BLOCK);
-                    // Small movements are better if nothing else differs.
-                    let sad = 16 * sad(block, width, samples, stride, size)
-                        + (row.abs() + col.abs()) as u32;
-                    if sad < best.0 {
-                        best = (sad, [row * 32, col * 32]);
+                    consider(row, col);
+                }
+            }
+            let is_inside = |at: usize, v: i32, size: usize| {
+                let (at, border) = (at as i32 + v, SMALL_BORDER as i32);
+                at >= -border && at + COARSE_BLOCK as i32 <= size as i32 + border
+            };
+            for row in (-WIDE_RADIUS..=WIDE_RADIUS).step_by(2) {
+                for col in (-WIDE_RADIUS..=WIDE_RADIUS).step_by(2) {
+                    let is_new = row.abs().max(col.abs()) > COARSE_RADIUS;
+                    if is_new && is_inside(y, row, height) && is_inside(x, col, width) {
+                        consider(row, col);
                     }
                 }
             }
@@ -749,9 +765,11 @@ mod tests {
         moved.data.rotate_left(6 + 4 * moved.stride);
         let mut far_away = noise(192, 128);
         far_away.data.rotate_left(40 + 24 * far_away.stride);
+        let mut farther = noise(192, 128);
+        farther.data.rotate_left(96 + 8 * farther.stride);
         let mut flat = noise(192, 128);
         flat.data.fill(90);
-        let pictures = [noise(192, 128), moved, far_away, flat];
+        let pictures = [noise(192, 128), moved, far_away, farther, flat];
         let area = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
         let mut starts = Vec::new();
         let input = PlanInput {
@@ -770,7 +788,7 @@ mod tests {
         let references = pictures[1..].iter().map(|plane| Reference::of_few_blocks(plane, 8));
         for (i, reference) in references.enumerate() {
             let search = Search::new(&reference, &pictures[0], 1.0, 1, false);
-            let found: Vec<[Mv; 2]> = starts.iter().skip(i).step_by(3).copied().collect();
+            let found: Vec<[Mv; 2]> = starts.iter().skip(i).step_by(4).copied().collect();
             assert_eq!(found, search.starts, "reference {i}");
         }
         assert_eq!(context.validation_errors(), 0);
