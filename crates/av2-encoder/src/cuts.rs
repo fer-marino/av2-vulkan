@@ -4,6 +4,9 @@ use av2_dsp::plane::Plane;
 /// The width and height of the samples that one value stands for
 const BLOCK: usize = 16;
 
+/// Every how many rows one counts
+const DISTANCE: usize = 4;
+
 /// How far the values of the same scene can have moved
 const RANGE: usize = 2;
 
@@ -13,7 +16,7 @@ const RANGE: usize = 2;
 const LEAST_CHANGE: f32 = 2.0;
 const LEAST_SHARE: f32 = 0.35;
 
-/// The mean of each block of a picture
+/// About the mean of each block of a picture
 pub struct Thumbnail {
     width: usize,
     values: Vec<f32>,
@@ -22,10 +25,10 @@ pub struct Thumbnail {
 impl Thumbnail {
     pub fn new(luma: &Plane, bit_depth: u8) -> Self {
         let width = luma.width / BLOCK;
-        let scale = 1.0 / ((BLOCK * BLOCK) << (bit_depth - 8)) as f32;
+        let scale = 1.0 / ((BLOCK * BLOCK / DISTANCE) << (bit_depth - 8)) as f32;
         let mut values = vec![0.0; width * (luma.height / BLOCK)];
         for (y, values) in values.chunks_mut(width).enumerate() {
-            for row in y * BLOCK..(y + 1) * BLOCK {
+            for row in (y * BLOCK..(y + 1) * BLOCK).step_by(DISTANCE) {
                 for (value, samples) in values.iter_mut().zip(luma.row(row).chunks(BLOCK)) {
                     *value += samples.iter().map(|&v| u32::from(v)).sum::<u32>() as f32 * scale;
                 }

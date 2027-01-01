@@ -6,8 +6,8 @@
 
 `q` is base_q_idx of the inter frames: 1 to 255, or 303 with 10 bits. 24 more double the
 distance between levels. Without an interval, only the first frame is a key frame. With one of more than 8, a key frame also
-comes where `cuts.rs` finds a new scene, which ends the group before. At the same quality, a small clip
-of 25 pictures with a cut took roughly 2 to 5% less data with it.
+comes where `cuts.rs` finds a new scene, which ends the group before. At the same quality, a 1080p
+clip of 40 pictures with a cut took 8% less data with it.
 `group` is the number of pictures that are coded together, 1 to 16. With 1 there is no delay;
 more take less data. With `fast`, the GPU alone decides how pictures are divided into blocks:
 about 60% less work for the CPU, and 4% more data. The library has the same as `Encoder` in `crates/av2-encoder`.
@@ -95,6 +95,13 @@ still run on the CPU.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
+   Luma uses trellis coded quantization: two sets of levels, half a step apart, and whether the levels
+   so far are even or odd says which one is next. `trellis.rs` finds the cheapest path through all
+   levels, with the bits that they take by the probabilities at the start of the frame
+   (`LevelBits`). This is done for each trial in key frames, but only for the blocks that are kept
+   in other frames. Two 1080p clips took 1 to 2% less data for no measurable time. With bits from the fixed
+   table, it took more data than without it.
+   Hiding the parity of the first level, which AV2 has instead, gained nothing in five variants.
 4. `coder.rs` and `TileSymbols` in the bitstream crate turn the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).

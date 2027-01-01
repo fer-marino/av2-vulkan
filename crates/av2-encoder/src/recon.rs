@@ -1,6 +1,7 @@
 //! Quantizes the difference between a prediction and the source.
 use crate::transform::{Residual, coefficient_scale, energy};
-use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
+use crate::trellis::{self, Trellis};
+use av2_bitstream::{FrameHeader, LevelBits, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
@@ -17,6 +18,11 @@ pub struct Quantizers {
     /// How much squared errors count in each plane
     weights: [f32; 3],
     max: i32,
+    /// Trellis coded quantization for luma
+    tcq: bool,
+    is_key: bool,
+    /// For luma
+    bits: Option<LevelBits>,
 }
 
 /// Coefficients of the specification have 8 times the size of orthonormal ones, and quantizers
@@ -46,6 +52,8 @@ pub struct Levels {
     secondary: Option<Secondary>,
     /// What says so in the stream, for luma
     pub luma: Option<LumaTransform>,
+    /// What [`Quantizers::finish`] still has to quantize
+    coefs: Vec<f32>,
 }
 
 impl Quantizers {
@@ -57,7 +65,19 @@ impl Quantizers {
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
         let chroma = step * step / (steps[1][1] as f32 / STEP_SCALE).powi(2);
         let weights = [1.0, chroma, chroma];
-        Self { steps, weights, lambda: lambda * step * step, max: 1 << (7 + bit_depth) }
+        Self {
+            steps,
+            weights,
+            lambda: lambda * step * step,
+            max: 1 << (7 + bit_depth),
+            bits: None,
+            tcq: header.allow_tcq,
+            is_key: header.inter.is_none(),
+        }
+    }
+
+    pub fn set_bits(&mut self, bits: LevelBits) {
+        self.bits = Some(bits);
     }
 
     /// The distance between levels of the AC coefficients of luma
@@ -113,8 +133,13 @@ impl Quantizers {
         let mut residual = Residual::new(size, residual);
         let coefs = residual.forward((Tx1d::Dct, Tx1d::Dct));
         let (cost, levels) = self.levels(plane, size, &coefs, residual.lost, empty);
-        let levels =
-            levels.map(|values| Levels { values, tx_type: DCT, secondary: None, luma: None });
+        let levels = levels.map(|values| Levels {
+            values,
+            tx_type: DCT,
+            secondary: None,
+            luma: None,
+            coefs: Vec::new(),
+        });
         if cost < empty { (cost, levels) } else { (empty, None) }
     }
 
@@ -128,6 +153,7 @@ impl Quantizers {
     ) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(0, residual);
         let mut best: (f32, Option<Levels>) = (empty, None);
+        let mut best_more = 0.0;
         // Coefficients would take more bits than this.
         if empty < 6.0 * self.lambda {
             return best;
@@ -157,7 +183,9 @@ impl Quantizers {
                             None => (0, 0, count),
                         });
                         let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
-                        best = (cost, Some(Levels { values, tx_type, secondary, luma }));
+                        let coefs = if self.tcq { coefs.to_vec() } else { Vec::new() };
+                        best_more = lost + bits;
+                        best = (cost, Some(Levels { values, tx_type, secondary, luma, coefs }));
                     }
                 };
             let adst = tx_type == ADST;
@@ -189,7 +217,65 @@ impl Quantizers {
                 consider(&coefs, lost + more, Some(*secondary), Some(count));
             }
         }
+        if self.is_key
+            && let (_, Some(levels)) = &mut best
+        {
+            // Key frames have few trials, so these can have their final levels.
+            let (coefs, more) = (std::mem::take(&mut levels.coefs), best_more);
+            if !coefs.is_empty() {
+                let (cost, found) = self.final_levels(size, intra.is_some(), levels, &coefs);
+                let cost = cost + energy(&coefs) + more + self.lambda * EMPTY_BITS;
+                match found.filter(|_| cost < empty) {
+                    Some(values) => {
+                        levels.values = values;
+                        best.0 = cost;
+                    }
+                    None => return (empty, None),
+                }
+            }
+        }
         best
+    }
+
+    /// Chooses the final levels of a luma block, which trellis coded quantization needs. Those before
+    /// are only good for comparisons.
+    pub fn finish(&self, size: TxSize, is_intra: bool, levels: &mut Option<Levels>) {
+        let Some(found) = levels.as_mut().filter(|found| !found.coefs.is_empty()) else { return };
+        let coefs = std::mem::take(&mut found.coefs);
+        match self.final_levels(size, is_intra, found, &coefs).1 {
+            Some(values) => found.values = values,
+            None => *levels = None,
+        }
+    }
+
+    /// The levels for trellis coded quantization, and their cost compared to none
+    fn final_levels(
+        &self,
+        size: TxSize,
+        is_intra: bool,
+        levels: &Levels,
+        coefs: &[f32],
+    ) -> (f32, Option<Vec<i32>>) {
+        // See code_luma().
+        let is_simple = levels.tx_type == DCT && levels.secondary.is_none();
+        let found = self
+            .trellis(size, coefs)
+            .filter(|(_, values)| is_simple || !is_intra || values[1..].iter().any(|&v| v != 0));
+        found.map_or((0.0, None), |(cost, values)| (cost, Some(values)))
+    }
+
+    fn trellis(&self, size: TxSize, coefs: &[f32]) -> Option<(f32, Vec<i32>)> {
+        let steps = self.orthonormal_steps(0, size);
+        let w = size.coded_dims().0;
+        let may_be_last = |&at: &usize| coefs[at].abs() >= 0.5 * steps[usize::from(at > 0)];
+        let last = (0..coefs.len()).filter(may_be_last).map(|at| at % w + at / w).max()?;
+        let trellis = Trellis {
+            bits: self.bits.as_ref().expect("set before"),
+            lambda: self.lambda * TRELLIS_LAMBDA[usize::from(!self.is_key)],
+            steps,
+            last_bits: POSITION_BITS[0],
+        };
+        trellis.levels(size, coefs, last)
     }
 
     /// Chooses the levels of coefficients. Also returns the cost, which includes the squared errors
@@ -234,6 +320,8 @@ impl Quantizers {
             }
         }
         let Some(last) = last else { return (f32::INFINITY, None) };
+        let exact = self.bits.as_ref().filter(|_| plane == 0 && self.is_key);
+        let size_index = LevelBits::size_index(size);
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
         let mut levels = vec![0i32; stride * (h + 2)];
@@ -255,9 +343,23 @@ impl Quantizers {
                     + levels[at + 2]
                     + levels[at + 2 * stride];
                 let costs = LevelCosts::new(diagonal, near);
+                let context = exact.map(|_| {
+                    let most = if diagonal < 4 { 5 } else { 3 };
+                    let three = [levels[at + 1], levels[at + stride], levels[at + stride + 1]];
+                    let two = [levels[at + 2], levels[at + 2 * stride]];
+                    let sum = |values: &[i32], most: i32| {
+                        values.iter().map(|v| (*v).min(most) as u32).sum::<u32>()
+                    };
+                    let five = sum(&three, most) + sum(&two, most);
+                    LevelBits::context(size_index, diagonal, five, sum(&three, 5))
+                });
+                let bits_of = |level: f32| match (exact, context) {
+                    (Some(exact), Some(context)) => exact.level(context, false, level as u32),
+                    _ => costs.bits(level),
+                };
                 // One is farther away, and takes more bits.
                 if scaled < 0.5 {
-                    cost += self.lambda * costs.bits(0.0);
+                    cost += self.lambda * bits_of(0.0);
                     continue;
                 }
                 let price = |level: f32, bits: f32| {
@@ -265,11 +367,11 @@ impl Quantizers {
                     weight * (error * error - coef * coef) + self.lambda * bits
                 };
                 let floor = scaled.floor();
-                let zero = price(0.0, costs.bits(0.0));
+                let zero = price(0.0, bits_of(0.0));
                 let mut best = if has_levels { (zero, 0.0) } else { (f32::INFINITY, 0.0) };
                 for level in [floor, floor + 1.0] {
                     if level > 0.0 && (level <= floor || scaled - floor > 0.3) {
-                        let price = price(level, costs.bits(level));
+                        let price = price(level, bits_of(level));
                         if price < best.0 {
                             best = (price, level);
                         }
@@ -282,7 +384,16 @@ impl Quantizers {
                 // This may be better as the last coefficient, with zeros behind it.
                 let position = (diagonal as f32 + 1.0).log2();
                 let [first, more] = POSITION_BITS[plane.min(1)];
-                let level = LAST_BITS[0] + LAST_BITS[1] * (best.1 - 1.0).min(6.0);
+                let level = match exact {
+                    // About the place in the scan
+                    Some(exact) => exact.last(
+                        size_index,
+                        diagonal,
+                        (diagonal * (diagonal + 1) / 2 + y, w * h),
+                        best.1 as u32,
+                    ),
+                    None => LAST_BITS[0] + LAST_BITS[1] * (best.1 - 1.0).min(6.0),
+                };
                 let alone = price(best.1, first + more * position + level);
                 if !has_levels || alone < cost + best.0 {
                     levels.fill(0);
@@ -317,7 +428,13 @@ impl Quantizers {
     ) {
         let Some(levels) = levels else { return };
         let bit_depth = if self.max > 1 << 15 { 10 } else { 8 };
-        let mut coefs = self.dequantize(plane, size, &levels.values);
+        debug_assert!(levels.coefs.is_empty());
+        let tcq = self.tcq && levels.luma.is_some();
+        let mut coefs = if tcq {
+            self.dequantize_halves(size, &levels.values)
+        } else {
+            self.dequantize(plane, size, &levels.values)
+        };
         if let Some(secondary) = &levels.secondary {
             secondary::inverse(size, secondary, bit_depth, &mut coefs);
         }
@@ -349,7 +466,25 @@ impl Quantizers {
         };
         levels.iter().enumerate().map(dequantize).collect()
     }
+
+    /// The same with trellis coded quantization.
+    fn dequantize_halves(&self, size: TxSize, levels: &[i32]) -> Vec<i32> {
+        let halves = trellis::halves(size, levels);
+        let doubled = |(level, half): (&i32, bool)| (2 * level.abs() - i32::from(half)).max(0);
+        let shift = Self::shift(size) + 1;
+        let dequantize = |(pos, (level, half)): (usize, (&i32, bool))| {
+            let step = self.steps[0][usize::from(pos > 0)];
+            let product = (doubled((level, half)) as u32).wrapping_mul(step) & 0xff_ffff;
+            let value = ((product + 4) >> shift) as i32;
+            (if *level < 0 { -value } else { value }).clamp(-self.max, self.max - 1)
+        };
+        levels.iter().zip(halves).enumerate().map(dequantize).collect()
+    }
 }
+
+/// How much lambda counts in the choice of the final levels, for key frames and others. Measured with
+/// two clips.
+const TRELLIS_LAMBDA: [f32; 2] = [0.8, 1.2];
 
 /// The fewest bits of a level other than 0 in [`LEVEL_BITS`]
 const LEAST_LEVEL_BITS: f32 = 2.44;

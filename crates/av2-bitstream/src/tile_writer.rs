@@ -22,7 +22,11 @@ use std::sync::Arc;
 /// syntax element is present at this place, but [`TileSymbols::encode`] fails if the numbers
 /// of symbols differ.
 #[derive(Clone, Debug, Default)]
-pub struct TileSymbols(Vec<u8>);
+pub struct TileSymbols {
+    values: Vec<u8>,
+    /// Trellis coded quantization for luma
+    tcq: bool,
+}
 
 /// The transform of a luma block without identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,12 +80,17 @@ pub enum WarpDelta {
 }
 
 impl TileSymbols {
+    /// `tcq`: whether the frame has trellis coded quantization
+    pub fn new(tcq: bool) -> Self {
+        Self { values: Vec::new(), tcq }
+    }
+
     fn push(&mut self, symbol: usize) {
-        self.0.push(symbol as u8);
+        self.values.push(symbol as u8);
     }
 
     fn literal(&mut self, bits: u32, value: u32) {
-        self.0.extend((0..bits).rev().map(|bit| (value >> bit & 1) as u8));
+        self.values.extend((0..bits).rev().map(|bit| (value >> bit & 1) as u8));
     }
 
     /// Needs a block inside the frame with 8x8 to 64x64 samples, and a sequence without separate
@@ -351,7 +360,7 @@ impl TileSymbols {
     /// The quantized coefficients of a transform without identities, in the layout of
     /// [`TxSize::coded_dims`]. `transform` is present for a luma block. An intra block needs the DCT
     /// if only the first coefficient is not zero. Needs a frame without reduced transform sets,
-    /// trellis coded quantization and parity hiding.
+    /// and parity hiding.
     pub fn coefs(
         &mut self,
         is_inter: bool,
@@ -389,9 +398,12 @@ impl TileSymbols {
             let base = usize::from(if low { LF_NUM_BASE_LEVELS } else { NUM_BASE_LEVELS }) + 1;
             self.push(level.min(base) - usize::from(c == last));
             if level >= base && !(low && chroma) {
-                self.push((level - base).min(3));
+                let more = level - base;
+                let is_odd = more % 2;
+                self.push(if self.tcq && !chroma && more > 3 { 2 + is_odd } else { more.min(3) });
             }
         }
+        let tcq = self.tcq && !chroma;
         let mut average = 0;
         for &pos in scan[..=last].iter().rev() {
             let pos = usize::from(pos);
@@ -400,7 +412,14 @@ impl TileSymbols {
                 continue;
             }
             self.push(usize::from(coef < 0));
-            if let Some(high) = level.checked_sub(max_level(is_low(pos), chroma).into()) {
+            let max = u32::from(max_level(is_low(pos), chroma));
+            // The last symbol with TCQ says whether the level is odd.
+            let high = if tcq {
+                (level + 1).checked_sub(max).map(|v| v / 2)
+            } else {
+                level.checked_sub(max)
+            };
+            if let Some(high) = high {
                 self.high_range(high, average);
                 average = (high + average) >> 1;
             }
@@ -465,7 +484,7 @@ impl TileSymbols {
             ccso_blocks: Default::default(),
         };
         let mut parsed = ParsedFrame::new(seq, header);
-        let symbols = Replay::new(&self.0, !header.disable_cdf_update);
+        let symbols = Replay::new(&self.values, !header.disable_cdf_update);
         let (_, symbols): (Cdfs, _) = parse_tile(&cx, tile, symbols, true, &mut parsed)?;
         Ok((symbols.into_data(), parsed))
     }
