@@ -243,6 +243,9 @@ const PLANS: usize = 3;
 
 /// Frames are not replaced by an interpolation if a rough one costs more than this times as much.
 const TIP_LOSS: f32 = 1.4;
+/// How much the saved bytes of an interpolation count. Pictures between others have a higher
+/// quantizer index, so at their own rate bytes seem too cheap.
+const TIP_SAVING: usize = 2;
 
 /// The same for the choice of the filters
 const FILTERS: usize = 2;
@@ -734,7 +737,8 @@ impl Past {
         if !task.is_reference
             && !is_hopeless
             && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
-            && quant.frame_cost(tip_errors, tip.len()) < cost
+            && quant.frame_cost(tip_errors, TIP_SAVING * tip.len())
+                < quant.frame_cost(errors, TIP_SAVING * data.len())
         {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
