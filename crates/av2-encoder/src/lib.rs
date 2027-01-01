@@ -594,7 +594,7 @@ impl Past {
         });
         let header = Arc::new(header);
         let base = header.quant.base_q_idx;
-        let mut quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
+        let mut quant = recon::Quantizers::new(&header, base, recon::LAMBDA * plan::knob(if is_key { "LK" } else { "LM" }, 1.0));
         let cdfs = header.initial_cdfs(&seq, self.decoder.refs())?;
         quant.set_bits(LevelBits::new(&cdfs));
         let lambda = quant.lambda.sqrt();

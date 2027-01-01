@@ -462,6 +462,9 @@ pub fn superblocks(
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + intra_margin);
     [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
         if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
+    numbers.divided_bits = knob("DIVB", numbers.divided_bits);
+    numbers.warp_bits = knob("WARPB", numbers.warp_bits);
+    numbers.intra_bits = knob("IB", numbers.intra_bits);
     // The first superblocks can be coded while the device looks at the others.
     let count_parts = (rows / 3).clamp(1, PARTS);
     let first = |part: usize| part * rows / count_parts * columns;
@@ -471,6 +474,10 @@ pub fn superblocks(
     if is_rough {
         trust.margin = 0.0;
     }
+    trust.margin = knob("MARG", trust.margin);
+    trust.kind_margin = knob("KIND", trust.kind_margin);
+    trust.block_bits = knob("BB", trust.block_bits);
+    trust.division_bits = knob("DB", trust.division_bits);
     let input = PlanInput {
         pictures: &pictures,
         stored: &stored,
@@ -600,7 +607,7 @@ fn divide(
         ways.sort_by(|a, b| a.0.total_cmp(&b.0));
         let first = list.len();
         let good = ways.iter().map(|way| way.1);
-        list.extend(good.clone().filter(|way| *way != Partition::None).take(DIVISIONS));
+        list.extend(good.clone().filter(|way| *way != Partition::None).take(knob("NDIV", DIVISIONS as f32) as usize));
         list.extend(good.filter(|way| *way == Partition::None));
         found[i] = ((best.1, best.2), first..list.len());
     }

@@ -173,7 +173,7 @@ impl Group {
         let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
         let boost = boost(weights, step.offset).unwrap_or(other);
         let less = ["L0", "L1", "L2", "L3", "L4"].get(step.level).filter(|_| self.order_hint(step) > 0);
-        let less = less.map_or(0.0, |name| crate::plan::knob(name, 0.0));
+        let less = less.map_or(0.0, |name| crate::plan::knob(name, 10.0));
         let boost = boost - less as i32;
         let task = Task {
             source,

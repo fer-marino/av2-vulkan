@@ -271,7 +271,7 @@ impl Quantizers {
         let last = (0..coefs.len()).filter(may_be_last).map(|at| at % w + at / w).max()?;
         let trellis = Trellis {
             bits: self.bits.as_ref().expect("set before"),
-            lambda: self.lambda * TRELLIS_LAMBDA[usize::from(!self.is_key)],
+            lambda: self.lambda * TRELLIS_LAMBDA[usize::from(!self.is_key)] * crate::plan::knob(if self.is_key { "TK" } else { "TM" }, 1.0),
             steps,
             last_bits: POSITION_BITS[0],
         };
