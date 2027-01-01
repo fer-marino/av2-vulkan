@@ -328,12 +328,19 @@ impl Quantizers {
         // Relative to a residual without coefficients
         let mut cost = 0.0f32;
         let mut has_levels = false;
+        // How much more than in `least` the coefficients so far cost without levels
+        let mut excess = 0.0f32;
         for diagonal in (0..=last).rev() {
+            // Zeros up to here are the only way to pay less than `cost` for them.
+            if 0.9999 * (least + excess + cost.min(0.0)) >= limit {
+                return (f32::INFINITY, None);
+            }
             for y in (diagonal + 1).saturating_sub(w)..h.min(diagonal + 1) {
                 let x = diagonal - y;
                 let coef = coefs[y * w + x].abs();
                 let step = steps[usize::from(x + y > 0)];
                 let scaled = coef / step;
+                excess += (weight * coef * coef - most).max(0.0);
                 if !has_levels && scaled < 0.5 {
                     continue;
                 }
