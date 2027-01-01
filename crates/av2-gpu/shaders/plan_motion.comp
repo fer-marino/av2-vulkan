@@ -104,7 +104,7 @@ bool choose(int count, ivec2 predicted) {
 // samples, and the others transformed differences.
 const int STEPS = 6, COARSE_STEPS = 2;
 const int DISTANCES[STEPS] = {16, 8, 8, 4, 2, 1};
-const int ROUNDS[STEPS] = {3, 6, 2, 2, 2, 2};
+const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
 
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. There is one place in the shader that
