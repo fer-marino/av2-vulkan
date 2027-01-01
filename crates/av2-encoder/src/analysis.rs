@@ -322,6 +322,8 @@ type Tried = [Option<Option<Levels>>; 3];
 pub struct Trial {
     /// Of each plane
     levels: Arc<[Option<Levels>; 3]>,
+    /// The samples of each plane, of chroma only if it is included
+    predicted: Arc<[Vec<u16>; 3]>,
     /// Without the bits for the vectors
     cost: f32,
     /// Whether there are no coefficients
@@ -564,21 +566,6 @@ pub struct Inter<'a> {
 const TIP_PART: usize = 16;
 
 impl Inter<'_> {
-    /// The difference between the source and the prediction of a plane.
-    pub fn residual(
-        &self,
-        source: &[Plane; 3],
-        bit_depth: u32,
-        (at, size): ((usize, usize), (usize, usize)),
-        vectors: &Vectors,
-        plane: usize,
-    ) -> Vec<f32> {
-        let ss = usize::from(plane > 0);
-        let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
-        let samples = self.prediction(plane, bit_depth, ((x, y), (w, h)), vectors);
-        difference(&source[plane], (x, y), &samples, w)
-    }
-
     /// The interpolation between the nearest references, for a block with the vector `mv`
     fn interpolation(
         &self,
@@ -1168,7 +1155,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         let mut modes = Modes { y_mode, angle_delta, chroma: Chroma::Mode(y_mode) };
         let tried = [Some(levels), None, None];
         let choice = Choice::Intra(modes);
-        let [luma, ..] = self.decode_planes(state, (x, y), size, choice, tried, 0..1);
+        let [luma, ..] = self.decode_planes(state, (x, y), size, choice, (tried, None), 0..1);
 
         let State { planes, field, .. } = &mut *state;
         let (at, half) = ((x / 2, y / 2), (w / 2, h / 2));
@@ -1203,7 +1190,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
             tried.min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are modes");
         modes.chroma = chroma;
         let choice = Choice::Intra(modes);
-        let [_, u, v] = self.decode_planes(state, (x, y), size, choice, tried, 1..3);
+        let [_, u, v] = self.decode_planes(state, (x, y), size, choice, (tried, None), 1..3);
         let levels = Arc::new([luma, u, v]);
         let tree = Tree::Block { at: (x, y), size, choice, levels };
         state.store(&tree);
@@ -1280,7 +1267,12 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 }
             }
         };
-        let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
+        let predicted = match (&choice, &inter) {
+            (Choice::Inter(..), Some(block)) => Some(&*block.trial.predicted),
+            _ => None,
+        };
+        let levels = self.decode_planes(state, (x, y), size, choice, (tried, predicted), 0..3);
+        let levels = Arc::new(levels);
         let tree = Tree::Block { at: (x, y), size, choice, levels };
         state.store(&tree);
         let mut best = (whole + lambda, tree);
@@ -1349,27 +1341,16 @@ impl<'a, 'b> Analysis<'a, 'b> {
         found.zip(starts).map(with_found).collect()
     }
 
-    /// Leaves the decoded samples of a block in `state`, and returns the levels of each plane.
-    /// Those in `tried` are not searched again.
-    fn decode(
-        &self,
-        state: &mut State,
-        at: (usize, usize),
-        size: BlockSize,
-        choice: Choice,
-        tried: Tried,
-    ) -> [Option<Levels>; 3] {
-        self.decode_planes(state, at, size, choice, tried, 0..3)
-    }
-
-    /// [`Self::decode`] for some of the planes.
+    /// Leaves the decoded samples of a block in `state`, and returns the levels of some of the
+    /// planes. Those in `tried` are not searched again, and the second part of it has the predictions
+    /// from other frames.
     fn decode_planes(
         &self,
         State { planes, field, .. }: &mut State,
         (x, y): (usize, usize),
         size: BlockSize,
         choice: Choice,
-        mut tried: Tried,
+        (mut tried, predicted): (Tried, Option<&[Vec<u16>; 3]>),
         which: Range<usize>,
     ) -> [Option<Levels>; 3] {
         let (w, h) = (size.width(), size.height());
@@ -1389,10 +1370,9 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 field.is_coded(plane > 0),
             );
             let mut luma_mode = None;
-            match (choice, self.inter) {
-                (Choice::Inter(vectors, _), Some(inter)) => {
-                    let area = ((x, y), (w, h));
-                    let samples = inter.prediction(plane, self.bit_depth, area, &vectors);
+            match (choice, predicted) {
+                (Choice::Inter(..), Some(predicted)) => {
+                    let samples = &predicted[plane];
                     for (row, samples) in samples.chunks(w).enumerate() {
                         planes[plane].block_mut(x, y + row)[..w].copy_from_slice(samples);
                     }
@@ -1416,7 +1396,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
                         intra::predict(&mut planes[plane], &site, &prediction);
                     }
                 }
-                (Choice::Inter(..), None) => unreachable!("motion without a reference"),
+                (Choice::Inter(..), None) => unreachable!("motion without a prediction"),
             }
             let tx = tx_size(&site);
             let levels = tried[plane].take().unwrap_or_else(|| {
@@ -1586,16 +1566,17 @@ impl<'a, 'b> Analysis<'a, 'b> {
             let bits = self.quant.lambda * bits;
             let limit = best.as_ref().map_or(f32::INFINITY, |best| best.cost - bits);
             let key = ((at, size), vectors);
-            let mut trial = trials.get(&key).cloned();
-            if trial.as_ref().is_none_or(|trial| !trial.is_whole && trial.cost < limit) {
-                let residual = predictions[i]
-                    .take()
-                    .map(|predicted: Vec<u16>| difference(source, at, &predicted, dims.0));
-                let new = self.with_vectors(inter, (at, size), &vectors, residual, limit);
-                trials.insert(key, new.clone());
-                trial = Some(new);
-            }
-            let trial = trial.expect("just made");
+            let trial = match trials.get(&key) {
+                Some(trial) if trial.is_whole || trial.cost >= limit => trial.clone(),
+                known => {
+                    let luma = known.cloned().unwrap_or_else(|| {
+                        self.luma_trial(inter, (at, size), &vectors, predictions[i].take())
+                    });
+                    let new = self.whole_trial(inter, (at, size), &vectors, luma, limit);
+                    trials.insert(key, new.clone());
+                    new
+                }
+            };
             if trial.cost < limit {
                 best = Some(Block { cost: trial.cost + bits, vectors, motion, trial });
             }
@@ -1603,33 +1584,53 @@ impl<'a, 'b> Analysis<'a, 'b> {
         best.expect("there is a reference")
     }
 
-    /// Codes a block with inter prediction. `luma` is the residual if it is known. There is no
-    /// chroma if luma alone costs as much as `limit`.
-    fn with_vectors(
+    /// Codes the luma of a block with inter prediction. `predicted` has the samples if they are
+    /// known.
+    fn luma_trial(
         &self,
         inter: &Inter,
         (at, size): Area,
         vectors: &Vectors,
-        luma: Option<Vec<f32>>,
-        limit: f32,
+        predicted: Option<Vec<u16>>,
     ) -> Trial {
         let dims = (size.width(), size.height());
-        let residual =
-            |plane: usize| inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane);
-        let luma = luma.unwrap_or_else(|| residual(0));
-        let satd = satd(&luma, dims.0);
-        let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma);
-        let mut levels = [levels, None, None];
-        let is_whole = cost < limit;
-        if is_whole {
-            for plane in 1..3 {
-                let (more, of_plane) = self.quant.code(plane, tx_of(dims, true), &residual(plane));
-                cost += more;
-                levels[plane] = of_plane;
-            }
+        let predicted =
+            predicted.unwrap_or_else(|| inter.prediction(0, self.bit_depth, (at, dims), vectors));
+        let residual = difference(&self.source[0], at, &predicted, dims.0);
+        let satd = satd(&residual, dims.0);
+        let (cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &residual);
+        let skip = levels.is_none();
+        let (levels, predicted) =
+            (Arc::new([levels, None, None]), Arc::new([predicted, Vec::new(), Vec::new()]));
+        Trial { levels, predicted, cost, skip, satd, is_whole: false }
+    }
+
+    /// Adds chroma to the trial of luma, unless that costs as much as `limit`.
+    fn whole_trial(
+        &self,
+        inter: &Inter,
+        (at, size): Area,
+        vectors: &Vectors,
+        mut trial: Trial,
+        limit: f32,
+    ) -> Trial {
+        if trial.cost >= limit {
+            return trial;
         }
-        let skip = levels.iter().all(|levels| levels.is_none());
-        Trial { levels: Arc::new(levels), cost, skip, satd, is_whole }
+        let dims = (size.width(), size.height());
+        let (at, half) = ((at.0 / 2, at.1 / 2), (dims.0 / 2, dims.1 / 2));
+        let (levels, predicted) =
+            (Arc::make_mut(&mut trial.levels), Arc::make_mut(&mut trial.predicted));
+        for plane in 1..3 {
+            predicted[plane] = inter.prediction(plane, self.bit_depth, (at, half), vectors);
+            let residual = difference(&self.source[plane], at, &predicted[plane], half.0);
+            let (more, of_plane) = self.quant.code(plane, tx_of(dims, true), &residual);
+            trial.cost += more;
+            trial.skip &= of_plane.is_none();
+            levels[plane] = of_plane;
+        }
+        trial.is_whole = true;
+        trial
     }
 
     /// Calls `f` with the residual of a mode.
