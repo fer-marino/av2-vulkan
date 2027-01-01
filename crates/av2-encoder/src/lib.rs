@@ -24,6 +24,7 @@ mod recon;
 mod schedule;
 mod threads;
 mod transform;
+mod trellis;
 mod trial;
 mod warp;
 
@@ -364,6 +365,8 @@ impl Encoder {
         sequence.enable_intra_ist = true;
         sequence.enable_cfl_intra = true;
         sequence.enable_mhccp = true;
+        sequence.enable_tcq = true;
+        sequence.choose_tcq_per_frame = true;
         sequence.base_uv_ac_delta_q = CHROMA_DELTA_Q;
         sequence.base_uv_dc_delta_q = CHROMA_DELTA_Q;
         sequence.enable_chroma_dctonly = true;
@@ -566,6 +569,7 @@ impl Past {
         let source = task.source;
         let is_key = task.order_hint == 0;
         let mut header = self.header(task, place)?;
+        header.allow_tcq = recon::knobs().frames > u32::from(!is_key);
         // The parser prepares for the filter. The strengths do not change the symbols.
         header.cdef = Some(CdefParams {
             damping: 3,
@@ -655,7 +659,7 @@ impl Past {
             tests::COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let size = (source[0].width, source[0].height);
-        let mut coder = coder::Coder::new(size, header.inter.as_ref());
+        let mut coder = coder::Coder::new(size, &header);
         trees.iter().for_each(|tree| coder.superblock(tree));
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;

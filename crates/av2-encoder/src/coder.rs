@@ -1,7 +1,7 @@
 //! Turns the blocks of a frame into symbols.
 use crate::analysis::{Choice, Chroma, Tree, joint_mode, tx_of};
 use crate::recon::Levels;
-use av2_bitstream::{InterHeader, Partition, TileSymbols};
+use av2_bitstream::{FrameHeader, InterHeader, Partition, TileSymbols};
 use av2_dsp::transform::TxSize;
 
 /// Codes the superblocks of a tile in order.
@@ -16,10 +16,15 @@ pub struct Coder<'a> {
 
 impl<'a> Coder<'a> {
     /// Needs the size of the luma plane.
-    pub fn new((width, height): (usize, usize), inter: Option<&'a InterHeader>) -> Self {
+    pub fn new((width, height): (usize, usize), header: &'a FrameHeader) -> Self {
         let (columns, rows) = (width / 8, height / 8);
         let joint_modes = vec![0; columns * rows];
-        Self { symbols: TileSymbols::default(), joint_modes, columns, inter }
+        Self {
+            symbols: TileSymbols::new(header.allow_tcq),
+            joint_modes,
+            columns,
+            inter: header.inter.as_ref(),
+        }
     }
 
     pub fn finish(self) -> TileSymbols {
@@ -82,7 +87,12 @@ impl<'a> Coder<'a> {
 
     fn levels(&mut self, is_inter: bool, size: TxSize, levels: &Option<Levels>) {
         match levels {
-            Some(levels) => self.symbols.coefs(is_inter, levels.luma, size, &levels.values),
+            Some(levels) => {
+                if levels.luma.is_some() && std::env::var_os("K_ST").is_some() {
+                    crate::trellis::print(size, &levels.values, self.symbols.tcq());
+                }
+                self.symbols.coefs(is_inter, levels.luma, size, &levels.values)
+            }
             None => self.symbols.no_coefs(),
         }
     }

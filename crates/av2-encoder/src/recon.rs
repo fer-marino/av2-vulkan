@@ -1,5 +1,6 @@
 //! Quantizes the difference between a prediction and the source.
 use crate::transform::{Residual, coefficient_scale, energy};
+use crate::trellis::{self, Trellis};
 use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
@@ -17,6 +18,8 @@ pub struct Quantizers {
     /// How much squared errors count in each plane
     weights: [f32; 3],
     max: i32,
+    /// Trellis coded quantization for luma
+    tcq: bool,
 }
 
 /// Coefficients of the specification have 8 times the size of orthonormal ones, and quantizers
@@ -57,7 +60,13 @@ impl Quantizers {
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
         let chroma = step * step / (steps[1][1] as f32 / STEP_SCALE).powi(2);
         let weights = [1.0, chroma, chroma];
-        Self { steps, weights, lambda: lambda * step * step, max: 1 << (7 + bit_depth) }
+        Self {
+            steps,
+            weights,
+            lambda: lambda * step * step,
+            max: 1 << (7 + bit_depth),
+            tcq: header.allow_tcq,
+        }
     }
 
     /// The distance between levels of the AC coefficients of luma
@@ -128,6 +137,7 @@ impl Quantizers {
     ) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(0, residual);
         let mut best: (f32, Option<Levels>) = (empty, None);
+        let mut best_coefs = (Vec::new(), 0.0);
         // Coefficients would take more bits than this.
         if empty < 6.0 * self.lambda {
             return best;
@@ -158,6 +168,9 @@ impl Quantizers {
                         });
                         let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
                         best = (cost, Some(Levels { values, tx_type, secondary, luma }));
+                        if self.tcq {
+                            best_coefs = (coefs.to_vec(), lost + bits);
+                        }
                     }
                 };
             let adst = tx_type == ADST;
@@ -189,7 +202,45 @@ impl Quantizers {
                 consider(&coefs, lost + more, Some(*secondary), Some(count));
             }
         }
+        let (old_cost, Some(levels)) = &mut best else { return best };
+        let old_cost = *old_cost;
+        if self.tcq {
+            let (coefs, more) = best_coefs;
+            let is_simple = levels.tx_type == DCT && levels.secondary.is_none();
+            let found = self.trellis(size, &coefs).filter(|(_, values)| {
+                is_simple || intra.is_none() || values[1..].iter().any(|&v| v != 0)
+            });
+            let Some((cost, values)) = found else { return (empty, None) };
+            let cost = cost + energy(&coefs) + more + self.lambda * EMPTY_BITS;
+            if std::env::var_os("K_DB").is_some() {
+                let d = |v: &[i32], tcq: bool| {
+                    let st = self.orthonormal_steps(0, size);
+                    let h = if tcq { trellis::halves(size, v) } else { vec![false; v.len()] };
+                    v.iter().enumerate().map(|(i, l)| { let m = l.abs() as f32 - if h[i] && *l != 0 {0.5} else {0.0}; (m * st[usize::from(i>0)] - coefs[i].abs()).powi(2)}).sum::<f32>()
+                };
+                println!("DB {} {} {} {} {} {} {}", size.dims().0 * size.dims().1, self.lambda, old_cost, cost, d(&levels.values, false), d(&values, true), more);
+            }
+            if cost >= empty {
+                return (empty, None);
+            }
+            levels.values = values;
+            best.0 = cost;
+        }
         best
+    }
+
+    fn trellis(&self, size: TxSize, coefs: &[f32]) -> Option<(f32, Vec<i32>)> {
+        let steps = self.orthonormal_steps(0, size);
+        let w = size.coded_dims().0;
+        let may_be_last = |&at: &usize| coefs[at].abs() >= 0.5 * steps[usize::from(at > 0)];
+        let last = (0..coefs.len()).filter(may_be_last).map(|at| at % w + at / w).max()?;
+        let trellis = Trellis {
+            bits: &knobs().table,
+            lambda: self.lambda * knobs().scale,
+            steps,
+            last_bits: [POSITION_BITS[0][0], POSITION_BITS[0][1], LAST_BITS[0], LAST_BITS[1]],
+        };
+        trellis.levels(size, coefs, last)
     }
 
     /// Chooses the levels of coefficients. Also returns the cost, which includes the squared errors
@@ -317,7 +368,12 @@ impl Quantizers {
     ) {
         let Some(levels) = levels else { return };
         let bit_depth = if self.max > 1 << 15 { 10 } else { 8 };
-        let mut coefs = self.dequantize(plane, size, &levels.values);
+        let tcq = self.tcq && levels.luma.is_some();
+        let mut coefs = if tcq {
+            self.dequantize_halves(size, &levels.values)
+        } else {
+            self.dequantize(plane, size, &levels.values)
+        };
         if let Some(secondary) = &levels.secondary {
             secondary::inverse(size, secondary, bit_depth, &mut coefs);
         }
@@ -349,6 +405,51 @@ impl Quantizers {
         };
         levels.iter().enumerate().map(dequantize).collect()
     }
+
+    /// The same with trellis coded quantization.
+    fn dequantize_halves(&self, size: TxSize, levels: &[i32]) -> Vec<i32> {
+        let halves = trellis::halves(size, levels);
+        let doubled = |(level, half): (&i32, bool)| (2 * level.abs() - i32::from(half)).max(0);
+        let shift = Self::shift(size) + 1;
+        let dequantize = |(pos, (level, half)): (usize, (&i32, bool))| {
+            let step = self.steps[0][usize::from(pos > 0)];
+            let product = (doubled((level, half)) as u32).wrapping_mul(step) & 0xff_ffff;
+            let value = ((product + 4) >> shift) as i32;
+            (if *level < 0 { -value } else { value }).clamp(-self.max, self.max - 1)
+        };
+        levels.iter().zip(halves).enumerate().map(dequantize).collect()
+    }
+}
+
+/// Settings to compare, read once
+pub struct Knobs {
+    /// K_TF: 0 never, 1 in key frames only, 2 everywhere
+    pub frames: u32,
+    /// K_TL: how much lambda counts in the trellis
+    pub scale: f32,
+    /// K_TB: a file with the bits
+    pub table: trellis::Bits,
+}
+
+pub fn knobs() -> &'static Knobs {
+    static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    KNOBS.get_or_init(|| {
+        let mut table = [LEVEL_BITS; 2];
+        if let Ok(name) = std::env::var("K_TB") {
+            let text = std::fs::read_to_string(name).unwrap();
+            let values = text.split_whitespace().map(|v| v.parse().unwrap());
+            table
+                .as_flattened_mut()
+                .as_flattened_mut()
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(values)
+                .for_each(|(to, v)| *to = v);
+        }
+        let frames = std::env::var("K_TF").map_or(2, |v| v.parse().unwrap());
+        let scale = std::env::var("K_TL").map_or(1.0, |v| v.parse().unwrap());
+        Knobs { frames, table, scale }
+    })
 }
 
 /// The fewest bits of a level other than 0 in [`LEVEL_BITS`]

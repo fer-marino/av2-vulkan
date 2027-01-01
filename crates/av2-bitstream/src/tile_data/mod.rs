@@ -10,8 +10,8 @@ mod partition;
 mod residual;
 mod tx_size;
 
-pub use coefs::transform_types;
 pub(crate) use coefs::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS, max_level};
+pub use coefs::{TCQ_NEXT_STATE, transform_types};
 pub(crate) use inter::MV_PRECISION_EIGHTH_PEL;
 pub(crate) use modes::{DEFAULT_MODE_LIST_UV, intra_y_mode};
 pub use partition::Partition;
