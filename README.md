@@ -106,7 +106,7 @@ docs/encoder.md.
 ## Library API and player
 
 - `cargo build --release -p av2-ffi` builds a C library with a dav1d-style decoder API
-  and an 8-bit YUV 4:2:0 encoder API (`crates/av2-ffi/include/av2.h`,
+  and a YUV 4:2:0 encoder API for 8 and 10 bits (`crates/av2-ffi/include/av2.h`,
   `crates/av2-ffi/av2.pc.in`): `av2_default_settings`, `av2_decoder_open`,
   `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`, `av2_picture_unref`,
   `av2_decoder_flush`, `av2_decoder_close`, plus `av2_default_encoder_settings`,

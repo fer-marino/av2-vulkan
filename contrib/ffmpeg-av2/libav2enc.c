@@ -41,6 +41,7 @@ static av_cold int libav2_enc_init(AVCodecContext *avctx)
     settings.width = avctx->width;
     settings.height = avctx->height;
     settings.qp = ctx->qp;
+    settings.bit_depth = avctx->pix_fmt == AV_PIX_FMT_YUV420P10 ? 10 : 8;
     settings.keyint = avctx->gop_size > 0 ? avctx->gop_size : 1;
     settings.group = ctx->group;
     settings.fast = ctx->fast;
@@ -167,7 +168,9 @@ const FFCodec ff_libav2_encoder = {
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_AV2,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
-    .p.pix_fmts     = (const enum AVPixelFormat[]){ AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE },
+    .p.pix_fmts     = (const enum AVPixelFormat[]){
+        AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10, AV_PIX_FMT_NONE
+    },
     .p.priv_class   = &libav2_enc_class,
     .defaults       = libav2_enc_defaults,
     .priv_data_size = sizeof(Libav2EncContext),

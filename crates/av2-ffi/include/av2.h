@@ -138,6 +138,10 @@ typedef struct Av2EncoderSettings {
                                    wait for the pictures: use av2_encoder_send_i420(). */
     int fast;                   /* 1: let a GPU decide more, which takes less than half of the time
                                    and a few percent more data (default 0) */
+    int bit_depth;              /* 8 (default) or 10. Samples of 10 bits take two bytes each, in the
+                                   order of the host. They also make pictures with 8 bits better if
+                                   these are multiplied by 4 first. qp means about the same quality
+                                   for both. */
 } Av2EncoderSettings;
 
 /* An encoded Temporal Unit (leb128 length-delimited OBUs).
@@ -157,7 +161,7 @@ void av2_default_encoder_settings(Av2EncoderSettings *settings);
 /* Opens an encoder. Returns AV2_OK and stores it in *out, or AV2_ERROR. */
 int av2_encoder_open(Av2Encoder **out, const Av2EncoderSettings *settings);
 
-/* Encodes one 8-bit YUV 4:2:0 frame (planes with arbitrary positive byte strides).
+/* Encodes one YUV 4:2:0 frame (planes with arbitrary positive byte strides).
  * Needs groups of one picture.
  * Chroma planes of odd sizes are rounded up. Decoders show pictures of the given size.
  * Returns AV2_OK and fills *out (release with av2_packet_unref()), or AV2_ERROR. */

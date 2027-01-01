@@ -1,4 +1,4 @@
-//! C API for the av2-vulkan encoder (8-bit YUV 4:2:0, length-delimited Temporal Units).
+//! C API for the av2-vulkan encoder (YUV 4:2:0 with 8 or 10 bits, length-delimited Temporal Units).
 
 #[cfg(not(feature = "encoder"))]
 use crate::AV2_ERROR;
@@ -32,6 +32,10 @@ pub struct Av2EncoderSettings {
     /// `1` lets a GPU decide more, which takes less than half of the time and a few percent more
     /// data (default `0`).
     pub fast: c_int,
+    /// `8` (default) or `10`. Samples of 10 bits take two bytes each, in the order of the host.
+    /// They also make pictures with 8 bits better if these are multiplied by 4 first. `qp` means
+    /// about the same quality for both.
+    pub bit_depth: c_int,
 }
 
 /// An encoded Temporal Unit (leb128 length-delimited OBUs).
@@ -71,6 +75,7 @@ mod imp {
     pub struct Av2Encoder {
         encoder: Encoder,
         group: usize,
+        sample_bytes: usize,
         picture: Picture,
         times: Times,
         ready: VecDeque<(Encoded, i64, i64)>,
@@ -155,8 +160,19 @@ mod imp {
                 _ => return Err("fast must be 0 or 1".into()),
             };
             crate::ALLOCATOR.set_limit(crate::ENCODER_CACHE);
-            let own = Settings { q_index: settings.qp, key_interval, group, fast };
-            let mut encoder = Encoder::new((width, height), 8, own).map_err(|e| e.to_string())?;
+            let bit_depth = match settings.bit_depth {
+                8 => 8,
+                10 => 10,
+                _ => return Err("bit_depth must be 8 or 10".into()),
+            };
+            if !(1..=255).contains(&settings.qp) {
+                return Err("qp must be 1 to 255".into());
+            }
+            // 24 more double the distance between levels.
+            let q_index = settings.qp + 24 * (bit_depth - 8);
+            let own = Settings { q_index, key_interval, group, fast };
+            let mut encoder =
+                Encoder::new((width, height), bit_depth as u8, own).map_err(|e| e.to_string())?;
             let use_device = |encoder: &mut Encoder| {
                 let name = settings.gpu_name;
                 let name = (!name.is_null())
@@ -177,6 +193,7 @@ mod imp {
             Ok(Self {
                 encoder,
                 group,
+                sample_bytes: if bit_depth > 8 { 2 } else { 1 },
                 picture,
                 times: Times::new(group),
                 ready: VecDeque::new(),
@@ -195,19 +212,25 @@ mod imp {
                 if data.is_null() {
                     return Err("input plane pointer is NULL".into());
                 }
-                if stride < plane.width as isize {
+                if stride < (plane.width * self.sample_bytes) as isize {
                     return Err("input plane stride is smaller than visible width".into());
                 }
             }
             for ((data, stride), plane) in planes.into_iter().zip(&mut self.picture.planes) {
-                let width = plane.width;
+                let (width, bytes) = (plane.width, self.sample_bytes);
                 for y in 0..plane.height {
                     // The caller promises that all rows are readable.
                     let row = unsafe {
-                        std::slice::from_raw_parts(data.offset(y as isize * stride), width)
+                        std::slice::from_raw_parts(data.offset(y as isize * stride), width * bytes)
                     };
                     let target = &mut plane.block_mut(0, y)[..width];
-                    target.iter_mut().zip(row).for_each(|(to, &from)| *to = from.into());
+                    if bytes == 1 {
+                        target.iter_mut().zip(row).for_each(|(to, &from)| *to = from.into());
+                    } else {
+                        let samples = row.as_chunks::<2>().0;
+                        let sample = |from: [u8; 2]| u16::from_ne_bytes(from).min(1023);
+                        target.iter_mut().zip(samples).for_each(|(to, &from)| *to = sample(from));
+                    }
                 }
             }
             if force_keyframe {
@@ -403,6 +426,7 @@ pub unsafe extern "C" fn av2_default_encoder_settings(settings: *mut Av2EncoderS
                     gpu_name: ptr::null(),
                     group: 1,
                     fast: 0,
+                    bit_depth: 8,
                 });
             }
         }
@@ -433,7 +457,7 @@ pub unsafe extern "C" fn av2_encoder_open(
     }
 }
 
-/// Encodes one 8-bit YUV 4:2:0 frame into a Temporal Unit [`Av2Packet`]. Needs groups of one
+/// Encodes one YUV 4:2:0 frame into a Temporal Unit [`Av2Packet`]. Needs groups of one
 /// picture.
 ///
 /// # Safety
@@ -464,7 +488,7 @@ pub unsafe extern "C" fn av2_encoder_encode_i420(
     }
 }
 
-/// Gives the encoder the next 8-bit YUV 4:2:0 frame, which it copies. Then call
+/// Gives the encoder the next YUV 4:2:0 frame, which it copies. Then call
 /// [`av2_encoder_receive_packet`] until it returns [`crate::AV2_EAGAIN`].
 ///
 /// # Safety

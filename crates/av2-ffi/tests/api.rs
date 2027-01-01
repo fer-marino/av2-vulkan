@@ -692,6 +692,7 @@ int main(void) {{
     assert(offsetof(Av2EncoderSettings, gpu_name) == {eset_gpu_name});
     assert(offsetof(Av2EncoderSettings, group) == {eset_group});
     assert(offsetof(Av2EncoderSettings, fast) == {eset_fast});
+    assert(offsetof(Av2EncoderSettings, bit_depth) == {eset_bit_depth});
 
     assert(sizeof(Av2Packet) == {pkt_size});
     assert(offsetof(Av2Packet, data) == {pkt_data});
@@ -746,6 +747,7 @@ int main(void) {{
         eset_gpu_name = std::mem::offset_of!(Av2EncoderSettings, gpu_name),
         eset_group = std::mem::offset_of!(Av2EncoderSettings, group),
         eset_fast = std::mem::offset_of!(Av2EncoderSettings, fast),
+        eset_bit_depth = std::mem::offset_of!(Av2EncoderSettings, bit_depth),
         pkt_size = std::mem::size_of::<Av2Packet>(),
         pkt_data = std::mem::offset_of!(Av2Packet, data),
         pkt_size_field = std::mem::offset_of!(Av2Packet, size),
@@ -1141,6 +1143,50 @@ fn encoder_groups_have_timestamps() {
             (_, after, interval) => after % interval == 0,
         };
         assert_eq!(keys, (0..COUNT).filter(is_key).map(pts_of).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn encoder_takes_ten_bits() {
+    let mut settings = MaybeUninit::<Av2EncoderSettings>::uninit();
+    unsafe { av2_default_encoder_settings(settings.as_mut_ptr()) };
+    let mut settings = unsafe { settings.assume_init() };
+    (settings.width, settings.height) = (64, 64);
+    (settings.bit_depth, settings.use_gpu, settings.qp) = (10, 0, 40);
+    let mut enc = ptr::null_mut::<Av2Encoder>();
+    assert_eq!(unsafe { av2_encoder_open(&mut enc, &settings) }, AV2_OK);
+    let luma: Vec<u16> = (0..64 * 64).map(|at| (at % 64 * 11 + at / 64 * 5) as u16).collect();
+    let chroma = [700u16; 32 * 32];
+    let (y, c) = (luma.as_ptr().cast::<u8>(), chroma.as_ptr().cast::<u8>());
+    let mut pkt = MaybeUninit::<Av2Packet>::uninit();
+    let encode = |stride| unsafe {
+        av2_encoder_encode_i420(enc, y, stride, c, 64, c, 64, 0, 0, pkt.as_mut_ptr())
+    };
+    let mut encode = encode;
+    assert_eq!(encode(64), AV2_ERROR);
+    assert_eq!(encode(128), AV2_OK);
+    let mut pkt = unsafe { pkt.assume_init() };
+    let dec = open(0).unwrap();
+    assert_eq!(unsafe { av2_send_data(dec, pkt.data, pkt.size) }, AV2_OK);
+    assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+    let mut pic = empty_picture();
+    assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_OK);
+    assert_eq!((pic.bpc, pic.sample_bytes), (10, 2));
+    for (i, row) in luma.chunks(64).enumerate() {
+        let shown = unsafe {
+            std::slice::from_raw_parts(
+                pic.data[0].cast::<u16>().offset(i as isize * pic.stride[0]),
+                64,
+            )
+        };
+        assert!(row.iter().zip(shown).all(|(a, b)| a.abs_diff(*b) < 24), "row {i}");
+    }
+    unsafe {
+        av2_picture_unref(&mut pic);
+        av2_packet_unref(&mut pkt);
+        av2_decoder_close(dec);
+        av2_encoder_close(enc);
     }
 }
 

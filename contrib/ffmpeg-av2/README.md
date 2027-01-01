@@ -11,7 +11,7 @@
   `av2_send_data_with_pts`, propagates CICP color metadata and SAR, supports
   8/10/12-bit layouts, and keeps the Vulkan context warm across seeks via
   `av2_decoder_flush`.
-- `libav2enc.c`: wraps `av2_encoder_*` for 8-bit YUV 4:2:0 encoding. The motion search runs
+- `libav2enc.c`: wraps `av2_encoder_*` for YUV 4:2:0 encoding with 8 or 10 bits. The motion search runs
   on the GPU if there is one, everything else on the CPU. Any picture size works.
 
 This directory includes:
@@ -75,9 +75,11 @@ ffmpeg -c:v libav2 -i input.ivf output.y4m
 # Remux raw .obu <-> .ivf without re-encoding
 ffmpeg -f av2obu -i input.obu -c:v copy output.ivf
 
-# Encode 8-bit YUV 4:2:0 to AV2 in IVF or raw .obu
-ffmpeg -i input.mp4 -c:v libav2 -qp 120 -g 30 -an output.ivf
-ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -g 30 -an -f av2obu output.obu
+# Encode YUV 4:2:0 to AV2 in IVF or raw .obu
+ffmpeg -i input.mp4 -c:v libav2 -qp 120 -an output.ivf
+# The same with 10 bits, which takes less data for the same quality also if the input has 8
+ffmpeg -i input.mp4 -pix_fmt yuv420p10 -c:v libav2 -qp 120 -an output.ivf
+ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -an -f av2obu output.obu
 ```
 
 ### Decoder options
