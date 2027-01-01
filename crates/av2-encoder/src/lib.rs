@@ -581,6 +581,7 @@ impl Past {
         frame.refs = self.decoder.refs().clone();
         let shown = av2_decoder::reconstruct(&frame, &refs, &mut |_, _| ())?.picture;
         let planes: [Plane; 3] = std::array::from_fn(|i| shown.planes[i].clone());
+        describe(&header, &refs, self.decoder.refs(), &planes);
         let errors = std::array::from_fn(|i| filters::squared_errors(&planes[i], &task.source[i]));
         Ok(Some((data, planes, errors)))
     }
@@ -820,5 +821,17 @@ mod tests {
         }
         assert!(COMPARED.load(Ordering::Relaxed) > 0);
         assert_eq!(context.validation_errors(), 0);
+    }
+}
+
+/// Debug
+pub fn describe(header: &FrameHeader, refs: &[Option<av2_decoder::Reference>], slots: &av2_bitstream::RefSlots, planes: &[Plane]) {
+    use std::hash::{Hash, Hasher, DefaultHasher};
+    let hash = |f: &dyn Fn(&mut DefaultHasher)| { let mut h = DefaultHasher::new(); f(&mut h); h.finish() % 1000000 };
+    println!("D {} planes {} header {}", header.order_hint, hash(&|h| planes.iter().for_each(|p| (0..p.height).for_each(|y| p.row(y)[..p.width].hash(h)))), hash(&|h| format!("{header:?}").hash(h)));
+    for (r, slot) in refs.iter().zip(&header.inter.as_ref().unwrap().ref_frame_idx) {
+        let r = r.as_ref().unwrap();
+        let s = slots[usize::from(*slot)].as_ref().unwrap();
+        println!("D {}   ref {} planes {} motion {} header {}", header.order_hint, r.picture.order_hint, hash(&|h| r.picture.planes.iter().for_each(|p| (0..p.height).for_each(|y| p.row(y)[..p.width].hash(h)))), hash(&|h| format!("{:?}", r.motion).hash(h)), hash(&|h| format!("{:?}", s.header).hash(h)));
     }
 }
