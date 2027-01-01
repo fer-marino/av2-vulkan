@@ -333,7 +333,19 @@ impl Quantizers {
         if count < PARITY_HIDING_THRESHOLD {
             return 0.0;
         }
-        let saved = -PARITY_BITS * self.lambda;
+        // The first level is coded as its half. What that saves grows with the level.
+        let first = LevelCosts::new(
+            0,
+            2 * (levels[1] + levels[stride]) + levels[stride + 1] + levels[2] + levels[2 * stride],
+        );
+        let coded = |level: i32| first.bits((level >> 1) as f32) + f32::from(level == 1);
+        let knobs = knobs();
+        let exact = knobs.exact;
+        let saved = if exact {
+            knobs.bits * self.lambda * (coded(levels[0]) - first.bits(levels[0] as f32)).min(0.0)
+        } else {
+            -knobs.bits * self.lambda
+        };
         if levels[0] & 1 == parity as i32 {
             return saved;
         }
@@ -357,8 +369,11 @@ impl Quantizers {
                 let costs = LevelCosts::new(x + y, near);
                 let error = |level: i32| (scaled - level as f32).powi(2);
                 let step = steps[usize::from(at > 0)];
+                let bits = |level: i32| {
+                    if exact && at == 0 { coded(level) } else { costs.bits(level as f32) }
+                };
                 let cost = (error(other) - error(level)) * step * step
-                    + self.lambda * (costs.bits(other as f32) - costs.bits(level as f32));
+                    + self.lambda * (bits(other) - bits(level));
                 if cost < best.0 {
                     best = (cost, at, other);
                 }
@@ -414,8 +429,30 @@ impl Quantizers {
     }
 }
 
-/// About how many bits it saves to hide the parity of a level
-const PARITY_BITS: f32 = 1.0;
+/// Settings to compare, read once
+pub struct Knobs {
+    /// K_PB: the saved bits, or how much of the estimate counts
+    bits: f32,
+    /// K_PE=1: estimates the saved bits from the level
+    exact: bool,
+    /// K_PF: 0 never hides, 1 in key frames only, 2 everywhere
+    pub frames: u32,
+}
+
+pub fn knobs() -> &'static Knobs {
+    static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    KNOBS.get_or_init(|| {
+        let get = |name, default| {
+            std::env::var(name).map_or(default, |v: String| v.parse::<f32>().unwrap())
+        };
+        Knobs {
+            bits: get("K_PB", 1.0),
+            exact: get("K_PE", 0.0) > 0.0,
+            frames: get("K_PF", 2.0) as u32,
+        }
+    })
+}
+
 /// Levels from this on do not always change the parity.
 const MOST_PARITY_LEVEL: i32 = 6;
 

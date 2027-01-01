@@ -567,7 +567,7 @@ impl Past {
         let source = task.source;
         let is_key = task.order_hint == 0;
         let mut header = self.header(task, place)?;
-        header.allow_parity_hiding = true;
+        header.allow_parity_hiding = recon::knobs().frames > u32::from(!is_key);
         // The parser prepares for the filter. The strengths do not change the symbols.
         header.cdef = Some(CdefParams {
             damping: 3,
