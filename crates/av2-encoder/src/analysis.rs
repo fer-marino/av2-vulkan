@@ -1576,7 +1576,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut best: Option<Block> = None;
-        for (_, i) in order.into_iter().take(MOTION_TRIALS) {
+        for (_, i) in order.into_iter().take(crate::knob("K_MT", MOTION_TRIALS as f32) as usize) {
             let (vectors, motion, bits) = found[i];
             let bits = self.quant.lambda * bits;
             let limit = best.as_ref().map_or(f32::INFINITY, |best| best.cost - bits);

@@ -487,7 +487,7 @@ fn known(
     let least_costs = costs.iter().zip(intra).map(|(costs, intra)| {
         // Source samples around a block predict it better than decoded ones, which makes up for the
         // modes that the device does not know.
-        (least(costs) + lambda).min(intra_cost(*intra, lambda))
+        (least(costs) + lambda * crate::knob("K_BK", 1.0)).min(intra_cost(*intra, lambda))
     });
     let limits = (margin, DIVISIONS);
     let is_reached = divide(areas, &mut known, (x, y), least_costs.collect(), lambda, limits);
@@ -547,7 +547,7 @@ fn divide(
     let mut ways = Vec::new();
     for &i in &areas.order {
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
-            let cost = parts.iter().map(|&part| costs[part]).sum::<f32>() + lambda * bits;
+            let cost = parts.iter().map(|&part| costs[part]).sum::<f32>() + lambda * bits * crate::knob("K_PW", 1.0);
             (cost, *partition, *bits)
         });
         ways.clear();
@@ -555,6 +555,8 @@ fn divide(
         ways.extend(divided);
         let best = *ways.iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("there is one");
         costs[i] = best.0;
+        let (w, h) = (areas.list[i].1.width(), areas.list[i].1.height());
+        let margin = if (w * h) as f32 <= crate::knob("K_MS", 4096.0) { margin } else { 0.0 };
         ways.retain(|way| way.0 <= best.0 * (1.0 + margin));
         ways.sort_by(|a, b| a.0.total_cmp(&b.0));
         let first = list.len();
