@@ -139,9 +139,10 @@ typedef struct Av2EncoderSettings {
     int fast;                   /* 1: let a GPU decide more, which takes less than half of the time
                                    and a few percent more data (default 0) */
     int bit_depth;              /* 8 (default) or 10. Samples of 10 bits take two bytes each, in the
-                                   order of the host. They also make pictures with 8 bits better if
-                                   these are multiplied by 4 first. qp means about the same quality
-                                   for both. */
+                                   order of the host. qp means about the same quality for both. */
+    int coded_bit_depth;        /* with how many bits the stream has the samples: 0 (default) for
+                                   bit_depth, or 10. Pictures with 8 bits take less data with 10,
+                                   but decoders then give pictures with 10. */
 } Av2EncoderSettings;
 
 /* An encoded Temporal Unit (leb128 length-delimited OBUs).

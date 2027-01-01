@@ -77,8 +77,6 @@ ffmpeg -f av2obu -i input.obu -c:v copy output.ivf
 
 # Encode YUV 4:2:0 to AV2 in IVF or raw .obu
 ffmpeg -i input.mp4 -c:v libav2 -qp 120 -an output.ivf
-# The same with 10 bits, which takes less data for the same quality also if the input has 8
-ffmpeg -i input.mp4 -pix_fmt yuv420p10 -c:v libav2 -qp 120 -an output.ivf
 ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -an -f av2obu output.obu
 ```
 
@@ -97,6 +95,7 @@ ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -an 
 | `qp` | `120` | Quantizer index (`1..=255`), more is smaller and worse |
 | `group` | `16` | Pictures coded together (`1..=16`). More take less data and less time, `1` has no delay |
 | `fast` | `1` | `1`: let the GPU decide more, which takes less than half of the time and a few percent more data. Without a GPU it changes nothing |
+| `bits` | `10` | Bits of each sample in the stream. Input with 8 bits takes 5 to 7% less data with `10`, but is then decoded as `yuv420p10`. `8` keeps `yuv420p` |
 | `gpu` | `1` | `0`: CPU only, `1`: GPU if available else CPU, `2`: GPU only |
 | `gpu_name` | `NULL` | Only use a Vulkan device whose name contains this substring |
 | `-g` | `240` | Pictures from one key frame to the next. Fewer make it faster to jump to a place, but take more data |

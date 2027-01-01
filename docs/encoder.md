@@ -141,10 +141,13 @@ luma to about 34 dB on key frames of the same film.
 With `AV2_ENC_GPU=1` on a Radeon 7900 XT and a Ryzen 5 5600X (6 cores), on 2027-01-01, with groups
 of 16 and `fast`, 129 pictures each:
 
-| pictures per second | `q` 140 | `q` 150 |
+| `q` 150 | 8 bits | 10 bits |
 | --- | --- | --- |
-| film, 1920x856 | 26 | 31 |
-| camera pan over a town, 1920x1080 | 22 | 24 |
+| film, 1920x856 | 31 per second | 33 per second |
+| camera pan over a town, 1920x1080 | 24 | 25 |
+
+Pictures with 8 bits take 5 to 7% less luma data and 9 to 11% less chroma data if they are coded with
+10 bits (`10bit`), at the same PSNR after rounding to 8 bits again.
 
 This takes about 1.6 GB of memory. Groups of 8 take 8 to 11% more data for about the same time. Before the last
 change `fast` took 11% more data than without for the film, and a third of the time; the change saves
