@@ -600,7 +600,9 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
             let samples = &reference.whole.data
                 [reference.whole.index(at.0 as i32 + col, at.1 as i32 + row)..];
             let stride = reference.whole.stride;
-            let sad = sad(block, source.stride, samples, stride, (SUPERBLOCK, SUPERBLOCK));
+            // Every second row is enough.
+            let size = (SUPERBLOCK, SUPERBLOCK / 2);
+            let sad = sad(block, 2 * source.stride, samples, 2 * stride, size);
             if sad < best.0 {
                 best = (sad, mv);
             }

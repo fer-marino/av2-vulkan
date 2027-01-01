@@ -30,7 +30,7 @@ still run on the CPU.
    with groups returns pictures up to three groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
-   average: if errors count twice as much, its index is 13 lower. Doing the same for each
+   average (the device compares the blocks with what predicts them): if errors count twice as much, its index is 13 lower. Doing the same for each
    superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
    up to 8 pictures around or after them, along their motion (`DenoisePass` does this on the device). At high quality this saves about
@@ -65,7 +65,8 @@ still run on the CPU.
    four groups of superblock rows one after the other, and the CPU begins with the first ones in the
    meantime. Where the squared error of the whole is
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
-   small film clips. The CPU then adds up the best way to divide
+   small film clips. With `fast`, these are 300 bits, and references that cost twice as much as
+   the best one around an area are not tried in it. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best, up to two
    divisions, and the kinds of motion within 20% of the best. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
