@@ -31,6 +31,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     if !b.is_inter { add("intra"); continue; }
                     if b.skip { add("skip"); }
                     let i = &b.inter;
+                    add(["f:reg","f:smooth","f:sharp","f:3","f:4"][(i.interp_filter as usize).min(4)]); add(["p0","p1","p2","p3","p4","p5","p6","p7"][i.mv_precision as usize & 7]);
                     if i.skip_mode { add("skipmode"); }
                     if i.ref_frame[0] > 6 { add("tip"); }
                     if i.ref_frame[1] >= 0 { add("comp"); }
@@ -54,6 +55,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let n = |p: &dyn Fn(u8) -> bool| parsed.tx_blocks.iter().filter(|t| p(t.plane)).flat_map(|t| t.coefs[0]).map(|r| parsed.coefs[r.start as usize..][..r.columns as usize * r.rows as usize].iter().filter(|&&c| c != 0).count()).sum::<usize>();
+                let pad: usize = parsed.tx_blocks.iter().filter(|t| t.y as usize >= if t.plane == 0 { 544 } else { 272 }).flat_map(|t| t.coefs[0]).map(|r| parsed.coefs[r.start as usize..][..r.columns as usize * r.rows as usize].iter().filter(|&&c| c != 0).count()).sum();
+                let padb = parsed.blocks.iter().filter(|b| b.mi_row as usize >= 136).count();
+                print!("pad coefs {pad} blocks {padb} ");
                 let (luma, chroma) = (n(&|p| p == 0), n(&|p| p > 0));
                 let list = |v: &std::collections::BTreeMap<&str, f32>| v.iter().map(|(k, v)| format!("{k} {v:.0}")).collect::<Vec<_>>().join(", ");
                 println!("{id} poc {} q {} blocks {} luma {luma} chroma {chroma} | {} | tx {}", header.order_hint, header.quant.base_q_idx, parsed.blocks.len(), list(&v), list(&tx));
