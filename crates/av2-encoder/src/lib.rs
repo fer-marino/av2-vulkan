@@ -626,7 +626,9 @@ impl Past {
         let analysis =
             analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.scratch);
         let key = match self.device.as_deref() {
-            Some(device) if is_key => Some(plan::Key::new(device, source, bit_depth, &quant)?),
+            Some(device) if is_key => {
+                Some(plan::Key::new(device, source, bit_depth, &quant, task.fast)?)
+            }
             _ => None,
         };
         let set_tip = |planes: [Plane; 3]| set_tip(&tip_planes.get_or_init(|| planes)[0]);
@@ -636,7 +638,7 @@ impl Past {
                 (Some(device), Some(inter), _) => {
                     plan::superblocks(device, inter, source, bit_depth, &quant, options, finish)
                 }
-                (Some(device), None, Some(key)) => key.superblocks(device, task.fast, finish),
+                (Some(device), None, Some(key)) => key.superblocks(device, finish),
                 _ => {
                     let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
                     (0..count).for_each(|i| finish(i, analysis::Known::default()));

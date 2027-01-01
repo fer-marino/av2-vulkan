@@ -181,8 +181,8 @@ fn intra_cost([luma, chroma]: [f32; 2], lambda: f32) -> f32 {
 }
 
 /// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
-/// 64 samples
-const WAYS: [usize; 3] = [4, 8, 8];
+/// 64 samples. Usually and with the fast setting, which has 0.8% more data for key frames
+const WAYS: [[usize; 3]; 2] = [[4, 8, 8], [2, 2, 2]];
 
 /// Ways that seem to cost more than this times the best are not tried.
 const MOST_LOSS: f32 = 1.03;
@@ -237,6 +237,7 @@ pub struct Key<'a> {
     source: &'a [Plane; 3],
     bit_depth: u32,
     lambda: f32,
+    fast: bool,
     numbers: PlanNumbers,
     schedule: Schedule,
 }
@@ -248,6 +249,7 @@ impl<'a> Key<'a> {
         source: &'a [Plane; 3],
         bit_depth: u32,
         quant: &Quantizers,
+        fast: bool,
     ) -> Result<Self, Error> {
         let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
         let areas = Areas::get();
@@ -272,27 +274,25 @@ impl<'a> Key<'a> {
         )?;
         let shape = |costs: &[[f32; 2]]| {
             let costs = costs.iter().map(|&costs| intra_cost(costs, quant.lambda)).collect();
-            shape(areas, costs, quant.lambda, WAYS)
+            shape(areas, costs, quant.lambda, WAYS[usize::from(fast)])
         };
         let shapes: Vec<Shape> = intra_costs.par_chunks(areas.list.len()).map(shape).collect();
         let schedule = Schedule::new(source, &shapes);
-        Ok(Self { source, bit_depth, lambda: quant.lambda, numbers, schedule })
+        Ok(Self { source, bit_depth, lambda: quant.lambda, fast, numbers, schedule })
     }
 
     /// Tries these. Passes the superblocks to `finish` as soon as they are complete.
-    pub fn superblocks(
-        &self,
-        device: &Passes,
-        fast: bool,
-        finish: &dyn Fn(usize, Known),
-    ) -> Result<(), Error> {
+    pub fn superblocks(&self, device: &Passes, finish: &dyn Fn(usize, Known)) -> Result<(), Error> {
         let schedule = &self.schedule;
         let complete = Cell::new(0);
         let next = |steps: usize, output: &TrialOutput| {
             let new = complete.replace(steps)..steps;
             for (i, end) in schedule.ends.iter().enumerate() {
                 if new.contains(&(end - 1)) {
-                    finish(i, Known::planned(schedule.planned(output, i, (self.lambda, fast))));
+                    finish(
+                        i,
+                        Known::planned(schedule.planned(output, i, (self.lambda, self.fast))),
+                    );
                 }
             }
         };
