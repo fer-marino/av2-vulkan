@@ -138,7 +138,7 @@ static const AVOption libav2_enc_options[] = {
     { "qp", "Quantizer index (1..255)",
       OFFSET(qp), AV_OPT_TYPE_INT, { .i64 = 120 }, 1, 255, VE },
     { "group", "Pictures coded together (1: no delay)",
-      OFFSET(group), AV_OPT_TYPE_INT, { .i64 = 8 }, 1, 16, VE },
+      OFFSET(group), AV_OPT_TYPE_INT, { .i64 = 16 }, 1, 16, VE },
     { "fast", "Let the GPU decide more: less than half of the time, a few percent more data",
       OFFSET(fast), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
     { "gpu", "GPU encode mode (0: CPU, 1: auto, 2: GPU only)",

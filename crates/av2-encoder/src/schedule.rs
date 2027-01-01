@@ -69,13 +69,12 @@ fn coding_order(count: usize) -> Vec<Vec<Step>> {
             [(*first, middle), (middle, *last)]
         });
         let halves: Vec<_> = halves.collect();
-        // No others refer to frames in parts of two. Those in long parts are too good references for
-        // each other.
+        // No others refer to frames in parts of two. Longer parts are good references for each other,
+        // but groups of 16 need these at the same time to keep a device busy.
         let longest = halves.iter().map(|(first, last)| last - first).max();
         let at_once = match longest {
             Some(..=2) => 4,
-            Some(..=4) => 2,
-            _ => 1,
+            _ => 2,
         };
         for parts in halves.chunks(at_once) {
             between(parts, level + 1, order);

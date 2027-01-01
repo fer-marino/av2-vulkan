@@ -114,6 +114,15 @@ fn groups_of_pictures() {
     check_group((131, 67), 10, 3, None);
 }
 
+/// There are enough places for the frames that are in use.
+#[test]
+fn groups_of_all_sizes() {
+    // The order of a group only depends on its size.
+    for group in [5, 7, 9, 12, 14, 16] {
+        check_pictures((64, 64), 8, (group, 0, 2 * group + 2), None);
+    }
+}
+
 #[test]
 fn groups_of_pictures_with_a_device() {
     let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
@@ -148,17 +157,27 @@ fn earlier_pictures_do_not_matter_with_a_device() {
     }
 }
 
-/// Checks that the decoder shows groups of pictures in order, as the encoder expects them. With a
-/// device, the encoder is fast.
+/// [`check_pictures`] with two key frames
 fn check_group(
-    size @ (width, height): (usize, usize),
+    size: (usize, usize),
     bit_depth: u8,
     group: usize,
     device: Option<&std::sync::Arc<av2_gpu::Context>>,
 ) {
+    check_pictures(size, bit_depth, (group, 13, 23), device);
+}
+
+/// Checks that the decoder shows groups of pictures in order, as the encoder expects them. With a
+/// device, the encoder is fast.
+fn check_pictures(
+    size @ (width, height): (usize, usize),
+    bit_depth: u8,
+    (group, key_interval, count): (usize, u32, usize),
+    device: Option<&std::sync::Arc<av2_gpu::Context>>,
+) {
     let large = picture(width + 40, height + 20, bit_depth);
     let fast = device.is_some();
-    let settings = Settings { q_index: 120, key_interval: 13, group, fast };
+    let settings = Settings { q_index: 120, key_interval, group, fast };
     let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
     if let Some(context) = device {
         encoder.use_device(context).unwrap();
@@ -176,11 +195,11 @@ fn check_group(
             expected[index] = Some(encoded.picture);
         }
     };
-    for i in 0..23 {
+    for i in 0..count {
         take(encoder.push(&moved(&large, size, i)).unwrap());
     }
     take(encoder.finish().unwrap());
-    assert_eq!((shown.len(), expected.len()), (23, 23));
+    assert_eq!((shown.len(), expected.len()), (count, count));
     for (i, (shown, expected)) in shown.iter().zip(&expected).enumerate() {
         let expected = expected.as_ref().expect("a coded picture");
         for (shown, expected) in shown.planes.iter().zip(&expected.planes) {
