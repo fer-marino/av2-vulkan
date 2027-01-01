@@ -40,13 +40,15 @@ pub fn choose(
         (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], deltas, None);
         header
     };
+    let few = std::env::var_os("K_FI").is_some();
     let headers = DEBLOCK_DELTAS.map(|delta| with_deblock([delta; 4]));
+    let headers = &headers[..if few { 3 } else { 6 }];
     let errors = match &mut device {
         Some(device) => {
             device.start(frame, planes, source)?;
-            device.errors(frame, None, &headers, Stage::Deblocking)?
+            device.errors(frame, None, headers, Stage::Deblocking)?
         }
-        None => on_host(planes, &headers),
+        None => on_host(planes, headers),
     };
     let chosen: [usize; 3] = std::array::from_fn(|i| best(&errors, i..i + 1));
     let deltas = [chosen[0], chosen[0], chosen[1], chosen[2]].map(|i| DEBLOCK_DELTAS[i]);
@@ -54,7 +56,7 @@ pub fn choose(
     let deblocked = if device.is_some() { Vec::new() } else { run(planes, &deblocking) };
 
     // The primary strengths, then the secondary ones
-    const PRIMARY: [u8; 9] = [0, 1, 2, 3, 4, 6, 8, 11, 15];
+    let all_primary: &[u8] = if few { &[0, 1, 2, 4, 8] } else { &[0, 1, 2, 3, 4, 6, 8, 11, 15] };
     let damping = 3 + (header.quant.base_q_idx / 64).clamp(0, 3) as u8;
     let with_cdef = |strength: CdefStrength| {
         let mut header = header.clone();
@@ -63,18 +65,21 @@ pub fn choose(
         header
     };
     let mut strength = CdefStrength { y_pri: 0, y_sec: 0, uv_pri: 0, uv_sec: 0 };
-    let headers = PRIMARY.map(|v| with_cdef(CdefStrength { y_pri: v, uv_pri: v, ..strength }));
+    let headers: Vec<_> = (all_primary.iter())
+        .map(|&v| with_cdef(CdefStrength { y_pri: v, uv_pri: v, ..strength }))
+        .collect();
     let errors = match &mut device {
         Some(device) => device.errors(frame, Some(&deblocking), &headers, Stage::Cdef)?,
         None => on_host(&deblocked, &headers),
     };
-    strength.y_pri = PRIMARY[best(&errors, 0..1)];
-    strength.uv_pri = PRIMARY[best(&errors, 1..3)];
+    strength.y_pri = all_primary[best(&errors, 0..1)];
+    strength.uv_pri = all_primary[best(&errors, 1..3)];
     let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
     let headers = secondary.map(with_cdef);
+    let headers = &headers[..if few { 3 } else { 4 }];
     let errors = match &mut device {
-        Some(device) => device.errors(frame, None, &headers, Stage::Cdef)?,
-        None => on_host(&deblocked, &headers),
+        Some(device) => device.errors(frame, None, headers, Stage::Cdef)?,
+        None => on_host(&deblocked, headers),
     };
     // The strengths of luma do not change chroma.
     let (luma, chroma) = (best(&errors, 0..1), best(&errors, 1..3));

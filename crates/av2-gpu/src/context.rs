@@ -211,7 +211,9 @@ impl Context {
         let mut queues = vec![queue_info(family, &priorities)];
         queues.extend(copy_family.map(|family| queue_info(family, &[1.0])));
         // Verified in select_device().
-        let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut features = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .subgroup_size_control(true);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .vulkan_memory_model(true)

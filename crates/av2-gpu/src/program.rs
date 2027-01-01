@@ -176,11 +176,20 @@ impl Program {
         let entry = |i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4);
         let entries: Vec<_> = (0..constants.len() as u32).map(entry).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        // K_SG: the size of subgroups, for the shaders whose names contain K_SN
+        let wanted = std::env::var("K_SG").ok().and_then(|v| v.parse().ok());
+        let names = std::env::var("K_SN").unwrap_or_default();
+        let wanted = wanted.filter(|_| names.split(',').any(|name| shader.name.contains(name)));
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(wanted.unwrap_or(0));
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main")
             .specialization_info(&specialization);
+        if wanted.is_some() {
+            stage = stage.push_next(&mut size);
+        }
         let info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout)
