@@ -1,6 +1,6 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
-use super::{MV_LIMIT, Mv, SLICE_ROWS, SLICE_ROWS8, SavedRows};
+use super::{MV_LIMIT, Mv, SLICE_ROWS, SLICE_ROWS8, SavedMv, SavedRows};
 use crate::inter_header::RESTRICTED;
 use crate::{CodedFrame, FrameType, InterHeader, REFS_PER_FRAME, TipFrameMode, relative_dist};
 use av2_dsp::math::round2_signed;
@@ -683,16 +683,10 @@ impl UnitTrajectories<'_> {
     }
 }
 
-/// What the projection does for all blocks of a row with the same motion vector.
-#[derive(Clone, Copy)]
-struct Step {
-    /// The index where the row starts that they move to.
-    row: usize,
-    /// How far they move, in units of 8 samples.
-    cols: i32,
-    to_target: bool,
-    mv: FieldMv,
-}
+/// Motion vectors that [`Band::project_frame`] handles at once.
+const LANES: usize = 8;
+/// In place of the distance of a reference that does not matter.
+const NO_OFFSET: i16 = i16::MIN;
 
 /// A row of superblocks, or of parts of them. Motion vectors never move to another
 /// band, so that bands can be handled in parallel.
@@ -707,41 +701,82 @@ struct Band<'a> {
 
 impl Band<'_> {
     /// The projection process of section 7.9.3 without the trajectories.
+    ///
+    /// Like load_tmvs_refs for AVX2 in dav2d by Ronald S. Bultje, this finds the
+    /// destinations of several motion vectors at once without branches, so that the compiler
+    /// can use SIMD instructions, and then stores those that are valid.
     fn project_frame(&mut self, projection: &PreparedProjection) {
+        match self.layout.step {
+            1 => self.project_steps::<1>(projection),
+            _ => self.project_steps::<2>(projection),
+        }
+    }
+
+    /// [`Band::project_frame`] for a ProjStep.
+    fn project_steps<const STEP: usize>(&mut self, projection: &PreparedProjection) {
         let &PreparedProjection { backward, target, ref ends, .. } = projection;
         let Some(saved) = projection.saved_at(self.top) else { return };
         let sign = if backward { -1 } else { 1 };
         let list = usize::from(backward);
-        let layout = self.layout;
-        for row in (0..layout.rows).step_by(layout.step) {
-            let entries = saved.row(self.top + row);
-            // Neighbors often belong to the same block.
-            let mut last = None;
-            let mut step = None;
-            for (col, entry) in entries.iter().enumerate().step_by(layout.step) {
-                let key = (entry.refs[list], entry.mvs[list]);
-                if last != Some(key) {
-                    last = Some(key);
-                    step = usize::try_from(key.0).ok().and_then(|i| ends.get(i)).and_then(|end| {
-                        let offset = end.offset?;
-                        let mv = key.1.map(i32::from);
-                        let moved = scale(mv, end.to_current);
-                        Some(Step {
-                            row: layout.sampled_row(row as i32, moved[0])? * layout.cols,
-                            cols: moved[1] / 64,
-                            to_target: target.is_some() && target == end.reference,
-                            mv: FieldMv::new(mv.map(|v| v * sign), offset),
-                        })
-                    });
+        let Layout { unit_log2, rows, cols, .. } = self.layout;
+        // What happens with motion vectors to each reference. The last entry is for none.
+        let mut factors = [0; 8];
+        let mut offsets = [NO_OFFSET; 8];
+        let mut to_target = [false; 8];
+        for (i, end) in ends.iter().enumerate().take(REFS_PER_FRAME) {
+            factors[i] = end.to_current;
+            offsets[i] = end.offset.map_or(NO_OFFSET, |offset| offset as i16);
+            to_target[i] = target.is_some() && target == end.reference;
+        }
+        let size = 1 << unit_log2;
+        let margin = if STEP > 1 { size } else { size / 2 };
+        let aligned = (STEP as i32).wrapping_neg();
+        for row in (0..rows).step_by(STEP) {
+            let entries = &saved.row(self.top + row)[..cols];
+            for first in (0..cols).step_by(LANES * STEP) {
+                let mut ends = [7u8; LANES];
+                let (mut mv_rows, mut mv_cols) = ([0i32; LANES], [0i32; LANES]);
+                let mut load = |lane: usize, entry: &SavedMv| {
+                    ends[lane] = (entry.refs[list] as u8).min(7);
+                    let mv = entry.mvs[list];
+                    (mv_rows[lane], mv_cols[lane]) = (mv[0].into(), mv[1].into());
+                };
+                if let Some(entries) = entries.get(first..first + LANES * STEP) {
+                    (0..LANES).for_each(|lane| load(lane, &entries[lane * STEP]));
+                } else {
+                    let rest = entries[first..].iter().step_by(STEP);
+                    rest.enumerate().for_each(|(lane, entry)| load(lane, entry));
                 }
-                let Some(step) = step else { continue };
-                let Some(to) = layout.sampled_col(col as i32, step.cols) else { continue };
-                if !layout.close_cols(to as i32).contains(&(col as i32)) {
+                let offsets = ends.map(|end| offsets[usize::from(end & 7)]);
+                if offsets == [NO_OFFSET; LANES] {
                     continue;
                 }
-                let old = &mut self.mvs[step.row + to];
-                if old.mv == NOTHING || (step.to_target && old.offset != step.mv.offset) {
-                    *old = step.mv;
+                let scales = ends.map(|end| factors[usize::from(end & 7)]);
+                let first = first as i32;
+                let mut to = [0i32; LANES];
+                let mut valid = [0i32; LANES];
+                for lane in 0..LANES {
+                    let [down, right] = scale([mv_rows[lane], mv_cols[lane]], scales[lane]);
+                    let col = first + (lane * STEP) as i32;
+                    let (to_row, to_col) = (row as i32 + down / 64, col + right / 64);
+                    let start = (to_col & aligned) & -size;
+                    let inside = (to_row >= 0) & (to_row < rows as i32);
+                    let inside = inside & (to_col >= 0) & (to_col < cols as i32);
+                    let close = (col >= start - margin) & (col < start + size + margin);
+                    valid[lane] = i32::from(inside & close);
+                    to[lane] = (to_row & aligned) * cols as i32 + (to_col & aligned);
+                }
+                for lane in 0..LANES {
+                    let end = usize::from(ends[lane] & 7);
+                    let offset = offsets[lane];
+                    if valid[lane] == 0 || offset == NO_OFFSET {
+                        continue;
+                    }
+                    let old = &mut self.mvs[to[lane] as usize];
+                    if old.mv == NOTHING || (to_target[end] && old.offset != offset) {
+                        let mv = [mv_rows[lane] * sign, mv_cols[lane] * sign];
+                        *old = FieldMv { mv: pack(mv), offset };
+                    }
                 }
             }
         }
