@@ -104,6 +104,8 @@ const INTRA_TRIALS: usize = 3;
 
 /// The same for ways to predict a block from other pictures
 const MOTION_TRIALS: usize = 4;
+/// The same for fast encoding
+const FAST_MOTION_TRIALS: usize = 3;
 
 pub fn tx_size(site: &Site) -> TxSize {
     TxSize::all().find(|tx| tx.dims() == (site.w, site.h)).expect("4 to 64")
@@ -400,6 +402,8 @@ pub struct Known {
     pub kinds: HashMap<Area, [bool; 6]>,
     /// Where intra modes are not worth a trial
     pub never_intra: HashSet<Area>,
+    /// Whether fewer trials are enough
+    pub is_fast: bool,
     /// Good warps for a reference
     pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
@@ -1451,6 +1455,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
         let tip_starts = known.starts.last().copied().unwrap_or_default();
+        let most = if known.is_fast { FAST_MOTION_TRIALS } else { MOTION_TRIALS };
         let Known { searches, pairs, tips, trials, rough, fits, kinds, warps: models, .. } = known;
         let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
@@ -1576,7 +1581,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut best: Option<Block> = None;
-        for (_, i) in order.into_iter().take(MOTION_TRIALS) {
+        for (_, i) in order.into_iter().take(most) {
             let (vectors, motion, bits) = found[i];
             let bits = self.quant.lambda * bits;
             let limit = best.as_ref().map_or(f32::INFINITY, |best| best.cost - bits);

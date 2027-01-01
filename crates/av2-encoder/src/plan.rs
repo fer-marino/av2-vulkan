@@ -15,18 +15,30 @@ use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
-/// the costs are only estimates.
-const MARGIN: f32 = 0.05;
+/// How far the CPU trusts the costs of the device, which are only estimates
+struct Trust {
+    /// Ways to divide an area whose costs exceed the least by up to this part of it are tried.
+    margin: f32,
+    /// In areas with more samples only the best way is tried, because these take the most time.
+    largest: usize,
+    /// Kinds of motion whose costs exceed the least by up to this part of it are tried.
+    kind_margin: f32,
+    /// About how many bits each block takes that the device does not count
+    block_bits: f32,
+    /// A factor for the bits of [`PARTITIONS`]
+    division_bits: f32,
+}
+
+const TRUST: Trust =
+    Trust { margin: 0.05, largest: 64 * 64, kind_margin: 0.2, block_bits: 1.0, division_bits: 1.0 };
+/// The same for fast encoding
+const FAST_TRUST: Trust =
+    Trust { margin: 0.1, largest: 16 * 16, kind_margin: 0.15, block_bits: 3.0, division_bits: 2.0 };
 /// Areas are not divided if their squared error is worth fewer bits than this, because motion of
 /// parts removes only a part of the error.
 const DIVIDED_BITS: f32 = 160.0;
 /// How many ways to divide an area are tried at most
 const DIVISIONS: usize = 2;
-/// Kinds of motion whose costs exceed the least by up to this part of it are tried.
-const KIND_MARGIN: f32 = 0.2;
-/// The same for fast encoding, which trusts the estimates more
-const FAST_KIND_MARGIN: f32 = 0.05;
 /// No warps are looked for if the error that motion leaves is worth fewer bits than this.
 const WARP_BITS: f32 = 30.0;
 /// For [`PlanNumbers::most_loss`]: all references are tried everywhere.
@@ -434,7 +446,7 @@ pub fn superblocks(
     let first = |part: usize| part * rows / count_parts * columns;
     let parts: Vec<_> = (0..count_parts).map(|part| first(part)..first(part + 1)).collect();
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let margins = if fast { [0.0, FAST_KIND_MARGIN] } else { [MARGIN, KIND_MARGIN] };
+    let trust = if fast { FAST_TRUST } else { TRUST };
     let input = PlanInput {
         pictures: &pictures,
         stored: &stored,
@@ -447,7 +459,7 @@ pub fn superblocks(
         wanted: Wanted::All,
         parts: &parts,
     };
-    let limits = (quant.lambda, margins);
+    let limits = (quant.lambda, &trust);
     // This has the pass, so it must not wait for threads of rayon.
     let finish = |part: std::ops::Range<usize>, mut output: PlanOutput| {
         if let Some(tip) = output.tip.take() {
@@ -455,7 +467,9 @@ pub fn superblocks(
         }
         for (i, superblock) in part.enumerate() {
             let at = position(superblock);
-            finish(superblock, known(areas, &output, i, at, &single_costs, limits));
+            let mut known = known(areas, &output, i, at, &single_costs, limits);
+            known.is_fast = fast;
+            finish(superblock, known);
         }
     };
     Ok(device.plans.with(level, |pass| pass.run(&input, finish))?)
@@ -463,14 +477,14 @@ pub fn superblocks(
 
 /// What is known about a superblock, which has the number `superblock` in its part. `single_costs`
 /// are those of each reference. Ways to divide areas and kinds of motion are kept
-/// up to the two `margins`.
+/// as `trust` says.
 fn known(
     areas: &Areas,
     output: &PlanOutput,
     superblock: usize,
     (x, y): (usize, usize),
     single_costs: &[f32],
-    (lambda, [margin, kind_margin]): (f32, [f32; 2]),
+    (lambda, trust): (f32, &Trust),
 ) -> Known {
     let count = areas.list.len();
     let references = output.found.len() / output.pairs.len();
@@ -487,10 +501,9 @@ fn known(
     let least_costs = costs.iter().zip(intra).map(|(costs, intra)| {
         // Source samples around a block predict it better than decoded ones, which makes up for the
         // modes that the device does not know.
-        (least(costs) + lambda).min(intra_cost(*intra, lambda))
+        (least(costs) + lambda * trust.block_bits).min(intra_cost(*intra, lambda))
     });
-    let limits = (margin, DIVISIONS);
-    let is_reached = divide(areas, &mut known, (x, y), least_costs.collect(), lambda, limits);
+    let is_reached = divide(areas, &mut known, (x, y), least_costs.collect(), lambda, trust);
     for i in (0..count).filter(|&i| is_reached[i]) {
         let (area, at) = (area(i), superblock * count + i);
         let found = &output.found[at * references..][..references];
@@ -515,7 +528,7 @@ fn known(
     for i in (0..count).filter(|&i| is_reached[i]) {
         let kinds = costs[i];
         if least(&kinds) < UNKNOWN {
-            let most = least(&kinds) * (1.0 + kind_margin);
+            let most = least(&kinds) * (1.0 + trust.kind_margin);
             known.kinds.insert(area(i), kinds.map(|cost| cost <= most));
         }
         if intra_cost(intra[i], lambda) > least(&kinds) * (1.0 + INTRA_MARGIN) {
@@ -526,7 +539,7 @@ fn known(
 }
 
 /// Finds good ways to divide each area. `costs` are those of whole areas. The others exceed the
-/// best by up to `margin`, and there are up to `most` that do divide the area. Returns which areas
+/// best by as much as `trust` allows, and up to `DIVISIONS` divide the area. Returns which areas
 /// these lead to; `known` gets only the ways for them.
 fn divide(
     areas: &Areas,
@@ -534,7 +547,7 @@ fn divide(
     (x, y): (usize, usize),
     mut costs: Vec<f32>,
     lambda: f32,
-    (margin, most): (f32, usize),
+    trust: &Trust,
 ) -> Vec<bool> {
     let area = |i: usize| {
         let (at, size) = areas.list[i];
@@ -547,7 +560,8 @@ fn divide(
     let mut ways = Vec::new();
     for &i in &areas.order {
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
-            let cost = parts.iter().map(|&part| costs[part]).sum::<f32>() + lambda * bits;
+            let cost = parts.iter().map(|&part| costs[part]).sum::<f32>();
+            let cost = cost + lambda * bits * trust.division_bits;
             (cost, *partition, *bits)
         });
         ways.clear();
@@ -555,11 +569,14 @@ fn divide(
         ways.extend(divided);
         let best = *ways.iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("there is one");
         costs[i] = best.0;
+        let size = areas.list[i].1;
+        let is_small = size.width() * size.height() <= trust.largest;
+        let margin = if is_small { trust.margin } else { 0.0 };
         ways.retain(|way| way.0 <= best.0 * (1.0 + margin));
         ways.sort_by(|a, b| a.0.total_cmp(&b.0));
         let first = list.len();
         let good = ways.iter().map(|way| way.1);
-        list.extend(good.clone().filter(|way| *way != Partition::None).take(most));
+        list.extend(good.clone().filter(|way| *way != Partition::None).take(DIVISIONS));
         list.extend(good.filter(|way| *way == Partition::None));
         found[i] = ((best.1, best.2), first..list.len());
     }

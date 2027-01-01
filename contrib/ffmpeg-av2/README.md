@@ -97,7 +97,7 @@ ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -g 3
 | `fast` | `1` | `1`: let the GPU decide more, which takes less than half of the time and a few percent more data. Without a GPU it changes nothing |
 | `gpu` | `1` | `0`: CPU only, `1`: GPU if available else CPU, `2`: GPU only |
 | `gpu_name` | `NULL` | Only use a Vulkan device whose name contains this substring |
-| `-g` | `12` | Keyframe interval, FFmpeg's own default |
+| `-g` | `240` | Pictures from one key frame to the next. Fewer make it faster to jump to a place, but take more data |
 
 The same `qp` gives better pictures and larger files with groups: for one film clip 4.6 dB more with
 groups of 8 than with single pictures, for 1.9 times the size. Take a higher `qp` for the same size.

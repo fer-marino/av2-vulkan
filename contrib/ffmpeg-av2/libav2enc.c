@@ -155,6 +155,12 @@ static const AVClass libav2_enc_class = {
     .version    = LIBAVUTIL_VERSION_INT,
 };
 
+/* FFmpeg's own default is a key frame for every 12 pictures, which takes much more data. */
+static const FFCodecDefault libav2_enc_defaults[] = {
+    { "g", "240" },
+    { NULL }
+};
+
 const FFCodec ff_libav2_encoder = {
     .p.name         = "libav2",
     CODEC_LONG_NAME("av2-vulkan AV2 encoder"),
@@ -163,6 +169,7 @@ const FFCodec ff_libav2_encoder = {
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
     .p.pix_fmts     = (const enum AVPixelFormat[]){ AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE },
     .p.priv_class   = &libav2_enc_class,
+    .defaults       = libav2_enc_defaults,
     .priv_data_size = sizeof(Libav2EncContext),
     .init           = libav2_enc_init,
     .close          = libav2_enc_close,

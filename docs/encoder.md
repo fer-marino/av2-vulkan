@@ -68,7 +68,8 @@ still run on the CPU.
    small film clips. With `fast`, these are 300 bits, and references that cost twice as much as
    the best one around an area are not tried in it. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best, up to two
-   divisions, and the kinds of motion within 20% of the best. Of all vectors
+   divisions, and the kinds of motion within 20% of the best. With `fast`, these are ways within 10%
+   for areas of up to 256 samples, only the best way for others, and kinds within 15%. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
    are coded to compare them. This takes about 4 to 6% more data in
    groups of 16 pictures. The ways to divide a whole superblock are
@@ -137,11 +138,17 @@ luma to about 34 dB on key frames of the same film.
 
 ## Speed
 
-With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2027-01-01: 129 pictures of the
-same film with 1920x856 samples (`q` 140, groups of 8) take 4.3 seconds with `fast`, or 30 pictures
-per second, and 1.3 GB of memory. The GPU is busy for about three quarters of the time, and 8 to 9
-threads of the CPU run. The first second goes to the key frame, so that longer clips are faster.
-Without `fast`, 33 pictures take 5.0 seconds, 5% less data and 0.1 dB more luma PSNR.
+With `AV2_ENC_GPU=1` on a Radeon 7900 XT and a Ryzen 5 5600X (6 cores), on 2027-01-01, with groups
+of 16 and `fast`, 129 pictures each:
+
+| pictures per second | `q` 140 | `q` 150 |
+| --- | --- | --- |
+| film, 1920x856 | 26 | 31 |
+| camera pan over a town, 1920x1080 | 22 | 24 |
+
+This takes about 1.6 GB of memory. Groups of 8 take 8 to 11% more data for about the same time. Before the last
+change `fast` took 11% more data than without for the film, and a third of the time; the change saves
+3 to 4% of it.
 
 ## What is missing
 
