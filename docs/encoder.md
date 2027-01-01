@@ -19,7 +19,7 @@ still run on the CPU.
    of each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). The last
    picture of a group has up to 5 references, and the others have the 4 nearest and best ones.
-   The device keeps the pictures of these.
+   The device gets each picture once, and keeps it as long as it is needed.
    The stream has the last picture of a group before the other pictures of the group before it.
    Each frame starts as soon as the frames that it can refer to are done: for the last picture of a
    group those before the other pictures of the group before, and for the others the steps before
@@ -138,10 +138,10 @@ luma to about 34 dB on key frames of the same film.
 ## Speed
 
 With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2027-01-01: 129 pictures of the
-same film with 1920x856 samples (`q` 140, groups of 8) take 5.5 seconds with `fast`, or 23 pictures
-per second, and 1.7 GB of memory. The GPU is busy for about three quarters of the time, and 9 to 10
+same film with 1920x856 samples (`q` 140, groups of 8) take 5.1 seconds with `fast`, or 25 pictures
+per second, and 1.3 GB of memory. The GPU is busy for about three quarters of the time, and 9 to 10
 threads of the CPU run. The first second goes to the key frame, so that longer clips are faster.
-Without `fast`, 33 pictures take 5.6 seconds, 5% less data and 0.1 dB more luma PSNR.
+Without `fast`, 33 pictures take 5.0 seconds, 5% less data and 0.1 dB more luma PSNR.
 
 ## What is missing
 

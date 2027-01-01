@@ -649,7 +649,7 @@ impl Past {
                 let expected = inter.interpolated(i, &source[i], bit_depth);
                 assert!((0..plane.height).all(|y| plane.row(y) == expected.row(y)), "plane {i}");
             }
-            tests::COMPARED.fetch_add(1, Ordering::Relaxed);
+            tests::COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
