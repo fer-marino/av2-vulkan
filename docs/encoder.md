@@ -110,8 +110,9 @@ still run on the CPU.
 4. `coder.rs` and `TileSymbols` in the bitstream crate turn the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
-5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
-   keeps the best ones. With a GPU, these trials run on it.
+5. `filters.rs` tries parameters of the deblocking filter, CDEF and the guided detail filter for the
+   whole frame, and keeps the best ones. With a GPU, these trials run on it. Only samples that are
+   shown count: frames are padded to whole superblocks, and the padding can have large errors.
 6. The next frames refer to the filtered samples. The CPU decoder only follows the headers and the
    motion of the frame.
 
@@ -120,8 +121,8 @@ from luma of all kinds, a quantizer of its own for chroma, CDFs from the last fr
 to 5 reference frames, compound prediction by averages, TIP frames and blocks, warps (those of
 neighbors, or with two or four new parameters), vectors of 1/4 or 1/8 sample with candidates from
 the motion of the references, transforms with 4 to 64 samples (DCT
-and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
-with one strength per frame. The sequence turns all other tools off.
+and both directions of the ADST, with a secondary transform for intra blocks), deblocking, CDEF
+and the guided detail filter with one strength per frame. The sequence turns all other tools off.
 
 `ForwardPass` in `crates/av2-gpu`, the forward DCT and quantization on the GPU, has the scale
 that the decoder expects, but the encoder does not use it yet.
