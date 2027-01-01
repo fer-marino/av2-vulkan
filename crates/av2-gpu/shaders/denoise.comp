@@ -25,6 +25,7 @@ layout(std430, binding = 4) buffer Sums { vec2 sums[]; };
 const int BINS = 1024;
 layout(std430, binding = 5) buffer Counts {
     float noise[4]; // the variance in both pictures, for each plane
+    float own_noise[16]; // what the luma of each other picture would mean
     uint counts[];  // for each plane and bin
 };
 // Two samples in each word, without borders
@@ -40,6 +41,9 @@ const float BINS_PER_OCTAVE = 32.0;
 const float FIRST = 1.0 / 64.0;
 // Every how many samples one counts
 const int DISTANCE = 7;
+// A picture with more noise than this, for 8 bits, or this many times the least has other contents.
+const float MOST_NOISE = 30.0;
+const float MOST_TIMES = 8.0;
 // The share of these whose differences are noise alone
 const float QUIET = 0.4;
 // The weight of a picture that differs by noise alone. More than 1 makes up for the noise that is
@@ -89,6 +93,16 @@ vec4 sum5(vec4 a, vec4 b) {
     return a + vec4(a.yzw, b.x) + vec4(a.zw, b.xy) + vec4(a.w, b.xyz) + b;
 }
 
+// The variance that is 1 for 8 bits
+float unit_noise() {
+    return exp2(2.0 * float(BIT_DEPTH - 8));
+}
+
+// Whether the other picture seems to belong to another scene
+bool is_foreign() {
+    return own_noise[other] > min(MOST_NOISE * unit_noise(), MOST_TIMES * max(noise[0], unit_noise()));
+}
+
 // Adds 4x4 samples of the other picture. They share most of the samples around them.
 void add_unit(ivec2 at) {
     ivec2 size = ivec2(source_plane.width, source_plane.height);
@@ -116,12 +130,13 @@ void add_unit(ivec2 at) {
         rows[y] = sum5(a * a, b * b);
     }
     vec4 in_row = sum5(has_a, has_b);
+    bool has_same = !is_foreign();
     [[unroll]] for (int y = 0; y < 4; y++) {
         vec4 sum = rows[y] + rows[y + 1] + rows[y + 2] + rows[y + 3] + rows[y + 4];
         int in_column = min(at.y + y + 2, size.y - 1) - max(at.y + y - 2, 0) + 1;
         // Differences like those of noise do not matter.
         vec4 excess = max(sum / (in_row * float(in_column)) / noise[plane] - 1.0, 0.0);
-        vec4 weight = SHARE * exp(-excess / TOLERANCE);
+        vec4 weight = has_same ? SHARE * exp(-excess / TOLERANCE) : vec4(0.0);
         int to = first + (at.y + y) * size.x + at.x;
         [[unroll]] for (int x = 0; x < 4; x++) {
             vec2 before = other == 0 ? vec2(own[y][x], 1.0) : sums[to + x];
@@ -139,7 +154,11 @@ void find_noise() {
     for (uint below = counts[start]; below <= quiet && bin < BINS - 1; below += counts[start + bin]) {
         bin++;
     }
-    noise[plane] = max(FIRST * exp2((float(bin) + 0.5) / BINS_PER_OCTAVE), 0.1);
+    float found = max(FIRST * exp2((float(bin) + 0.5) / BINS_PER_OCTAVE), 0.1);
+    // One of the nearest two may belong to another scene.
+    if (other < 2) noise[plane] = min(min(noise[plane], found), MOST_NOISE * unit_noise());
+    if (plane == 0) own_noise[other] = found;
+    for (int i = 0; i < BINS; i++) counts[start + i] = 0;
 }
 
 void main() {

@@ -18,6 +18,10 @@ const SHARE: f32 = 1.5;
 /// How many times the noise a difference has to exceed it to lower the weight to 1/e
 const TOLERANCE: f32 = 3.0;
 
+/// A picture with more noise than this, for 8 bits, or this many times the least has other contents.
+const MOST_NOISE: f32 = 30.0;
+const MOST_TIMES: f32 = 8.0;
+
 /// The share of the samples whose differences count as noise alone
 const QUIET: f32 = 0.4;
 
@@ -81,19 +85,28 @@ fn average(input: &DenoiseInput) -> [Plane; 3] {
     let moved: Vec<Vec<(Vec<f32>, Vec<f32>)>> =
         PREPARING.run(|| others.par_iter().zip(vectors).map(moved).collect());
 
+    // The variance of the noise in both pictures
+    let noise = |planes: &Vec<(Vec<f32>, Vec<f32>)>, i: usize| {
+        let mut sorted: Vec<f32> = planes[i].1.iter().step_by(7).copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        sorted[(sorted.len() as f32 * QUIET) as usize].max(0.1)
+    };
+    let unit = (1 << (2 * (bit_depth - 8))) as f32;
+    let most = MOST_NOISE * unit;
+    // One of the nearest two may belong to another scene.
+    let least = |i: usize| moved.iter().take(2).map(|planes| noise(planes, i)).fold(most, f32::min);
+    let limit = most.min(MOST_TIMES * least(0).max(unit));
+    let is_same: Vec<bool> = moved.iter().map(|planes| noise(planes, 0) <= limit).collect();
+
     std::array::from_fn(|i| {
         let mut plane = source[i].clone();
-        let Some(nearest) = moved.first() else { return plane };
-        // The variance of the noise in both pictures
-        let mut sorted: Vec<f32> = nearest[i].1.iter().step_by(7).copied().collect();
-        sorted.sort_by(f32::total_cmp);
-        let noise = sorted[(sorted.len() as f32 * QUIET) as usize].max(0.1);
+        let noise = least(i);
         let scale = 1.0 / noise;
         let (width, height, stride) = (plane.width, plane.height, plane.stride);
         let rows = plane.block_mut(0, 0).par_chunks_mut(stride).take(height);
         let average = |(y, row): (usize, &mut [u16])| {
             let mut sums: Vec<[f32; 2]> = row[..width].iter().map(|&v| [v.into(), 1.0]).collect();
-            for planes in &moved {
+            for (planes, _) in moved.iter().zip(&is_same).filter(|(_, is_same)| **is_same) {
                 let [values, differences] =
                     [&planes[i].0, &planes[i].1].map(|samples| &samples[y * width..][..width]);
                 for ((sum, value), difference) in sums.iter_mut().zip(values).zip(differences) {
@@ -167,6 +180,36 @@ fn around_each(source: &Plane, predicted: &[f32]) -> Vec<f32> {
 mod tests {
     use super::*;
     use av2_gpu::{Context, DenoisePass};
+
+    #[test]
+    fn another_scene_does_not_matter() {
+        let picture = |seed: usize| {
+            [(64, 64), (32, 32), (32, 32)].map(|(width, height)| {
+                let mut plane = Plane::new(width, height);
+                let values = (0..plane.data.len()).map(|i| ((i / 8 * seed) % 200 + i % 3) as u16);
+                plane.data = values.collect();
+                plane
+            })
+        };
+        let (source, other) = (picture(7), picture(31));
+        let input = DenoiseInput {
+            source: &source,
+            others: &[&other, &source, &other],
+            stored: &[],
+            vectors: &[0; 3].map(|_| vec![[0; 2]; 16]),
+            bit_depth: 8,
+        };
+        let mut results = vec![average(&input)];
+        if let Ok(context) = Context::new() {
+            results.push(DenoisePass::new(&context).unwrap().run(&input).unwrap());
+        }
+        for (i, plane) in results.iter().flat_map(|planes| planes.iter().enumerate()) {
+            for y in 0..plane.height {
+                let pairs = plane.row(y).iter().zip(source[i].row(y)).take(plane.width);
+                assert!(pairs.clone().all(|(a, b)| a.abs_diff(*b) <= 2), "plane {i}, row {y}");
+            }
+        }
+    }
 
     #[test]
     fn a_device_averages_like_the_cpu() {

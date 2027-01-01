@@ -10,8 +10,11 @@ use crate::{
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
 
-/// The values before the counts, and the counts of a plane: as in shaders/denoise.comp
-const COUNTS: usize = 4 + 3 * 1024;
+/// The noise of each plane, that of the luma of each other picture, and the counts of a plane: as in
+/// shaders/denoise.comp
+const NOISE: usize = 4;
+const MOST_OTHERS: usize = 16;
+const COUNTS: usize = NOISE + MOST_OTHERS + 3 * 1024;
 
 /// The size of the workgroups
 const GROUP: usize = 8;
@@ -19,7 +22,7 @@ const GROUP: usize = 8;
 pub struct DenoiseInput<'a> {
     /// Its planes have multiples of 16 samples, and chroma half as many each way.
     pub source: &'a [Plane; 3],
-    /// The nearest one comes first. Its differences tell how much noise there is.
+    /// The nearest two come first. Their differences tell how much noise there is.
     pub others: &'a [&'a [Plane; 3]],
     /// Where the device keeps the source and the others. It can have fewer.
     pub stored: &'a [Option<&'a Stored>],
@@ -86,12 +89,15 @@ impl DenoisePass {
         let sizes = input.source.each_ref().map(|plane| (plane.width, plane.height));
         let count: usize = sizes.iter().map(|(width, height)| width * height).sum();
         assert_eq!(input.vectors.len(), input.others.len());
+        assert!(input.others.len() <= MOST_OTHERS);
         assert_eq!(vectors.len() * 256, sizes[0].0 * sizes[0].1 * input.others.len());
 
         let loaded = self.pictures.load(&context, &items, 0)?;
         let layouts = self.layouts.upload(&context, &loaded.layouts)?;
         let vectors = self.vectors.upload(&context, &vectors)?;
-        let counts = self.counts.upload(&context, &[0; COUNTS])?;
+        let mut counts = [0; COUNTS];
+        counts[..NOISE].fill(f32::MAX.to_bits());
+        let counts = self.counts.upload(&context, &counts)?;
         let moved = Buffer::reserve(&mut self.moved, &context, count, MemoryUse::Device)?;
         let sums = Buffer::reserve(&mut self.sums, &context, count, MemoryUse::Device)?;
         let results = self.results.reserve(&context, count, MemoryUse::Readback)?;
@@ -111,10 +117,10 @@ impl DenoisePass {
             layouts.to_device(&context, commands);
             vectors.to_device(&context, commands);
             counts.to_device(&context, commands);
-            // A step for all planes. An invocation does `size` samples.
-            let run = |step: usize, other: usize, size: (usize, usize)| {
+            // A step for the first `planes`. An invocation does `size` samples.
+            let run = |step: usize, other: usize, planes: usize, size: (usize, usize)| {
                 program.bind(commands, step);
-                for (plane, (width, height)) in sizes.iter().enumerate() {
+                for (plane, (width, height)) in sizes.iter().enumerate().take(planes) {
                     program.push(commands, 0, &[plane as i32, other as i32]);
                     let groups = (
                         width.div_ceil(GROUP * size.0).min(*width),
@@ -124,15 +130,25 @@ impl DenoisePass {
                 }
                 barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
             };
-            for other in 0..input.others.len() {
-                run(0, other, (4, 4));
-                if other == 0 {
-                    run(1, other, (7, 1));
-                    run(2, other, (usize::MAX / GROUP, usize::MAX / GROUP));
-                }
-                run(3, other, (4, 4));
+            let move_blocks = |other: usize| run(0, other, 3, (4, 4));
+            let find_noise = |other: usize| {
+                // The nearest two tell how much noise all planes have.
+                let planes = if other < 2 { 3 } else { 1 };
+                run(1, other, planes, (7, 1));
+                run(2, other, planes, (usize::MAX / GROUP, usize::MAX / GROUP));
+            };
+            if input.others.len() > 1 {
+                move_blocks(1);
+                find_noise(1);
             }
-            run(4, 0, (2, 1));
+            for other in 0..input.others.len() {
+                move_blocks(other);
+                if other != 1 {
+                    find_noise(other);
+                }
+                run(3, other, 3, (4, 4));
+            }
+            run(4, 0, 3, (2, 1));
             results.to_host(&context, commands);
         })?;
         self.submission.wait()?;

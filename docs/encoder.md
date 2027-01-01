@@ -33,7 +33,8 @@ still run on the CPU.
    average (the device compares the blocks with what predicts them): if errors count twice as much, its index is 13 lower. Doing the same for each
    superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
-   up to 8 pictures around or after them, along their motion (`DenoisePass` does this on the device). At high quality this saves about
+   up to 8 pictures around or after them, along their motion (`DenoisePass` does this on the device). Pictures
+   that differ much more than by noise are left out, so nothing of another scene gets in. At high quality this saves about
    10% of the data. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
 1. `motion.rs` interpolates each reference between its samples, and finds two
