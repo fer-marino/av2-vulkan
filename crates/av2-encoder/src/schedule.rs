@@ -99,7 +99,7 @@ pub fn reorder_delay(group: usize) -> usize {
 
 /// By how much the quantizer index of a picture is lower
 fn boost(weights: &[f32], picture: usize) -> Option<i32> {
-    weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)
+    weights.get(picture).map(|weight| (weight * crate::plan::knob("WB", WEIGHT_BOOST)).round() as i32)
 }
 
 /// Pictures that are prepared together. Values are `None` if this failed.
@@ -186,6 +186,7 @@ impl Group {
             .clone()
             .filter(|_| step.is_reference)
             .and_then(|slot| Some(Change { stored: past.decoder.slot(place.slot)?, slot }));
+        eprintln!("F {} {} {} {}", task.order_hint, task.level, task.q_index, encoded.data.len());
         let after_key = encoded.is_key.then(|| past.clone());
         Ok(Finished { encoded, change, after_key })
     }

@@ -15,6 +15,10 @@ use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+pub fn knob(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// How far the CPU trusts the costs of the device, which are only estimates
 struct Trust {
     /// Ways to divide an area whose costs exceed the least by up to this part of it are tried.
