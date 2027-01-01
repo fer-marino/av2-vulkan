@@ -734,7 +734,7 @@ impl Past {
         if !task.is_reference
             && !is_hopeless
             && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
-            && quant.frame_cost(tip_errors, tip.len()) < cost
+            && quant.frame_cost(tip_errors, 0) + plan::knob("TIPW", 1.0) * quant.frame_cost([0; 3], tip.len()) < quant.frame_cost(errors, 0) + plan::knob("TIPW", 1.0) * quant.frame_cost([0; 3], data.len())
         {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();

@@ -92,7 +92,7 @@ pub fn choose(
         header
     };
     let mut detailed = None;
-    if frame.sequence.enable_gdf {
+    if frame.sequence.enable_gdf && crate::plan::knob("GDF", 1.0) > 0.0 {
         let mut try_all = |headers: [FrameHeader; 4]| -> Result<usize> {
             let found = match &mut device {
                 Some(device) => device.errors(frame, None, &headers, Stage::Restoration)?,
