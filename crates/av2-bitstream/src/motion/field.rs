@@ -4,6 +4,7 @@ use super::{MV_LIMIT, Mv, SLICE_ROWS, SLICE_ROWS8, SavedRows};
 use crate::inter_header::RESTRICTED;
 use crate::{CodedFrame, FrameType, InterHeader, REFS_PER_FRAME, TipFrameMode, relative_dist};
 use av2_dsp::math::round2_signed;
+use rayon::prelude::*;
 use std::{cell::RefCell, ops::Range, sync::OnceLock};
 
 /// REFMVS_LIMIT
@@ -446,7 +447,9 @@ impl Trajectories<'_> {
         let Layout { unit_log2, cols, .. } = self.layout;
         if self.references > 0 {
             let across = cols.div_ceil(1 << unit_log2);
-            (0..self.units.len()).for_each(|i| _ = self.unit(i / across, i % across));
+            (0..self.units.len())
+                .into_par_iter()
+                .for_each(|i| _ = self.unit(i / across, i % across));
         }
         let Self { references, layout, units, .. } = self;
         Trajectories { projections: Vec::new(), references, layout, units }
