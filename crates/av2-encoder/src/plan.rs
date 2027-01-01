@@ -5,7 +5,7 @@ use crate::motion::{Mv, ReferenceBits, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
 use crate::{Error, Original, Passes, SUPERBLOCK, lock};
-use av2_bitstream::{BlockSize, Partition};
+use av2_bitstream::{Blend, BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
     PlanArea, PlanInput, PlanNumbers, PlanOutput, TipInput, TrialInput, TrialOutput, UNKNOWN,
@@ -553,7 +553,9 @@ fn known(
         }
         if let Some((references, mvs)) = output.pairs[at].get() {
             let refs = references.map(|reference| reference as i8);
-            known.pairs.insert((area, refs), Vectors { refs, mvs, warp: None });
+            known
+                .pairs
+                .insert((area, refs), Vectors { refs, mvs, warp: None, blend: Blend::Average });
         }
     }
     for i in (0..count).filter(|&i| is_reached[i]) {

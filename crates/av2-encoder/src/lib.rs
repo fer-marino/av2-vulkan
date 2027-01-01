@@ -653,6 +653,7 @@ impl Past {
                     closest,
                     has_tip,
                     flow: tip_flow_references(inter).map(|(_, distances)| distances),
+                    has_flow: inter.opfl_refine == OpflRefine::Switchable,
                     tip: OnceLock::new(),
                     tip_planes: &tip_planes,
                     step,

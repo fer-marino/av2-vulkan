@@ -4,7 +4,7 @@ use crate::analysis::Inter;
 use crate::motion::{self, Mv, Vectors};
 use crate::recon::Quantizers;
 use crate::transform::satd;
-use av2_bitstream::{BlockSize, DEFAULT_WARP_PARAMS, WarpDelta, WarpParams, warp_with};
+use av2_bitstream::{Blend, BlockSize, DEFAULT_WARP_PARAMS, WarpDelta, WarpParams, warp_with};
 use av2_dsp::plane::Plane;
 
 /// The differences of the parameters are at most this many units.
@@ -147,7 +147,8 @@ impl Target<'_, '_> {
         let mv = [0, 1].map(|c| near[candidate][0][c] + difference[c]);
         let params = warp_with(base, Some(delta), self.at, self.size, mv);
         let refs = [self.reference as i8, -1];
-        let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
+        let vectors =
+            Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params), blend: Blend::Average };
         let parts: Vec<Part> = (0..self.planes).map(|plane| self.part(plane, &vectors)).collect();
         let bits = bits + delta_bits;
         let satd: Vec<f32> = parts.iter().map(|part| satd(&part.residual, part.width)).collect();

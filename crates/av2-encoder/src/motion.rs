@@ -3,7 +3,7 @@
 use crate::SUPERBLOCK;
 use crate::transform::satd_between;
 use av2_bitstream::ref_frame::TIP;
-use av2_bitstream::{Motion, WarpParams};
+use av2_bitstream::{Blend, Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
 use rayon::prelude::*;
@@ -21,11 +21,12 @@ pub struct Vectors {
     pub mvs: [Mv; 2],
     /// Replaces the vector of a single reference
     pub warp: Option<WarpParams>,
+    pub blend: Blend,
 }
 
 impl Vectors {
     pub fn single(reference: usize, mv: Mv) -> Self {
-        Self { refs: [reference as i8, -1], mvs: [mv, [0; 2]], warp: None }
+        Self { refs: [reference as i8, -1], mvs: [mv, [0; 2]], warp: None, blend: Blend::Average }
     }
 
     /// The references with their vectors
@@ -46,8 +47,9 @@ pub fn options(
     let mut options: Vec<(Motion, Vectors, f32)> = Vec::new();
     // Nothing is better than fewer bits for the same prediction.
     let mut add = |candidates: [usize; 2], predicted: [Mv; 2], is_new: [bool; 2]| {
-        let mut motion = Motion { refs, candidates, differences: [None; 2], warp: None };
-        let mut vectors = Vectors { refs, mvs: predicted, warp: None };
+        let blend = wanted.blend;
+        let mut motion = Motion { refs, candidates, differences: [None; 2], warp: None, blend };
+        let mut vectors = Vectors { refs, mvs: predicted, warp: None, blend };
         let mut bits = NEAR_BITS[candidates[0]];
         if refs[1] >= 0 {
             bits += NEAR_BITS[candidates[1]];
@@ -74,9 +76,15 @@ pub fn options(
         for (i, predicted) in find(refs).into_iter().enumerate() {
             add([i, 0], predicted, [true, false]);
             add([i, 0], predicted, [true; 2]);
+            if wanted.blend == Blend::Flow {
+                add([i, 0], predicted, [false; 2]);
+                add([i, 0], predicted, [false, true]);
+            }
         }
+        // With optical flow there are only candidates for both.
+        let count = if wanted.blend == Blend::Flow { 0 } else { usize::MAX };
         let [first, second] = refs.map(|reference| find([reference, -1]));
-        for (i, a) in first.iter().enumerate() {
+        for (i, a) in first.iter().enumerate().take(count) {
             for (j, b) in second.iter().enumerate() {
                 add([i, j], [a[0], b[0]], [false; 2]);
                 add([i, j], [a[0], b[0]], [false, true]);

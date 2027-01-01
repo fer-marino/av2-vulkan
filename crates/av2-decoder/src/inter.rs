@@ -8,6 +8,7 @@ use av2_dsp::inter::{self, BawpSite, Bounds, COMPOUND_BITS, FlowDelta, Position,
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::math::{round2, round2_signed};
 use av2_dsp::plane::Plane;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 type Mvs = [Mv; 2];
@@ -927,15 +928,110 @@ pub fn tip_flow(
     mvs: Mvs,
 ) -> FlowDelta {
     let size = (TIP_FLOW_PART, TIP_FLOW_PART);
-    let [first, second] = [0, 1].map(|list| {
-        let position = Position::new(at, inter::displacement(mvs[list], (0, 0)), [UNSCALED; 2]);
-        let (bounds, filter) = (Bounds::of(planes[list]), interp_filter::BILINEAR);
-        inter::translate(planes[list], &bounds, &position, size, filter, Precision::Single)
-    });
+    let [first, second] = predictions(planes, (at, size), mvs);
     if inter::sad(&first, &second, size.0, false, bit_depth) < TIP_FLOW_THRESHOLD {
         return [[0; 2]; 2];
     }
     inter::optical_flow([&first, &second], size, size.0, distances, bit_depth)[0]
+}
+
+/// How optical flow changes the two vectors of each square part of a block with two references, in
+/// units of 1/16 sample, and the size of the parts. The arguments are those of [`tip_flow`], but for
+/// a whole block.
+pub fn block_flow(
+    planes: [&Plane; 2],
+    distances: [i32; 2],
+    bit_depth: u32,
+    (at, size): ((usize, usize), (usize, usize)),
+    mvs: Mvs,
+) -> (usize, Vec<FlowDelta>) {
+    let n = if size.0 <= 8 && size.1 <= 8 { 4 } else { 8 };
+    let [first, second] = predictions(planes, (at, size), mvs);
+    (n, inter::optical_flow([&first, &second], size, n, distances, bit_depth))
+}
+
+/// What optical flow compares
+fn predictions(
+    planes: [&Plane; 2],
+    (at, size): ((usize, usize), (usize, usize)),
+    mvs: Mvs,
+) -> [Vec<i32>; 2] {
+    [0, 1].map(|list| {
+        let position = Position::new(at, inter::displacement(mvs[list], (0, 0)), [UNSCALED; 2]);
+        let (bounds, filter) = (Bounds::of(planes[list]), interp_filter::BILINEAR);
+        inter::translate(planes[list], &bounds, &position, size, filter, Precision::Single)
+    })
+}
+
+/// The vectors after optical flow that later frames use, without the prediction itself
+pub(crate) struct Refined<'a> {
+    frame: &'a CodedFrame,
+    motion: &'a FrameMotion,
+    pictures: &'a [Option<&'a Frame>],
+    /// The references of TIP blocks with their distances, if these have optical flow
+    tip: Option<([usize; 2], [i32; 2])>,
+    /// The last block with two references
+    last: RefCell<Option<(usize, usize, Vec<FlowDelta>)>>,
+}
+
+impl<'a> Refined<'a> {
+    pub fn new(
+        frame: &'a CodedFrame,
+        motion: &'a FrameMotion,
+        pictures: &'a [Option<&'a Frame>],
+    ) -> Self {
+        let tip = frame.header.inter.as_ref().and_then(tip_flow_references);
+        Self { frame, motion, pictures, tip, last: RefCell::new(None) }
+    }
+
+    fn planes(&self, references: [usize; 2]) -> [&'a Plane; 2] {
+        let picture = |reference: usize| self.pictures[reference];
+        references.map(|r| &picture(r).expect("the caller checked the references").planes[0])
+    }
+
+    /// The vectors at a position in units of 4x4 samples, which is a multiple of 2
+    pub fn at(&self, row: usize, col: usize) -> Mvs {
+        let Some(header) = &self.frame.header.inter else { return Mvs::default() };
+        // No other frame needs the vectors of TIP frames, which have no blocks.
+        if self.frame.parsed.blocks.is_empty() {
+            return Mvs::default();
+        }
+        let index = self.frame.parsed.block_map[0].at(row, col) as usize;
+        let bit_depth = self.frame.sequence.bit_depth.into();
+        let block = &self.frame.parsed.blocks[index];
+        if block.inter.ref_frame[0] == TIP {
+            let mvs = self.motion.tip_mvs(self.frame, index, row, col);
+            let Some((references, distances)) = self.tip else { return mvs };
+            let planes = self.planes(references);
+            let change = tip_flow(planes, distances, bit_depth, (4 * col, 4 * row), mvs);
+            return moved(mvs, &[change]);
+        }
+        let mvs = self.motion.block(index).mvs;
+        let at = (4 * usize::from(block.mi_col), 4 * usize::from(block.mi_row));
+        let size = (block.size.width(), block.size.height());
+        let mut last = self.last.borrow_mut();
+        if last.as_ref().is_none_or(|last| last.0 != index) {
+            let references = block.inter.ref_frame.map(|reference| reference as usize);
+            let distances = references.map(|reference| header.frame_distance[reference]);
+            let planes = self.planes(references);
+            let (n, changes) = block_flow(planes, distances, bit_depth, (at, size), mvs);
+            *last = Some((index, n, changes));
+        }
+        let Some((_, n, changes)) = &*last else { return mvs };
+        if *n == 4 {
+            return moved(mvs, changes);
+        }
+        let (x, y) = ((4 * col - at.0) / n, (4 * row - at.1) / n);
+        moved(mvs, &changes[y * (size.0 / n) + x..][..1])
+    }
+}
+
+/// The vectors for 8x8 samples after the changes of this part or of its four parts
+fn moved(mvs: Mvs, changes: &[FlowDelta]) -> Mvs {
+    let shift = if changes.len() > 1 { 3 } else { 1 };
+    let change = |list: usize, c: usize| changes.iter().map(|v| i64::from(v[list][c])).sum();
+    let moved = |list: usize, c: usize| mvs[list][c] + round2_signed(change(list, c), shift) as i32;
+    [0, 1].map(|list| [0, 1].map(|c| moved(list, c)))
 }
 
 /// The width and height of the parts of TIP blocks with optical flow

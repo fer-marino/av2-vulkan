@@ -10,10 +10,11 @@ pub mod grain;
 mod inter;
 pub mod recon;
 
-pub use inter::{SubPu, SubPus, copy, plan, tip_flow, tip_flow_references, warp_limits, warped};
+pub use inter::{
+    SubPu, SubPus, block_flow, copy, plan, tip_flow, tip_flow_references, warp_limits, warped,
+};
 
 use av2_bitstream::*;
-use av2_dsp::math::round2_signed;
 use av2_dsp::plane::Plane;
 use std::{collections::HashMap, sync::Arc};
 
@@ -404,7 +405,7 @@ impl Decoder {
     }
 
     /// Like [`Decoder::decode`] for an encoder, which knows the samples: `planes` returns those of a
-    /// frame. Only optical flow in TIP blocks may refine motion vectors.
+    /// frame. Only optical flow may refine motion vectors, and not in TIP frames that others refer to.
     pub fn decode_known(
         &mut self,
         obu: &Obu,
@@ -412,28 +413,9 @@ impl Decoder {
     ) -> Result<Vec<Arc<Frame>>> {
         let shown = self.store.decode(Some(obu), |frame, refs| {
             let motion = motion(frame, refs)?;
-            let map = &frame.parsed.block_map[0];
-            let inter = frame.header.inter.as_ref();
-            let flow = inter.and_then(tip_flow_references).and_then(|(closest, distances)| {
-                let [a, b] = closest.map(|reference| refs[reference].as_ref());
-                Some(([&a?.picture.planes[0], &b?.picture.planes[0]], distances))
-            });
-            let bit_depth = frame.sequence.bit_depth.into();
-            // Only the vectors of TIP blocks are missing. No other frame needs those of TIP frames,
-            // which have no blocks.
-            let motion = save_motion(frame, &motion, |row, col| {
-                if frame.parsed.blocks.is_empty() {
-                    return [[0; 2]; 2];
-                }
-                let mut mvs = motion.tip_mvs(frame, map.at(row, col) as usize, row, col);
-                if let Some((planes, distances)) = flow {
-                    let change = tip_flow(planes, distances, bit_depth, (4 * col, 4 * row), mvs);
-                    for (mv, change) in mvs.iter_mut().zip(change) {
-                        *mv = [0, 1].map(|c| mv[c] + round2_signed(change[c].into(), 1) as i32);
-                    }
-                }
-                mvs
-            });
+            let pictures: Vec<_> = refs.iter().map(|r| r.as_ref().map(|r| &*r.picture)).collect();
+            let refined = inter::Refined::new(frame, &motion, &pictures);
+            let motion = save_motion(frame, &motion, |row, col| refined.at(row, col));
             let picture = Arc::new(Frame::new(frame, planes()));
             Ok::<_, Error>(Reference { picture, motion: Arc::new(motion) })
         })?;

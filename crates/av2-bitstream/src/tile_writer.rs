@@ -52,12 +52,23 @@ pub struct Motion {
     /// The second is -1 if there is only one, and more than the first otherwise.
     pub refs: [i8; 2],
     /// ref_mv_idx: which candidates are used. If the second vector is new and the first is not, or
-    /// both are not, each has its own list and index. Else only the first index counts.
+    /// both are not, each has its own list and index, but not with optical flow. Else only the
+    /// first index counts.
     pub candidates: [usize; 2],
     /// What is added to the candidate, in units of 1/8 sample: row, column. Without it, the vector
     /// is that of the candidate.
     pub differences: [Option<[i32; 2]>; 2],
     pub warp: Option<WarpChoice>,
+    pub blend: Blend,
+}
+
+/// How the predictions from two references become one
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blend {
+    #[default]
+    Average,
+    /// The average after optical flow changed the vectors. Only if [`allows_optflow`]
+    Flow,
 }
 
 /// How a block with one reference gets its warp
@@ -195,7 +206,7 @@ impl TileSymbols {
     /// The references and the motion vectors of a block, which has at least 8x8 samples. Warps can
     /// only be those of candidates.
     pub fn motion(&mut self, header: &InterHeader, motion: &Motion) {
-        let Motion { refs, candidates, differences, warp } = *motion;
+        let Motion { refs, candidates, differences, warp, blend } = *motion;
         let new = || differences.into_iter().flatten();
         let compound = refs[1] >= 0;
         let is_tip = refs[0] == ref_frame::TIP;
@@ -242,10 +253,9 @@ impl TileSymbols {
             };
             self.push(usize::from(mode - NEAR_NEARMV));
             if header.opfl_refine == OpflRefine::Switchable && allows_optflow(header, refs) {
-                // No optical flow
-                self.push(0);
+                self.push(usize::from(blend == Blend::Flow));
             }
-            lists += usize::from(!is_new[0]);
+            lists += usize::from(!is_new[0] && blend != Blend::Flow);
         } else {
             if header.allow_warpmv_mode {
                 self.push(warp.is_some().into());

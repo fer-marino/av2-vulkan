@@ -8,10 +8,10 @@ use crate::warp::{self, Fitted};
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
-    BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
-    WarpChoice, WarpParams, interp_filter, likely_y_modes,
+    Blend, BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition,
+    UNSCALED, WarpChoice, WarpParams, interp_filter, likely_y_modes,
 };
-use av2_decoder::{tip_flow, warp_limits};
+use av2_decoder::{block_flow, tip_flow, warp_limits};
 use av2_dsp::cfl::{self, Alpha, MultiSource};
 use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
@@ -575,6 +575,8 @@ pub struct Inter<'a> {
     pub has_tip: bool,
     /// How much later than both the picture is shown, if optical flow refines the interpolation
     pub flow: Option<[i32; 2]>,
+    /// Whether blocks with two references from different sides in time can use optical flow
+    pub has_flow: bool,
     /// The search in the interpolation of the whole frame, once there is one
     pub tip: OnceLock<Search<'a>>,
     /// The interpolation itself, once all planes are known
@@ -624,23 +626,73 @@ impl Inter<'_> {
                     let at = (at.0 << ss, at.1 << ss);
                     tip_flow(planes, distances, bit_depth, at, mvs)
                 });
-                let lists = [0, 1].map(|list| {
-                    let plane = &self.sources[self.closest[list]].planes[plane];
-                    let (ss, size) = ((ss as u32, ss as u32), (part, part));
-                    // Only the samples that the vectors without optical flow need are read.
-                    let moved = inter::displacement(mvs[list], ss);
-                    let position = Position::new(at, moved, [UNSCALED; 2]);
-                    let bounds = Bounds::of(plane).around(&position, size);
-                    let refined = [0, 1].map(|c| 2 * mvs[list][c] + change[list][c]);
-                    let moved = inter::displacement_16th(refined, ss);
-                    let position = Position::new(at, moved, [UNSCALED; 2]);
-                    let (filter, precision) = (interp_filter::SHARP, Precision::Compound);
-                    let samples =
-                        inter::translate(plane, &bounds, &position, size, filter, precision);
-                    (samples, inside(plane, &position, size))
-                });
-                let average = average(lists, part, max);
+                let area = (at, (part, part));
+                let average = self.moved(plane, max, self.closest, area, mvs, change, true);
                 for (row, samples) in average.chunks(part).enumerate() {
+                    result[(y + row) * size.0 + x..][..part].copy_from_slice(samples);
+                }
+            }
+        }
+        result
+    }
+
+    /// A part of a block that optical flow moves: the average of two references with the vectors
+    /// `mvs`, which change by units of 1/16 sample. If it `is_limited`, only the samples are read that
+    /// the vectors need without this.
+    #[allow(clippy::too_many_arguments)]
+    fn moved(
+        &self,
+        plane: usize,
+        max: i32,
+        references: [usize; 2],
+        (at, size): ((usize, usize), (usize, usize)),
+        mvs: [Mv; 2],
+        change: [Mv; 2],
+        is_limited: bool,
+    ) -> Vec<u16> {
+        let ss = u32::from(plane > 0);
+        let lists = [0, 1].map(|list| {
+            let plane = &self.sources[references[list]].planes[plane];
+            let mut bounds = Bounds::of(plane);
+            if is_limited {
+                let moved = inter::displacement(mvs[list], (ss, ss));
+                bounds = bounds.around(&Position::new(at, moved, [UNSCALED; 2]), size);
+            }
+            let refined = [0, 1].map(|c| 2 * mvs[list][c] + change[list][c]);
+            let moved = inter::displacement_16th(refined, (ss, ss));
+            let position = Position::new(at, moved, [UNSCALED; 2]);
+            let (filter, precision) = (interp_filter::SHARP, Precision::Compound);
+            let samples = inter::translate(plane, &bounds, &position, size, filter, precision);
+            (samples, inside(plane, &position, size))
+        });
+        average(lists, size.0, max)
+    }
+
+    /// The prediction of a block whose two vectors optical flow refines
+    fn with_flow(
+        &self,
+        plane: usize,
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        vectors: &Vectors,
+    ) -> Vec<u16> {
+        let ss = usize::from(plane > 0);
+        let references = vectors.refs.map(|reference| reference as usize);
+        let planes = references.map(|source| &self.sources[source].planes[0]);
+        let distances = references.map(|source| self.sources[source].distance);
+        let luma = ((at.0 << ss, at.1 << ss), (size.0 << ss, size.1 << ss));
+        let (n, flow) = block_flow(planes, distances, bit_depth, luma, vectors.mvs);
+        let part = (n >> ss).max(4);
+        let is_limited = plane > 0 || part == 8;
+        let max = (1 << bit_depth) - 1;
+        let mut result = vec![0; size.0 * size.1];
+        for y in (0..size.1).step_by(part) {
+            for x in (0..size.0).step_by(part) {
+                let change = flow[(y << ss) / n * (luma.1.0 / n) + (x << ss) / n];
+                let area = ((at.0 + x, at.1 + y), (part, part));
+                let moved =
+                    self.moved(plane, max, references, area, vectors.mvs, change, is_limited);
+                for (row, samples) in moved.chunks(part).enumerate() {
                     result[(y + row) * size.0 + x..][..part].copy_from_slice(samples);
                 }
             }
@@ -709,6 +761,9 @@ impl Inter<'_> {
         }
         if let Some(params) = vectors.warp {
             return self.warped(plane, bit_depth, (at, size), first, params);
+        }
+        if vectors.blend == Blend::Flow {
+            return self.with_flow(plane, bit_depth, (at, size), vectors);
         }
         if plane == 0 && second < 0 {
             let reference = self.sources[first as usize].search.reference;
@@ -828,7 +883,7 @@ impl State {
                 self.field.fill(at, size, Some(choice));
                 if let Some(candidates) = &mut self.candidates {
                     let motion = match choice {
-                        Choice::Inter(Vectors { refs, mvs, warp }, _) => {
+                        Choice::Inter(Vectors { refs, mvs, warp, .. }, _) => {
                             Some(Moved { refs, mvs, warp })
                         }
                         Choice::Intra(_) => None,
@@ -1512,7 +1567,8 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
                 search.block(at, dims, &near.chain(tip_starts).collect::<Vec<_>>()).1
             });
-            let wanted = Vectors { refs: [TIP, -1], mvs: [mv, [0; 2]], warp: None };
+            let wanted =
+                Vectors { refs: [TIP, -1], mvs: [mv, [0; 2]], warp: None, blend: Blend::Average };
             consider(wanted, reference_bits.tip(), OPTIONS);
         }
         // The best one with the best one from the other side in time
@@ -1529,9 +1585,13 @@ impl<'a, 'b> Analysis<'a, 'b> {
                     let search = &inter.sources[pair[list]].search;
                     mvs[list] = search.with_other(at, dims, &other, &near[pair[list]], mvs[list]);
                 }
-                Vectors { refs, mvs, warp: None }
+                Vectors { refs, mvs, warp: None, blend: Blend::Average }
             });
             consider(vectors, reference_bits.pair(pair), OPTIONS);
+            if inter.has_flow {
+                let vectors = Vectors { blend: Blend::Flow, ..vectors };
+                consider(vectors, reference_bits.pair(pair), OPTIONS);
+            }
         }
         let first_warp = found.len();
         for (&reference, _) in order.iter().zip(&kinds[4..]).filter(|(_, kind)| **kind) {
@@ -1564,13 +1624,15 @@ impl<'a, 'b> Analysis<'a, 'b> {
                     candidates: [fitted.candidate, 0],
                     differences: [Some(fitted.difference), None],
                     warp: Some(WarpChoice::Difference(fitted.delta)),
+                    blend: Blend::Average,
                 };
                 found.push((vectors, motion, bits));
             }
             for (i, (mv, params)) in warps.into_iter().enumerate() {
                 // The others are no better than vectors.
                 let is_warp = params[2..] != DEFAULT_WARP_PARAMS[2..];
-                let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
+                let vectors =
+                    Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params), blend: Blend::Average };
                 if !is_warp || found[first_warp..].iter().any(|known| known.0 == vectors) {
                     continue;
                 }
@@ -1579,6 +1641,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
                     candidates: [0; 2],
                     differences: [None; 2],
                     warp: Some(WarpChoice::Inherited(i as u8)),
+                    blend: Blend::Average,
                 };
                 found.push((vectors, motion, base + motion::WARP_BITS[i]));
             }
