@@ -45,11 +45,13 @@ fn combine(out: &mut [f32], factors: &[f32], rows: &[f32]) {
 
 /// The matrix and the same one with rows and columns exchanged
 fn matrices(kind: Tx1d, n: usize) -> &'static [Vec<f32>; 2] {
-    static MATRICES: [OnceLock<[Vec<f32>; 2]>; 12] = [const { OnceLock::new() }; 12];
+    static MATRICES: [OnceLock<[Vec<f32>; 2]>; 20] = [const { OnceLock::new() }; 20];
     let index = match kind {
         Tx1d::Dct => 0,
         Tx1d::Adst => 1,
         Tx1d::Fdst => 2,
+        Tx1d::Ddtx => 3,
+        Tx1d::Fddt => 4,
         _ => unreachable!("a transform without a matrix here"),
     };
     MATRICES[4 * index + n.ilog2() as usize - 2].get_or_init(|| {
@@ -59,7 +61,23 @@ fn matrices(kind: Tx1d, n: usize) -> &'static [Vec<f32>; 2] {
             let square: f32 = row.iter().map(|&v| f32::from(v).powi(2)).sum();
             row.iter().map(move |&v| f32::from(v) * 64.0 * (n as f32).sqrt() / square)
         });
-        let matrix: Vec<f32> = rows.collect();
+        let mut matrix: Vec<f32> = rows.collect();
+        if matches!(kind, Tx1d::Ddtx | Tx1d::Fddt) {
+            // Their rows are not quite perpendicular, which a step towards the inverse corrects.
+            let products = |i: usize, j: usize| -> f32 {
+                let pairs = matrix[i * n..][..n].iter().zip(&kernel[j * n..][..n]);
+                pairs.map(|(a, &b)| a * f32::from(b)).sum::<f32>() / (64.0 * (n as f32).sqrt())
+            };
+            let corrected = (0..n * n).map(|at| {
+                let (i, x) = (at / n, at % n);
+                let others = (0..n).filter(|&j| j != i);
+                matrix[at] - others.map(|j| products(i, j) * matrix[j * n + x]).sum::<f32>()
+            });
+            matrix = corrected.collect();
+        }
+        if kind == Tx1d::Fddt {
+            matrix.chunks_exact_mut(n).for_each(<[f32]>::reverse);
+        }
         let transposed = (0..n * n).map(|i| matrix[i % n * n + i / n]).collect();
         [matrix, transposed]
     })
@@ -351,8 +369,8 @@ mod tests {
             };
             let residual: Vec<f32> = (0..w * h).map(|i| value(i % w, i / w)).collect();
             let scale = coefficient_scale(size);
-            for tx_type in 0..9 {
-                let Some(kind) = TxKind::from_tx_type(tx_type, size, false) else { continue };
+            for (tx_type, ddt) in (0..9).flat_map(|i| [(i, false), (i, true)]) {
+                let Some(kind) = TxKind::from_tx_type(tx_type, size, ddt) else { continue };
                 let TxKind::Lossy { row, col } = kind else { unreachable!() };
                 let coefs = Residual::new(size, &residual).forward((row, col));
                 let coefs: Vec<i32> = coefs.iter().map(|c| (c * scale).round() as i32).collect();

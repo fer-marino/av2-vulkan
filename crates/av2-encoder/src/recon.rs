@@ -52,6 +52,8 @@ const LAST_TX_TYPE: u8 = 8;
 pub struct Levels {
     pub values: Vec<i32>,
     tx_type: u8,
+    /// Whether the data driven transforms take the place of the ADSTs, as in all inter blocks
+    ddt: bool,
     secondary: Option<Secondary>,
     /// What says so in the stream, for luma
     pub luma: Option<LumaTransform>,
@@ -176,6 +178,7 @@ impl Quantizers {
         let levels = levels.map(|values| Levels {
             values,
             tx_type: DCT,
+            ddt: false,
             secondary: None,
             luma: None,
             coefs: Vec::new(),
@@ -201,8 +204,9 @@ impl Quantizers {
         let steps = self.orthonormal_steps(0, size);
         let mut residual = Residual::new(size, residual);
         let lost = residual.lost;
+        let ddt = intra.is_none();
         for (tx_type, symbols) in transform_types(size, intra) {
-            let kind = TxKind::from_tx_type(tx_type.into(), size, false);
+            let kind = TxKind::from_tx_type(tx_type.into(), size, ddt);
             let Some(TxKind::Lossy { row, col }) = kind.filter(|_| tx_type <= LAST_TX_TYPE) else {
                 continue;
             };
@@ -225,7 +229,8 @@ impl Quantizers {
                         let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
                         let coefs = if self.tcq { coefs.to_vec() } else { Vec::new() };
                         best_more = lost + bits;
-                        best = (cost, Some(Levels { values, tx_type, secondary, luma, coefs }));
+                        best =
+                            (cost, Some(Levels { values, tx_type, ddt, secondary, luma, coefs }));
                     }
                 };
             let adst = tx_type == ADST;
@@ -486,7 +491,7 @@ impl Quantizers {
             secondary::inverse(size, secondary, bit_depth, &mut coefs);
         }
         let kind =
-            TxKind::from_tx_type(levels.tx_type.into(), size, false).expect("was used before");
+            TxKind::from_tx_type(levels.tx_type.into(), size, levels.ddt).expect("was used before");
         let stride = target.stride;
         inverse_add(size, kind, bit_depth, &coefs, target.block_mut(x, y), stride);
     }

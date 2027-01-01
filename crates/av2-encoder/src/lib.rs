@@ -402,6 +402,7 @@ impl Encoder {
         sequence.enable_tip_hole_fill = settings.group > 1;
         // Frames that only show an interpolation refine its motion.
         sequence.opfl_refine = OpflRefine::Auto;
+        sequence.enable_inter_ddt = true;
         sequence.enable_tip_refinemv = settings.group > 1;
         sequence.max_drl_bits = 1;
         sequence.enabled_motion_modes |= 1 << motion_mode::DELTAWARP;
