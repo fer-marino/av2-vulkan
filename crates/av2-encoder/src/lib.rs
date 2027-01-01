@@ -29,9 +29,9 @@ mod trial;
 mod warp;
 
 use av2_bitstream::{
-    CdefParams, ChromaFormat, CodedFrame, DrlReorder, FrameHeader, MotionCandidates, ObuIter,
-    ObuType, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode, write_obu,
-    write_tiles,
+    CdefParams, ChromaFormat, CodedFrame, DrlReorder, FrameHeader, LevelBits, MotionCandidates,
+    ObuIter, ObuType, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode,
+    write_obu, write_tiles,
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
@@ -578,7 +578,11 @@ impl Past {
         });
         let header = Arc::new(header);
         let base = header.quant.base_q_idx;
-        let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
+        let mut quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
+        if recon::knobs().exact {
+            let cdfs = header.initial_cdfs(&seq, self.decoder.refs())?;
+            quant.set_bits(LevelBits::new(&cdfs));
+        }
         let lambda = quant.lambda.sqrt();
         let has_device = self.device.is_some();
         let (tip_reference, tip_planes) = (OnceLock::new(), OnceLock::new());

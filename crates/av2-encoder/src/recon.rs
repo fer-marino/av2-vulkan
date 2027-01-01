@@ -1,7 +1,7 @@
 //! Quantizes the difference between a prediction and the source.
 use crate::transform::{Residual, coefficient_scale, energy};
 use crate::trellis::{self, Trellis};
-use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
+use av2_bitstream::{FrameHeader, LevelBits, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
@@ -20,6 +20,8 @@ pub struct Quantizers {
     max: i32,
     /// Trellis coded quantization for luma
     tcq: bool,
+    /// For luma
+    bits: Option<LevelBits>,
 }
 
 /// Coefficients of the specification have 8 times the size of orthonormal ones, and quantizers
@@ -65,8 +67,13 @@ impl Quantizers {
             weights,
             lambda: lambda * step * step,
             max: 1 << (7 + bit_depth),
+            bits: None,
             tcq: header.allow_tcq,
         }
+    }
+
+    pub fn set_bits(&mut self, bits: LevelBits) {
+        self.bits = Some(bits);
     }
 
     /// The distance between levels of the AC coefficients of luma
@@ -216,9 +223,24 @@ impl Quantizers {
                 let d = |v: &[i32], tcq: bool| {
                     let st = self.orthonormal_steps(0, size);
                     let h = if tcq { trellis::halves(size, v) } else { vec![false; v.len()] };
-                    v.iter().enumerate().map(|(i, l)| { let m = l.abs() as f32 - if h[i] && *l != 0 {0.5} else {0.0}; (m * st[usize::from(i>0)] - coefs[i].abs()).powi(2)}).sum::<f32>()
+                    v.iter()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let m = l.abs() as f32 - if h[i] && *l != 0 { 0.5 } else { 0.0 };
+                            (m * st[usize::from(i > 0)] - coefs[i].abs()).powi(2)
+                        })
+                        .sum::<f32>()
                 };
-                println!("DB {} {} {} {} {} {} {}", size.dims().0 * size.dims().1, self.lambda, old_cost, cost, d(&levels.values, false), d(&values, true), more);
+                println!(
+                    "DB {} {} {} {} {} {} {}",
+                    size.dims().0 * size.dims().1,
+                    self.lambda,
+                    old_cost,
+                    cost,
+                    d(&levels.values, false),
+                    d(&values, true),
+                    more
+                );
             }
             if cost >= empty {
                 return (empty, None);
@@ -235,6 +257,7 @@ impl Quantizers {
         let may_be_last = |&at: &usize| coefs[at].abs() >= 0.5 * steps[usize::from(at > 0)];
         let last = (0..coefs.len()).filter(may_be_last).map(|at| at % w + at / w).max()?;
         let trellis = Trellis {
+            exact: self.bits.as_ref(),
             bits: &knobs().table,
             lambda: self.lambda * knobs().scale,
             steps,
@@ -285,6 +308,8 @@ impl Quantizers {
             }
         }
         let Some(last) = last else { return (f32::INFINITY, None) };
+        let exact = self.bits.as_ref().filter(|_| plane == 0);
+        let size_index = LevelBits::size_index(size);
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
         let mut levels = vec![0i32; stride * (h + 2)];
@@ -306,9 +331,23 @@ impl Quantizers {
                     + levels[at + 2]
                     + levels[at + 2 * stride];
                 let costs = LevelCosts::new(diagonal, near);
+                let context = exact.map(|_| {
+                    let most = if diagonal < 4 { 5 } else { 3 };
+                    let three = [levels[at + 1], levels[at + stride], levels[at + stride + 1]];
+                    let two = [levels[at + 2], levels[at + 2 * stride]];
+                    let sum = |values: &[i32], most: i32| {
+                        values.iter().map(|v| (*v).min(most) as u32).sum::<u32>()
+                    };
+                    let five = sum(&three, most) + sum(&two, most);
+                    LevelBits::context(size_index, diagonal, five, sum(&three, 5))
+                });
+                let bits_of = |level: f32| match (exact, context) {
+                    (Some(exact), Some(context)) => exact.level(context, false, level as u32),
+                    _ => costs.bits(level),
+                };
                 // One is farther away, and takes more bits.
                 if scaled < 0.5 {
-                    cost += self.lambda * costs.bits(0.0);
+                    cost += self.lambda * bits_of(0.0);
                     continue;
                 }
                 let price = |level: f32, bits: f32| {
@@ -316,11 +355,11 @@ impl Quantizers {
                     weight * (error * error - coef * coef) + self.lambda * bits
                 };
                 let floor = scaled.floor();
-                let zero = price(0.0, costs.bits(0.0));
+                let zero = price(0.0, bits_of(0.0));
                 let mut best = if has_levels { (zero, 0.0) } else { (f32::INFINITY, 0.0) };
                 for level in [floor, floor + 1.0] {
                     if level > 0.0 && (level <= floor || scaled - floor > 0.3) {
-                        let price = price(level, costs.bits(level));
+                        let price = price(level, bits_of(level));
                         if price < best.0 {
                             best = (price, level);
                         }
@@ -333,7 +372,16 @@ impl Quantizers {
                 // This may be better as the last coefficient, with zeros behind it.
                 let position = (diagonal as f32 + 1.0).log2();
                 let [first, more] = POSITION_BITS[plane.min(1)];
-                let level = LAST_BITS[0] + LAST_BITS[1] * (best.1 - 1.0).min(6.0);
+                let level = match exact {
+                    // About the place in the scan
+                    Some(exact) => exact.last(
+                        size_index,
+                        diagonal,
+                        (diagonal * (diagonal + 1) / 2 + y, w * h),
+                        best.1 as u32,
+                    ),
+                    None => LAST_BITS[0] + LAST_BITS[1] * (best.1 - 1.0).min(6.0),
+                };
                 let alone = price(best.1, first + more * position + level);
                 if !has_levels || alone < cost + best.0 {
                     levels.fill(0);
@@ -425,6 +473,8 @@ impl Quantizers {
 pub struct Knobs {
     /// K_TF: 0 never, 1 in key frames only, 2 everywhere
     pub frames: u32,
+    /// K_EX=1: bits from the probabilities of the frame
+    pub exact: bool,
     /// K_TL: how much lambda counts in the trellis
     pub scale: f32,
     /// K_TB: a file with the bits
@@ -448,7 +498,8 @@ pub fn knobs() -> &'static Knobs {
         }
         let frames = std::env::var("K_TF").map_or(2, |v| v.parse().unwrap());
         let scale = std::env::var("K_TL").map_or(1.0, |v| v.parse().unwrap());
-        Knobs { frames, table, scale }
+        let exact = std::env::var("K_EX").map_or(1.0, |v| v.parse::<f32>().unwrap()) > 0.0;
+        Knobs { frames, table, scale, exact }
     })
 }
 

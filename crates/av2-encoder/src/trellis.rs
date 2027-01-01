@@ -1,6 +1,6 @@
 //! Chooses levels for trellis coded quantization: there are two sets of levels, half a step apart,
 //! and whether the levels so far are even or odd says which of them comes next.
-use av2_bitstream::TCQ_NEXT_STATE;
+use av2_bitstream::{LevelBits, TCQ_NEXT_STATE};
 use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::TxSize;
 
@@ -26,6 +26,7 @@ struct Step {
 
 pub struct Trellis<'a> {
     pub bits: &'a Bits,
+    pub exact: Option<&'a LevelBits>,
     pub lambda: f32,
     /// The distance between levels of a set, for the first and the other coefficients
     pub steps: [f32; 2],
@@ -97,6 +98,21 @@ impl Trellis<'_> {
                     let class = class(sum.into());
                     [0, 1].map(|half| &self.bits[half][usize::from(diagonal >= 4)][class])
                 });
+                let size_index = LevelBits::size_index(size);
+                let contexts: [_; STATES + 1] = std::array::from_fn(|path| {
+                    let [one, two] = &near;
+                    let (one, two) = (&one[path], &two[path]);
+                    if self.exact.is_none() || path < STATES && !alive[path] {
+                        return LevelBits::context(size_index, diagonal, 0, 0);
+                    }
+                    let most = if diagonal < 4 { 5 } else { 3 };
+                    let three = [one[y], one[y + 1], two[y + 1]];
+                    let sum = |values: &[u16], most: u16| {
+                        values.iter().map(|v| u32::from((*v).min(most))).sum::<u32>()
+                    };
+                    let five = sum(&three, most) + sum(&[two[y], two[y + 2]], most);
+                    LevelBits::context(size_index, diagonal, five, sum(&three, 5))
+                });
                 let mut next = [f32::INFINITY; STATES];
                 let mut next_origins = [NONE; STATES];
                 let mut add = |to: usize, cost: f32, origin: usize, step: Step| {
@@ -118,13 +134,17 @@ impl Trellis<'_> {
                         bits[origin][half]
                     };
                     let from = state as u8;
+                    let bits_of = |level: f32| match self.exact {
+                        Some(exact) => exact.level(contexts[origin], half == 1, level as u32),
+                        None => level_bits(bits, level),
+                    };
                     for (parity, (level, error)) in nearest[half].into_iter().enumerate() {
                         let to = TCQ_NEXT_STATE[state][parity].into();
-                        let cost = costs[state] + error + self.lambda * level_bits(bits, level);
+                        let cost = costs[state] + error + self.lambda * bits_of(level);
                         add(to, cost, origin, Step { from, level: level as u16 });
                     }
                     if nearest[half][0].0 > 0.0 {
-                        let cost = costs[state] + self.lambda * bits[0];
+                        let cost = costs[state] + self.lambda * bits_of(0.0);
                         add(TCQ_NEXT_STATE[state][0].into(), cost, origin, Step { from, level: 0 });
                     }
                 }
@@ -132,8 +152,14 @@ impl Trellis<'_> {
                 for (parity, (level, error)) in nearest[0].into_iter().enumerate() {
                     if level > 0.0 {
                         let bits = position
-                            + self.last_bits[2]
-                            + self.last_bits[3] * (level - 1.0).min(6.0);
+                            + match self.exact {
+                                Some(exact) => {
+                                    exact.last(size_index, diagonal, (at, w * h), level as u32)
+                                }
+                                None => {
+                                    self.last_bits[2] + self.last_bits[3] * (level - 1.0).min(6.0)
+                                }
+                            };
                         let step = Step { from: NONE as u8, level: level as u16 };
                         add(
                             TCQ_NEXT_STATE[0][parity].into(),
