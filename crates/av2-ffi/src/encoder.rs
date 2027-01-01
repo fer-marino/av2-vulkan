@@ -360,6 +360,7 @@ mod imp {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if !enc.is_null() {
                 drop(unsafe { Box::from_raw(enc) });
+                crate::ALLOCATOR.clear();
             }
         }));
     }

@@ -46,7 +46,12 @@ use std::{
 };
 
 #[cfg(feature = "gpu")]
-use av2_gpu::{Context, Decoder as GpuDecoder, Downloader, HostPicture};
+use av2_gpu::{BlockCache, Context, Decoder as GpuDecoder, Downloader, HostPicture};
+
+/// Only for the memory of this library. Closing a decoder or encoder empties it.
+#[cfg(feature = "gpu")]
+#[global_allocator]
+static ALLOCATOR: BlockCache = BlockCache::new();
 
 /// Pixel layouts, with the values dav1d uses for the same layouts.
 pub const AV2_PIXEL_LAYOUT_I400: c_int = 1;
@@ -809,6 +814,8 @@ pub unsafe extern "C" fn av2_decoder_close(dec: *mut Av2Decoder) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !dec.is_null() {
             drop(unsafe { Box::from_raw(dec) });
+            #[cfg(feature = "gpu")]
+            ALLOCATOR.clear();
         }
     }));
 }
