@@ -137,8 +137,8 @@ impl Group {
         let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
         let bit_depth = sequence.bit_depth.into();
         let pictures: Vec<&Original> = self.pictures.iter().map(|picture| &**picture).collect();
-        let weights =
-            importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)?;
+        let (steps, visible) = (self.steps.concat(), crate::visible(sequence, &pictures[0][0]));
+        let weights = importance::weights(&pictures, &steps, bit_depth, step, visible, device)?;
         let _ = self.weights.set(Some(weights));
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
@@ -173,7 +173,7 @@ impl Group {
         let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
         let boost = boost(weights, step.offset).unwrap_or(other);
         let less = ["L0", "L1", "L2", "L3", "L4"].get(step.level).filter(|_| self.order_hint(step) > 0);
-        let less = less.map_or(0.0, |name| crate::plan::knob(name, 10.0));
+        let less = less.map_or(0.0, |name| crate::plan::knob(name, if step.level == 0 { 0.0 } else { 10.0 }));
         let boost = boost - less as i32;
         let task = Task {
             source,

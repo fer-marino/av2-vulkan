@@ -51,6 +51,7 @@ float plane_cost(uint plane, ivec2 at, ivec2 size) {
         [[unroll]] for (int y = 0; y < 4; y++) {
             residual[y] = samples_at(source, at + offset + ivec2(0, y)) - predicted[y];
         }
+        if (!is_visible(at + offset, ss)) residual = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
         store_unit(size, offset, residual);
     }
     return coded_cost(plane, size);

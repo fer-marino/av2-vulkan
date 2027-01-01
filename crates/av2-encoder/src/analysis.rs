@@ -250,7 +250,7 @@ pub fn best_from_luma(
                 (Cfl::Multi(direction), Some(multi)) => multi[i].predict(chroma, site, direction),
                 _ => predict_from_luma(luma, chroma, i + 1, site, choice),
             }
-            cost += quant.code(i + 1, tx, &residual(&source[i + 1], chroma, site)).0;
+            cost += quant.code(i + 1, tx, &quant.residual(i + 1, &source[i + 1], chroma, site)).0;
         }
         (cost, choice)
     };
@@ -1419,7 +1419,8 @@ impl<'a, 'b> Analysis<'a, 'b> {
             }
             let tx = tx_size(&site);
             let mut levels = tried[plane].take().unwrap_or_else(|| {
-                let residual = residual(&self.source[plane], &planes[plane], &site);
+                let residual =
+                    self.quant.residual(plane, &self.source[plane], &planes[plane], &site);
                 match plane {
                     0 => self.quant.code_luma(tx, luma_mode, &residual).1,
                     _ => self.quant.code(plane, tx, &residual).1,
@@ -1529,6 +1530,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
             let target = warp::Target {
                 inter,
                 source: self.source,
+                quant: self.quant,
                 bit_depth: self.bit_depth,
                 at,
                 size,
@@ -1578,7 +1580,12 @@ impl<'a, 'b> Analysis<'a, 'b> {
         for (i, (vectors, _, bits)) in found.iter().enumerate() {
             let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
                 let predicted = inter.prediction(0, self.bit_depth, (at, dims), vectors);
-                satd_between(own, (predictions[i].insert(predicted), dims.0), dims)
+                let predicted = predictions[i].insert(predicted);
+                if self.quant.is_hidden((at.0 + dims.0, at.1 + dims.1)) {
+                    satd(&self.difference(0, at, predicted, dims.0), dims.0)
+                } else {
+                    satd_between(own, (predicted, dims.0), dims)
+                }
             });
             order.push((estimate + lambda * bits, i));
         }
@@ -1607,6 +1614,19 @@ impl<'a, 'b> Analysis<'a, 'b> {
         best.expect("there is a reference")
     }
 
+    /// What a block of the source with `w` columns differs from other samples
+    fn difference(
+        &self,
+        plane: usize,
+        at: (usize, usize),
+        samples: &[u16],
+        w: usize,
+    ) -> Vec<f32> {
+        let mut residual = difference(&self.source[plane], at, samples, w);
+        self.quant.hide(plane, at, w, &mut residual);
+        residual
+    }
+
     /// Codes the luma of a block with inter prediction. `predicted` has the samples if they are
     /// known.
     fn luma_trial(
@@ -1619,7 +1639,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         let dims = (size.width(), size.height());
         let predicted =
             predicted.unwrap_or_else(|| inter.prediction(0, self.bit_depth, (at, dims), vectors));
-        let residual = difference(&self.source[0], at, &predicted, dims.0);
+        let residual = self.difference(0, at, &predicted, dims.0);
         let satd = satd(&residual, dims.0);
         let (cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &residual);
         let skip = levels.is_none();
@@ -1646,7 +1666,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
             (Arc::make_mut(&mut trial.levels), Arc::make_mut(&mut trial.predicted));
         for plane in 1..3 {
             predicted[plane] = inter.prediction(plane, self.bit_depth, (at, half), vectors);
-            let residual = difference(&self.source[plane], at, &predicted[plane], half.0);
+            let residual = self.difference(plane, at, &predicted[plane], half.0);
             let (more, of_plane) = self.quant.code(plane, tx_of(dims, true), &residual);
             trial.cost += more;
             trial.skip &= of_plane.is_none();
@@ -1669,7 +1689,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         let source = &self.source[plane];
         let prediction = prediction(site, plane > 0, mode, delta, smooth);
         intra::predict(scratch, site, &prediction);
-        let result = f(&residual(source, scratch, site));
+        let result = f(&self.quant.residual(plane, source, scratch, site));
         restore(source, scratch, site);
         result
     }

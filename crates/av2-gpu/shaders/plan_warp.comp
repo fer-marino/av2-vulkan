@@ -55,6 +55,7 @@ float measure(Model m) {
     vec2 center = 0.5 * vec2(size);
     for (int i = int(id); i < units.x * units.y; i += 64) {
         ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        if (!is_visible(at + offset, 0)) continue;
         // Each unit moves as its middle does.
         vec2 d = vec2(offset + 2) - center;
         vec2 from = vec2(at + offset) + m.moved + vec2(dot(m.model.xy, d), dot(m.model.zw, d));

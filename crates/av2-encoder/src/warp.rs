@@ -2,6 +2,7 @@
 use crate::SUPERBLOCK;
 use crate::analysis::Inter;
 use crate::motion::{self, Mv, Vectors};
+use crate::recon::Quantizers;
 use crate::transform::satd;
 use av2_bitstream::{BlockSize, DEFAULT_WARP_PARAMS, WarpDelta, WarpParams, warp_with};
 use av2_dsp::plane::Plane;
@@ -26,6 +27,7 @@ pub type Model = ([f32; 4], [f32; 2]);
 pub struct Target<'a, 'b> {
     pub inter: &'a Inter<'b>,
     pub source: &'a [Plane; 3],
+    pub quant: &'a Quantizers,
     pub bit_depth: u32,
     pub at: (usize, usize),
     pub size: BlockSize,
@@ -201,6 +203,7 @@ impl Target<'_, '_> {
             let source = &self.source[plane].row(at.1 + y)[at.0..][..w];
             residual.extend(source.iter().zip(row).map(|(&a, &b)| f32::from(a) - f32::from(b)));
         }
+        self.quant.hide(plane, at, w, &mut residual);
         Part { predicted, residual, width: w, scale: (1 << ss) as f32 }
     }
 }

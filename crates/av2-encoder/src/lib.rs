@@ -166,6 +166,12 @@ struct Slot {
     reference: Reference,
 }
 
+/// Width and height of what is shown of a luma plane, which has whole superblocks
+fn visible(sequence: &SequenceHeader, luma: &Plane) -> [usize; 2] {
+    let [_, right, _, bottom] = sequence.cropping_window.map(|size| size as usize);
+    [luma.width - right, luma.height - bottom]
+}
+
 /// A picture as it is coded
 struct Original {
     planes: [Plane; 3],
@@ -597,6 +603,7 @@ impl Past {
         let mut quant = recon::Quantizers::new(&header, base, recon::LAMBDA * plan::knob(if is_key { "LK" } else { "LM" }, 1.0));
         let cdfs = header.initial_cdfs(&seq, self.decoder.refs())?;
         quant.set_bits(LevelBits::new(&cdfs));
+        quant.set_visible(visible(&seq, &source[0]));
         let lambda = quant.lambda.sqrt();
         let has_device = self.device.is_some();
         let (tip_reference, tip_planes) = (OnceLock::new(), OnceLock::new());

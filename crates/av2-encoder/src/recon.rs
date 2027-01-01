@@ -1,8 +1,9 @@
 //! Quantizes the difference between a prediction and the source.
+use crate::analysis;
 use crate::transform::{Residual, coefficient_scale, energy};
 use crate::trellis::{self, Trellis};
 use av2_bitstream::{FrameHeader, LevelBits, LumaTransform, transform_types};
-use av2_dsp::intra::mode;
+use av2_dsp::intra::{Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
@@ -23,6 +24,8 @@ pub struct Quantizers {
     is_key: bool,
     /// For luma
     bits: Option<LevelBits>,
+    /// See [`Self::set_visible`]
+    visible: [usize; 2],
 }
 
 /// Coefficients of the specification have 8 times the size of orthonormal ones, and quantizers
@@ -73,6 +76,36 @@ impl Quantizers {
             bits: None,
             tcq: header.allow_tcq,
             is_key: header.inter.is_none(),
+            visible: [usize::MAX; 2],
+        }
+    }
+
+    /// Only errors within this width and height in luma samples count.
+    pub fn set_visible(&mut self, visible: [usize; 2]) {
+        self.visible = visible;
+    }
+
+    /// Whether the last sample of a luma block that ends here is outside of what is shown
+    pub fn is_hidden(&self, end: (usize, usize)) -> bool {
+        end.0 > self.visible[0] || end.1 > self.visible[1]
+    }
+
+    /// [`analysis::residual`] of a block, without what nobody sees
+    pub fn residual(&self, plane: usize, source: &Plane, predicted: &Plane, site: &Site) -> Vec<f32> {
+        let mut residual = analysis::residual(source, predicted, site);
+        self.hide(plane, (site.x, site.y), site.w, &mut residual);
+        residual
+    }
+
+    /// Sets the residual of a block to 0 where nobody sees it.
+    pub fn hide(&self, plane: usize, (x, y): (usize, usize), w: usize, residual: &mut [f32]) {
+        let [right, bottom] = self.visible.map(|v| v.div_ceil(1 << usize::from(plane > 0)));
+        if x + w <= right && y + residual.len() / w <= bottom {
+            return;
+        }
+        for (y, row) in (y..).zip(residual.chunks_mut(w)) {
+            let shown = if y < bottom { right.saturating_sub(x).min(w) } else { 0 };
+            row[shown..].fill(0.0);
         }
     }
 
@@ -107,6 +140,7 @@ impl Quantizers {
             divided_bits: 0.0,
             warp_bits: 0.0,
             most_loss: crate::plan::NO_LIMIT,
+            visible: self.visible.map(|v| v.min(1 << 30) as i32),
         }
     }
 

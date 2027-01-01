@@ -174,6 +174,7 @@ fn search(
             numbers: &PlanNumbers {
                 lambda_root: lambda,
                 most_loss: NO_LIMIT,
+                visible: [i32::MAX; 2],
                 ..Default::default()
             },
             step,

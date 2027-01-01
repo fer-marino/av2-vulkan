@@ -35,6 +35,7 @@ pub fn weights(
     steps: &[Step],
     bit_depth: u32,
     step: f32,
+    visible: [usize; 2],
     device: Option<&Passes>,
 ) -> Result<Vec<f32>, Error> {
     let lambda = 0.3 * step;
@@ -127,7 +128,10 @@ pub fn weights(
     };
     let weights = saved.iter().enumerate().map(|(picture, saved)| {
         let log = |(i, saved): (usize, &f32)| (1.0 + saved / intra(picture, i)).log2();
-        saved.iter().enumerate().map(log).sum::<f32>() / saved.len() as f32
+        // Nobody sees the blocks that only fill up the last superblocks.
+        let [width, height] = visible.map(|size| size.div_ceil(BLOCK));
+        let shown = saved.iter().enumerate().filter(|(i, _)| i % columns < width && i / columns < height);
+        shown.map(log).sum::<f32>() / (width.min(columns) * height.min(rows)) as f32
     });
     Ok(weights.collect())
 }
