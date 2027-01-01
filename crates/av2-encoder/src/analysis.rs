@@ -1521,6 +1521,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         for (&reference, _) in order.iter().zip(&kinds[4..]).filter(|(_, kind)| **kind) {
             let base = reference_bits.single(reference);
             let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
+            let model = models.get(&((at, size), reference)).copied();
             let target = warp::Target {
                 inter,
                 source: self.source,
@@ -1529,16 +1530,13 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 size,
                 reference,
                 lambda,
+                // Luma is enough to improve a model that is good already.
+                planes: if model.is_some() { 1 } else { 3 },
             };
             let refs = [reference as i8, -1];
             let key = ((at, size), reference, warps.clone(), find(refs));
             let fitted = fits.entry(key).or_insert_with_key(|(_, _, warps, near)| {
-                target.fit(
-                    warps,
-                    near,
-                    searches[reference].1,
-                    models.get(&((at, size), reference)).copied(),
-                )
+                target.fit(warps, near, searches[reference].1, model)
             });
             for fitted in fitted {
                 let vectors = fitted.vectors;

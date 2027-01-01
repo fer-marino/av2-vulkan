@@ -32,6 +32,8 @@ pub struct Target<'a, 'b> {
     pub reference: usize,
     /// How many transformed differences a bit is worth
     pub lambda: f32,
+    /// How many planes are compared: luma alone, or all three
+    pub planes: usize,
 }
 
 /// A way to code a model
@@ -54,7 +56,7 @@ struct Attempt {
     fitted: Fitted,
     params: WarpParams,
     is_affine: bool,
-    parts: [Part; 3],
+    parts: Vec<Part>,
 }
 
 /// About how many bits the differences of the parameters take
@@ -144,9 +146,9 @@ impl Target<'_, '_> {
         let params = warp_with(base, Some(delta), self.at, self.size, mv);
         let refs = [self.reference as i8, -1];
         let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
-        let parts = [0, 1, 2].map(|plane| self.part(plane, &vectors));
+        let parts: Vec<Part> = (0..self.planes).map(|plane| self.part(plane, &vectors)).collect();
         let bits = bits + delta_bits;
-        let satd = parts.each_ref().map(|part| satd(&part.residual, part.width));
+        let satd: Vec<f32> = parts.iter().map(|part| satd(&part.residual, part.width)).collect();
         let cost = satd.iter().sum::<f32>() + self.lambda * bits;
         let fitted = Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] };
         Some(Attempt { cost, fitted, params, is_affine, parts })
