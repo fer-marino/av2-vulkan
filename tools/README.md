@@ -24,6 +24,11 @@ stream turns on tools that others leave out, such as `--sb-size=256`,
 `--resize-mode=3`, `--enable-opfl-refine=2`, `--film-grain-test=2` or `--qp=200` for frames that are only
 interpolated. Check the line coverage of the decoder to see what is missing.
 
+Streams in `crates/av2-decoder/tests/data/others` are from other encoders, which use what
+`avmenc` does not: `cdef_without_skips` is from <https://github.com/mizuyoukanao/anygpuav1>
+(`solo_av2 <in.yuv> <out.obu> 192 128 4 --q 130`) and turns CDEF off for blocks without
+residuals. The hashes are those of `avmdec` too.
+
 To find the first difference in a stream, compare the samples after each stage,
 then the decoded symbols:
 

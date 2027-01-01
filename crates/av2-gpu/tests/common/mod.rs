@@ -9,7 +9,10 @@ pub fn streams() -> Vec<PathBuf> {
     let default = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
     let dirs = match std::env::var("AV2_STREAMS") {
         Ok(dir) => vec![PathBuf::from(dir)],
-        Err(_) => vec![default.into(), PathBuf::from(default).join("inter")],
+        Err(_) => {
+            let directory = |name| PathBuf::from(default).join(name);
+            vec![default.into(), directory("inter"), directory("others")]
+        }
     };
     let files = dirs.iter().flat_map(|dir| std::fs::read_dir(dir).unwrap());
     let files = files.map(|entry| entry.unwrap().path());

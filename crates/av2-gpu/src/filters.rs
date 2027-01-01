@@ -324,9 +324,11 @@ fn tip_part(seq: &SequenceHeader, tip: &TipParams) -> i32 {
     if fine { 2 } else { 4 }
 }
 
-/// Only the edges of the block itself are filtered. This and the next are the constants in
-/// shaders/units.glsl.
+/// Only the edges of the block itself are filtered. This and the next two are constants in
+/// shaders/units.glsl and shaders/filters.glsl.
 const BLOCK_SKIP: u32 = 1 << 30;
+/// CDEF leaves 8x8 blocks alone where all units have this: without residuals, if the frame says so.
+const BLOCK_WITHOUT_CDEF: u32 = 1 << 15;
 /// The left and top edges are not filtered at all: in copies of a reference.
 const BLOCK_INACTIVE: u32 = 1 << 31;
 /// Words of a block and of a [`SubPuArea`] in the lists.
@@ -352,6 +354,9 @@ fn add_lists(frame: &CodedFrame, has_chroma: bool, lists: &mut Vec<u32>) -> (usi
         let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
         if b.skip && b.is_inter && b.has_luma {
             word |= BLOCK_SKIP;
+        }
+        if b.skip && h.cdef.as_ref().is_some_and(|cdef| !cdef.on_skip_txfm) {
+            word |= BLOCK_WITHOUT_CDEF;
         }
         if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
             word |= BLOCK_INACTIVE;

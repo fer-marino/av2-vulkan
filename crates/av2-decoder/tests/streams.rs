@@ -49,6 +49,11 @@ fn inter_frames_match_the_reference_decoder() {
     compare("inter");
 }
 
+#[test]
+fn streams_of_other_encoders_match_the_reference_decoder() {
+    compare("others");
+}
+
 /// Makes the input of the GPU decoder for all frames.
 fn plan(stream: &[u8]) -> Result<()> {
     let mut store = FrameStore::default();

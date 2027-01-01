@@ -117,12 +117,19 @@ bool lossless(int plane, ivec2 block) {
     return false;
 }
 
+// Whether no unit has a residual, in frames where CDEF needs one
+bool isSkipped(ivec2 block) {
+    uint all = WITHOUT_CDEF;
+    for (int i = 0; i < 4; i++) all &= unitAt(0, block.x * 2 + (i & 1), block.y * 2 + (i >> 1));
+    return all != 0u;
+}
+
 void main() {
     ivec2 block = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(block * 2, ivec2(miCols, miRows)))) return;
     int cell = cellAt(block.x * 8, block.y * 8);
     int index = side[cell + CELL_CDEF];
-    if (index < 0 || lossless(0, block)) return;
+    if (index < 0 || lossless(0, block) || isSkipped(block)) return;
     int planeCount = planeIndex;
     int all = cdefStrengths + index * 4;
     // The direction only matters for the primary strengths.
