@@ -30,6 +30,7 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
   `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`) and encoder
   (`av2_default_encoder_settings` / `av2_encoder_open` / `av2_encoder_encode_i420` /
+  `av2_encoder_send_i420` / `av2_encoder_receive_packet` / `av2_encoder_finish` /
   `av2_packet_unref` / `av2_encoder_close` / `av2_encoder_last_error`, feature
   `encoder`), built as cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`,
   Windows export list in `av2.def`, pkg-config template in `av2.pc.in`. Uses pooled

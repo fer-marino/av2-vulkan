@@ -13,6 +13,9 @@ EXPORTS
     av2_default_encoder_settings
     av2_encoder_open
     av2_encoder_encode_i420
+    av2_encoder_send_i420
+    av2_encoder_finish
+    av2_encoder_receive_packet
     av2_packet_unref
     av2_encoder_close
     av2_encoder_last_error

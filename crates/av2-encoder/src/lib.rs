@@ -37,6 +37,7 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{Context, DenoisePass, FilterTrials, PlanPass, Stored, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
+pub use schedule::reorder_delay;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 

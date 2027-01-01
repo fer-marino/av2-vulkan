@@ -110,8 +110,9 @@ docs/encoder.md.
   `crates/av2-ffi/av2.pc.in`): `av2_default_settings`, `av2_decoder_open`,
   `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`, `av2_picture_unref`,
   `av2_decoder_flush`, `av2_decoder_close`, plus `av2_default_encoder_settings`,
-  `av2_encoder_open`, `av2_encoder_encode_i420`, `av2_packet_unref`,
-  `av2_encoder_close`, `av2_encoder_last_error`. `Av2Settings` supports `use_gpu`,
+  `av2_encoder_open`, `av2_encoder_encode_i420` or, for groups of pictures,
+  `av2_encoder_send_i420`, `av2_encoder_receive_packet` and `av2_encoder_finish`,
+  `av2_packet_unref`, `av2_encoder_close`, `av2_encoder_last_error`. `Av2Settings` supports `use_gpu`,
   `gpu_name`, `max_frame_pixels` (`0` = default 16384×9216), and `pack_8bit` (using
   pooled async GPU readback via `Downloader::start` / `Downloader::start_u16`);
   `Av2Picture` exposes `sample_bytes` (`1` or `2`), `order_hint`, `pts`, `user_data`,

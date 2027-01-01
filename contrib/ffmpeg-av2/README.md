@@ -30,7 +30,11 @@ Verified against a real FFmpeg 7.1 build (Strawberry MinGW-w64 GCC on Windows):
   and remuxed `AV02` IVF).
 - Encoding to `.ivf` and `.obu` and decoding again (8 bit, 640x384 and 130x98, on Linux):
   FFmpeg on the CPU and on lavapipe, and `avmdec` give the same pictures. The stream is the
-  one of `av2enc`. IVF packets have no keyframe flags yet, because FFmpeg has no AV2 parser.
+  one of `av2enc`.
+- Groups of 1, 3, 8 and 16 pictures, and forced key frames, in IVF. Groups of 8 also in Matroska and
+  raw `.obu`. Those two keep no presentation times, so the decoder gives the pictures the times of
+  the packets in order.
+- IVF packets have no keyframe flags yet, because FFmpeg has no AV2 parser.
 
 ## 1. Automated build (FFmpeg 7.1)
 
@@ -89,6 +93,8 @@ ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -g 3
 | Option | Default | Description |
 | --- | --- | --- |
 | `qp` | `120` | Quantizer index (`1..=255`), more is smaller and worse |
+| `group` | `8` | Pictures coded together (`1..=16`). More take less data and less time, `1` has no delay |
+| `fast` | `1` | `1`: let the GPU decide more, which takes less than half of the time and a few percent more data. Without a GPU it changes nothing |
 | `gpu` | `1` | `0`: CPU only, `1`: GPU if available else CPU, `2`: GPU only |
 | `gpu_name` | `NULL` | Only use a Vulkan device whose name contains this substring |
 | `-g` | `12` | Keyframe interval, FFmpeg's own default |

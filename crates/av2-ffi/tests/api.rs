@@ -8,7 +8,10 @@ use av2::{
     av2_last_error, av2_picture_unref, av2_send_data, av2_send_data_with_pts, av2_version,
 };
 #[cfg(feature = "encoder")]
-use av2::{av2_encoder_close, av2_encoder_encode_i420, av2_encoder_last_error, av2_packet_unref};
+use av2::{
+    av2_encoder_close, av2_encoder_encode_i420, av2_encoder_finish, av2_encoder_last_error,
+    av2_encoder_receive_packet, av2_encoder_send_i420, av2_packet_unref,
+};
 use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::path::Path;
@@ -687,11 +690,14 @@ int main(void) {{
     assert(offsetof(Av2EncoderSettings, keyint) == {eset_keyint});
     assert(offsetof(Av2EncoderSettings, use_gpu) == {eset_use_gpu});
     assert(offsetof(Av2EncoderSettings, gpu_name) == {eset_gpu_name});
+    assert(offsetof(Av2EncoderSettings, group) == {eset_group});
+    assert(offsetof(Av2EncoderSettings, fast) == {eset_fast});
 
     assert(sizeof(Av2Packet) == {pkt_size});
     assert(offsetof(Av2Packet, data) == {pkt_data});
     assert(offsetof(Av2Packet, size) == {pkt_size_field});
     assert(offsetof(Av2Packet, pts) == {pkt_pts});
+    assert(offsetof(Av2Packet, dts) == {pkt_dts});
     assert(offsetof(Av2Packet, is_keyframe) == {pkt_is_kf});
     assert(offsetof(Av2Packet, internal) == {pkt_internal});
     return 0;
@@ -738,10 +744,13 @@ int main(void) {{
         eset_keyint = std::mem::offset_of!(Av2EncoderSettings, keyint),
         eset_use_gpu = std::mem::offset_of!(Av2EncoderSettings, use_gpu),
         eset_gpu_name = std::mem::offset_of!(Av2EncoderSettings, gpu_name),
+        eset_group = std::mem::offset_of!(Av2EncoderSettings, group),
+        eset_fast = std::mem::offset_of!(Av2EncoderSettings, fast),
         pkt_size = std::mem::size_of::<Av2Packet>(),
         pkt_data = std::mem::offset_of!(Av2Packet, data),
         pkt_size_field = std::mem::offset_of!(Av2Packet, size),
         pkt_pts = std::mem::offset_of!(Av2Packet, pts),
+        pkt_dts = std::mem::offset_of!(Av2Packet, dts),
         pkt_is_kf = std::mem::offset_of!(Av2Packet, is_keyframe),
         pkt_internal = std::mem::offset_of!(Av2Packet, internal),
     );
@@ -1057,6 +1066,81 @@ fn encoder_roundtrip_cpu_and_gpu() {
             unsafe { av2_decoder_close(dec) };
             assert_eq!(pts_list, vec![0, 1000, 2000, 3000], "PTS mismatch for {width}x{height}");
         }
+    }
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn encoder_groups_have_timestamps() {
+    const COUNT: usize = 21;
+    const FORCED: usize = 11;
+    let pts_of = |i: usize| 500 + 40 * i as i64;
+    for (group, keyint, use_gpu, fast) in
+        [(1, 0, 0, 0), (2, 9, 0, 0), (3, 0, 0, 0), (8, 0, 1, 1), (11, 7, 0, 0), (16, 0, 1, 0)]
+    {
+        let mut settings = MaybeUninit::<Av2EncoderSettings>::uninit();
+        unsafe { av2_default_encoder_settings(settings.as_mut_ptr()) };
+        let mut settings = unsafe { settings.assume_init() };
+        (settings.width, settings.height) = (64, 64);
+        (settings.group, settings.keyint) = (group, keyint);
+        (settings.use_gpu, settings.fast) = (use_gpu, fast);
+        let mut enc = ptr::null_mut::<Av2Encoder>();
+        assert_eq!(unsafe { av2_encoder_open(&mut enc, &settings) }, AV2_OK);
+        let dec = open_packed(0).unwrap();
+        let (mut shown, mut keys, mut last) = (Vec::new(), Vec::new(), i64::MIN);
+        let mut show = || loop {
+            let mut pic = empty_picture();
+            if unsafe { av2_get_picture(dec, &mut pic) } != AV2_OK {
+                break;
+            }
+            shown.push(pic.pts);
+            unsafe { av2_picture_unref(&mut pic) };
+        };
+        for i in 0..=COUNT {
+            let y: Vec<u8> = (0..64 * 64).map(|at| (at % 64 * 2 + at / 64 + i * 4) as u8).collect();
+            let c = [128u8; 32 * 32];
+            let (y, c) = (y.as_ptr(), c.as_ptr());
+            let force = (i == FORCED).into();
+            let result = unsafe {
+                if i < COUNT {
+                    av2_encoder_send_i420(enc, y, 64, c, 32, c, 32, pts_of(i), force)
+                } else {
+                    av2_encoder_finish(enc)
+                }
+            };
+            assert_eq!(result, AV2_OK);
+            loop {
+                let mut pkt = MaybeUninit::<Av2Packet>::uninit();
+                let result = unsafe { av2_encoder_receive_packet(enc, pkt.as_mut_ptr()) };
+                if result == AV2_EAGAIN {
+                    break;
+                }
+                assert_eq!(result, AV2_OK);
+                let mut pkt = unsafe { pkt.assume_init() };
+                assert!(last < pkt.dts && pkt.dts <= pkt.pts, "{last} {} {}", pkt.dts, pkt.pts);
+                last = pkt.dts;
+                if pkt.is_keyframe == 1 {
+                    keys.push(pkt.pts);
+                }
+                let (data, size) = (pkt.data, pkt.size);
+                let result =
+                    unsafe { av2_send_data_with_pts(dec, data, size, pkt.pts, ptr::null_mut()) };
+                assert_eq!(result, AV2_OK);
+                unsafe { av2_packet_unref(&mut pkt) };
+                show();
+            }
+        }
+        assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+        show();
+        unsafe { av2_decoder_close(dec) };
+        unsafe { av2_encoder_close(enc) };
+        assert_eq!(shown, (0..COUNT).map(pts_of).collect::<Vec<_>>(), "groups of {group}");
+        let is_key = |&i: &usize| match (i, i.checked_sub(FORCED).unwrap_or(i), keyint as usize) {
+            (0 | FORCED, ..) => true,
+            (_, _, 0) => false,
+            (_, after, interval) => after % interval == 0,
+        };
+        assert_eq!(keys, (0..COUNT).filter(is_key).map(pts_of).collect::<Vec<_>>());
     }
 }
 

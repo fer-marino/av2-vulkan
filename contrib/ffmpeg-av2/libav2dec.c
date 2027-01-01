@@ -26,6 +26,8 @@
 #include "codec_internal.h"
 #include "decode.h"
 
+#define MAX_TIMES 64
+
 typedef struct Libav2Context {
     AVClass *class;
     Av2Decoder *dec;
@@ -33,7 +35,41 @@ typedef struct Libav2Context {
     char *gpu_name;
     int64_t max_frame_pixels;
     int draining;
+    /* Timestamps of packets without a picture yet, as long as they only increase */
+    int64_t times[MAX_TIMES];
+    unsigned first_time, nb_times;
+    int64_t last_time;
+    int is_reordered;
 } Libav2Context;
+
+/* Matroska and raw files have no timestamps for presentation: FFmpeg numbers the packets in
+ * decoding order. Each picture then takes the earliest time that is left. */
+static void libav2_add_time(Libav2Context *ctx, int64_t pts)
+{
+    if (pts == AV_NOPTS_VALUE || (ctx->last_time != AV_NOPTS_VALUE && pts <= ctx->last_time))
+        ctx->is_reordered = 1;
+    ctx->last_time = pts;
+    if (ctx->nb_times == MAX_TIMES) {
+        ctx->first_time++;
+        ctx->nb_times--;
+    }
+    ctx->times[(ctx->first_time + ctx->nb_times++) % MAX_TIMES] = pts;
+}
+
+static int64_t libav2_take_time(Libav2Context *ctx, int64_t pts)
+{
+    if (ctx->is_reordered || !ctx->nb_times)
+        return pts;
+    ctx->nb_times--;
+    return ctx->times[ctx->first_time++ % MAX_TIMES];
+}
+
+static void libav2_reset_times(Libav2Context *ctx)
+{
+    ctx->nb_times = 0;
+    ctx->last_time = AV_NOPTS_VALUE;
+    ctx->is_reordered = 0;
+}
 
 static enum AVPixelFormat map_pix_fmt(const Av2Picture *pic)
 {
@@ -88,6 +124,7 @@ static av_cold int libav2_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Failed to open av2-vulkan decoder\n");
         return AVERROR_EXTERNAL;
     }
+    libav2_reset_times(ctx);
     ctx->draining = 0;
     return 0;
 }
@@ -153,6 +190,7 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             }
 
             frame->pts = (pic_ref->pts != AV2_NOPTS_VALUE) ? pic_ref->pts : AV_NOPTS_VALUE;
+            frame->pts = libav2_take_time(ctx, frame->pts);
             frame->color_primaries = (enum AVColorPrimaries)pic_ref->color_primaries;
             frame->color_trc = (enum AVColorTransferCharacteristic)pic_ref->transfer_characteristics;
             frame->colorspace = (enum AVColorSpace)pic_ref->matrix_coefficients;
@@ -192,6 +230,7 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             return ret;
         }
 
+        libav2_add_time(ctx, pkt->pts);
         int64_t pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : AV2_NOPTS_VALUE;
         int send_ret = av2_send_data_with_pts(ctx->dec, pkt->data, (size_t)pkt->size, pts, NULL);
         av_packet_free(&pkt);
@@ -208,6 +247,7 @@ static av_cold void libav2_flush(AVCodecContext *avctx)
     Libav2Context *ctx = avctx->priv_data;
     if (ctx->dec)
         av2_decoder_flush(ctx->dec);
+    libav2_reset_times(ctx);
     ctx->draining = 0;
 }
 

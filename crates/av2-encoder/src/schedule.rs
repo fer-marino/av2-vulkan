@@ -86,6 +86,18 @@ fn coding_order(count: usize) -> Vec<Vec<Step>> {
     order
 }
 
+/// By how many frames the order of the stream can be behind that of the pictures, for groups of a
+/// size: a picture is at most this number of places later in the stream.
+pub fn reorder_delay(group: usize) -> usize {
+    let delay = |count: usize| {
+        let order = coding_order(count);
+        let inner = order[1..].iter().flatten().enumerate();
+        // The picture before the group and the last ones of this group and of the next one are first.
+        inner.map(|(i, step)| (i + 3).saturating_sub(step.offset)).max().unwrap_or(0)
+    };
+    (1..=group).map(delay).max().unwrap_or(0)
+}
+
 /// By how much the quantizer index of a picture is lower
 fn boost(weights: &[f32], picture: usize) -> Option<i32> {
     weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)

@@ -133,6 +133,11 @@ typedef struct Av2EncoderSettings {
                                    or 0 for only one at the start */
     int use_gpu;                /* 0: CPU. 1 (default): GPU if available, else CPU. 2: GPU only. */
     const char *gpu_name;       /* optional Vulkan device name substring, or NULL */
+    int group;                  /* how many pictures are coded together, [1, 16] (default 1). More
+                                   take less data and less time with a GPU, but the encoder has to
+                                   wait for the pictures: use av2_encoder_send_i420(). */
+    int fast;                   /* 1: let a GPU decide more, which takes less than half of the time
+                                   and a few percent more data (default 0) */
 } Av2EncoderSettings;
 
 /* An encoded Temporal Unit (leb128 length-delimited OBUs).
@@ -141,6 +146,7 @@ typedef struct Av2Packet {
     uint8_t *data;              /* encoded bytes */
     size_t size;                /* number of bytes in data */
     int64_t pts;                /* presentation timestamp copied from input */
+    int64_t dts;                /* decoding timestamp: increases, and is never above pts */
     int is_keyframe;            /* 1 for keyframe Temporal Units, 0 for inter */
     void *internal;             /* owned by the library */
 } Av2Packet;
@@ -152,6 +158,7 @@ void av2_default_encoder_settings(Av2EncoderSettings *settings);
 int av2_encoder_open(Av2Encoder **out, const Av2EncoderSettings *settings);
 
 /* Encodes one 8-bit YUV 4:2:0 frame (planes with arbitrary positive byte strides).
+ * Needs groups of one picture.
  * Chroma planes of odd sizes are rounded up. Decoders show pictures of the given size.
  * Returns AV2_OK and fills *out (release with av2_packet_unref()), or AV2_ERROR. */
 int av2_encoder_encode_i420(Av2Encoder *enc,
@@ -160,7 +167,23 @@ int av2_encoder_encode_i420(Av2Encoder *enc,
                             const uint8_t *v, ptrdiff_t v_stride,
                             int64_t pts, int force_keyframe, Av2Packet *out);
 
-/* Releases a packet returned by av2_encoder_encode_i420(). */
+/* For groups of any size: gives the encoder the next frame, which it copies. Then call
+ * av2_encoder_receive_packet() until it returns AV2_EAGAIN. Returns AV2_OK or AV2_ERROR. */
+int av2_encoder_send_i420(Av2Encoder *enc,
+                          const uint8_t *y, ptrdiff_t y_stride,
+                          const uint8_t *u, ptrdiff_t u_stride,
+                          const uint8_t *v, ptrdiff_t v_stride,
+                          int64_t pts, int force_keyframe);
+
+/* Encodes the frames that still wait for others, at the end of the stream. Then call
+ * av2_encoder_receive_packet() until it returns AV2_EAGAIN. Returns AV2_OK or AV2_ERROR. */
+int av2_encoder_finish(Av2Encoder *enc);
+
+/* Takes the next packet in decoding order into *out. Returns AV2_OK (release with
+ * av2_packet_unref()), AV2_EAGAIN if none is ready, or AV2_ERROR. */
+int av2_encoder_receive_packet(Av2Encoder *enc, Av2Packet *out);
+
+/* Releases a packet returned by the encoder. */
 void av2_packet_unref(Av2Packet *pkt);
 
 /* Closes and frees an encoder. Outstanding packets stay valid until unref'd. */

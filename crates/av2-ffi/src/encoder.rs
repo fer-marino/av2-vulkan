@@ -25,6 +25,13 @@ pub struct Av2EncoderSettings {
     pub use_gpu: c_int,
     /// Optional Vulkan device name substring, or NULL.
     pub gpu_name: *const c_char,
+    /// How many pictures are coded together, `1..=16` (default `1`). More take less data and less
+    /// time with a GPU, but the encoder has to wait for the pictures, so they need
+    /// [`av2_encoder_send_i420`].
+    pub group: c_int,
+    /// `1` lets a GPU decide more, which takes less than half of the time and a few percent more
+    /// data (default `0`).
+    pub fast: c_int,
 }
 
 /// An encoded Temporal Unit (leb128 length-delimited OBUs).
@@ -37,6 +44,8 @@ pub struct Av2Packet {
     pub size: usize,
     /// Presentation timestamp copied from input.
     pub pts: i64,
+    /// Decoding timestamp: increases from packet to packet, and is never above `pts`.
+    pub dts: i64,
     /// `1` for keyframe Temporal Units, `0` for inter.
     pub is_keyframe: c_int,
     /// Owned by the library.
@@ -46,12 +55,13 @@ pub struct Av2Packet {
 #[cfg(feature = "encoder")]
 mod imp {
     use super::{Av2EncoderSettings, Av2Packet};
-    use crate::{AV2_ERROR, AV2_OK};
+    use crate::{AV2_EAGAIN, AV2_ERROR, AV2_OK};
     use av2_dsp::plane::Plane;
-    use av2_encoder::{Encoder, Picture, Settings};
+    use av2_encoder::{Encoded, Encoder, MAX_GROUP, Picture, Settings, reorder_delay};
     use av2_gpu::Context;
     use std::{
         any::Any,
+        collections::VecDeque,
         ffi::{CStr, CString, c_char, c_int, c_void},
         marker::PhantomData,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -60,9 +70,57 @@ mod imp {
 
     pub struct Av2Encoder {
         encoder: Encoder,
+        group: usize,
         picture: Picture,
+        times: Times,
+        ready: VecDeque<(Encoded, i64, i64)>,
         error: Option<CString>,
         _single_thread: PhantomData<*const ()>,
+    }
+
+    /// Finds the timestamps of packets, which come in another order than the pictures.
+    #[derive(Default)]
+    struct Times {
+        /// How many packets the order of packets can be behind that of pictures
+        delay: usize,
+        /// Of pictures, from the one with the number `first` on
+        pts: VecDeque<i64>,
+        first: usize,
+        /// The first timestamp, and the distance to the second one
+        start: (i64, i64),
+        /// How many packets there were, and how many before the last key frame
+        count: usize,
+        before_key: usize,
+    }
+
+    impl Times {
+        fn new(group: usize) -> Self {
+            Self { delay: reorder_delay(group), ..Default::default() }
+        }
+
+        /// The timestamps for presentation and decoding of the next packet
+        fn next(&mut self, encoded: &Encoded) -> (i64, i64) {
+            let number = self.count;
+            self.count += 1;
+            if encoded.is_key {
+                self.before_key = number;
+            }
+            if number == 0 {
+                let step = self.pts.get(1).map_or(1, |pts| pts.saturating_sub(self.pts[0]));
+                self.start = (self.pts[0], step);
+            }
+            let picture = self.before_key + encoded.order_hint as usize;
+            let pts = self.pts[picture - self.first];
+            let Some(at) = number.checked_sub(self.delay) else {
+                let (start, step) = self.start;
+                let back = (self.delay - number) as i64;
+                return (pts, start.saturating_sub(step.saturating_mul(back)));
+            };
+            let dts = self.pts[at - self.first];
+            self.pts.drain(..=at - self.first);
+            self.first = at + 1;
+            (pts, dts)
+        }
     }
 
     fn set_error(enc: &mut Av2Encoder, msg: String) {
@@ -88,7 +146,15 @@ mod imp {
             };
             let key_interval = u32::try_from(settings.keyint);
             let key_interval = key_interval.map_err(|_| "keyint must not be negative")?;
-            let own = Settings { q_index: settings.qp, key_interval, ..Default::default() };
+            let group = usize::try_from(settings.group).ok();
+            let group = group.filter(|group| (1..=MAX_GROUP).contains(group));
+            let group = group.ok_or_else(|| format!("group must be 1 to {MAX_GROUP}"))?;
+            let fast = match settings.fast {
+                0 => false,
+                1 => true,
+                _ => return Err("fast must be 0 or 1".into()),
+            };
+            let own = Settings { q_index: settings.qp, key_interval, group, fast };
             let mut encoder = Encoder::new((width, height), 8, own).map_err(|e| e.to_string())?;
             let use_device = |encoder: &mut Encoder| {
                 let name = settings.gpu_name;
@@ -107,15 +173,23 @@ mod imp {
             let (w, h) = (width.div_ceil(2), height.div_ceil(2));
             let planes = [Plane::new(width, height), Plane::new(w, h), Plane::new(w, h)];
             let picture = Picture { width, height, planes };
-            Ok(Self { encoder, picture, error: None, _single_thread: PhantomData })
+            Ok(Self {
+                encoder,
+                group,
+                picture,
+                times: Times::new(group),
+                ready: VecDeque::new(),
+                error: None,
+                _single_thread: PhantomData,
+            })
         }
 
-        unsafe fn encode_i420(
+        unsafe fn send_i420(
             &mut self,
             planes: [(*const u8, isize); 3],
             pts: i64,
             force_keyframe: bool,
-        ) -> Result<Av2Packet, String> {
+        ) -> Result<(), String> {
             for (&(data, stride), plane) in planes.iter().zip(&self.picture.planes) {
                 if data.is_null() {
                     return Err("input plane pointer is NULL".into());
@@ -138,12 +212,33 @@ mod imp {
             if force_keyframe {
                 self.encoder.force_key_frame();
             }
-            let encoded = self.encoder.encode(&self.picture).map_err(|e| e.to_string())?;
+            self.times.pts.push_back(pts);
+            let encoded = self.encoder.push(&self.picture).map_err(|e| e.to_string())?;
+            self.keep(encoded);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), String> {
+            let encoded = self.encoder.finish().map_err(|e| e.to_string())?;
+            self.keep(encoded);
+            Ok(())
+        }
+
+        fn keep(&mut self, encoded: Vec<Encoded>) {
+            for encoded in encoded {
+                let (pts, dts) = self.times.next(&encoded);
+                self.ready.push_back((encoded, pts, dts));
+            }
+        }
+
+        fn receive(&mut self) -> Option<Av2Packet> {
+            let (encoded, pts, dts) = self.ready.pop_front()?;
             let mut bytes = Box::new(encoded.data);
-            Ok(Av2Packet {
+            Some(Av2Packet {
                 data: bytes.as_mut_ptr(),
                 size: bytes.len(),
                 pts,
+                dts,
                 is_keyframe: encoded.is_key.into(),
                 internal: Box::into_raw(bytes) as *mut c_void,
             })
@@ -177,44 +272,73 @@ mod imp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn encode_i420(
+    /// Calls `f` and keeps its error.
+    unsafe fn with(
         enc: *mut Av2Encoder,
-        y: *const u8,
-        y_stride: isize,
-        u: *const u8,
-        u_stride: isize,
-        v: *const u8,
-        v_stride: isize,
-        pts: i64,
-        force_keyframe: c_int,
-        out: *mut Av2Packet,
+        f: impl FnOnce(&mut Av2Encoder) -> Result<c_int, String>,
     ) -> c_int {
-        if enc.is_null() || out.is_null() {
+        if enc.is_null() {
             return AV2_ERROR;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
             let enc = unsafe { &mut *enc };
             enc.error = None;
-            let planes = [(y, y_stride), (u, u_stride), (v, v_stride)];
-            match unsafe { enc.encode_i420(planes, pts, force_keyframe != 0) } {
-                Ok(pkt) => {
-                    unsafe { out.write(pkt) };
-                    AV2_OK
-                }
-                Err(e) => {
-                    set_error(enc, e);
-                    AV2_ERROR
-                }
-            }
+            f(enc)
         }));
-        match result {
-            Ok(code) => code,
-            Err(payload) => {
-                let enc = unsafe { &mut *enc };
-                set_error(enc, panic_message(payload));
-                AV2_ERROR
-            }
+        let error = match result {
+            Ok(Ok(code)) => return code,
+            Ok(Err(error)) => error,
+            Err(payload) => panic_message(payload),
+        };
+        set_error(unsafe { &mut *enc }, error);
+        AV2_ERROR
+    }
+
+    pub unsafe fn encode_i420(
+        enc: *mut Av2Encoder,
+        planes: [(*const u8, isize); 3],
+        pts: i64,
+        force_keyframe: c_int,
+        out: *mut Av2Packet,
+    ) -> c_int {
+        if out.is_null() {
+            return AV2_ERROR;
+        }
+        unsafe {
+            with(enc, |enc| {
+                if enc.group > 1 {
+                    return Err("groups of pictures need av2_encoder_send_i420".into());
+                }
+                enc.send_i420(planes, pts, force_keyframe != 0)?;
+                out.write(enc.receive().ok_or("a picture without a packet")?);
+                Ok(AV2_OK)
+            })
+        }
+    }
+
+    pub unsafe fn send_i420(
+        enc: *mut Av2Encoder,
+        planes: [(*const u8, isize); 3],
+        pts: i64,
+        force_keyframe: c_int,
+    ) -> c_int {
+        unsafe { with(enc, |enc| enc.send_i420(planes, pts, force_keyframe != 0).map(|()| AV2_OK)) }
+    }
+
+    pub unsafe fn finish(enc: *mut Av2Encoder) -> c_int {
+        unsafe { with(enc, |enc| enc.finish().map(|()| AV2_OK)) }
+    }
+
+    pub unsafe fn receive_packet(enc: *mut Av2Encoder, out: *mut Av2Packet) -> c_int {
+        if out.is_null() {
+            return AV2_ERROR;
+        }
+        unsafe {
+            with(enc, |enc| {
+                let Some(packet) = enc.receive() else { return Ok(AV2_EAGAIN) };
+                out.write(packet);
+                Ok(AV2_OK)
+            })
         }
     }
 
@@ -274,6 +398,8 @@ pub unsafe extern "C" fn av2_default_encoder_settings(settings: *mut Av2EncoderS
                     keyint: 30,
                     use_gpu: 1,
                     gpu_name: ptr::null(),
+                    group: 1,
+                    fast: 0,
                 });
             }
         }
@@ -304,7 +430,8 @@ pub unsafe extern "C" fn av2_encoder_open(
     }
 }
 
-/// Encodes one 8-bit YUV 4:2:0 frame into a Temporal Unit [`Av2Packet`].
+/// Encodes one 8-bit YUV 4:2:0 frame into a Temporal Unit [`Av2Packet`]. Needs groups of one
+/// picture.
 ///
 /// # Safety
 /// `enc` must come from [`av2_encoder_open`], plane pointers must be readable
@@ -324,9 +451,8 @@ pub unsafe extern "C" fn av2_encoder_encode_i420(
 ) -> c_int {
     #[cfg(feature = "encoder")]
     {
-        unsafe {
-            imp::encode_i420(enc, y, y_stride, u, u_stride, v, v_stride, pts, force_keyframe, out)
-        }
+        let planes = [(y, y_stride), (u, u_stride), (v, v_stride)];
+        unsafe { imp::encode_i420(enc, planes, pts, force_keyframe, out) }
     }
     #[cfg(not(feature = "encoder"))]
     {
@@ -335,10 +461,78 @@ pub unsafe extern "C" fn av2_encoder_encode_i420(
     }
 }
 
-/// Releases a packet returned by [`av2_encoder_encode_i420`].
+/// Gives the encoder the next 8-bit YUV 4:2:0 frame, which it copies. Then call
+/// [`av2_encoder_receive_packet`] until it returns [`crate::AV2_EAGAIN`].
 ///
 /// # Safety
-/// `pkt` must come from a successful [`av2_encoder_encode_i420`] and not be unref'd twice.
+/// `enc` must come from [`av2_encoder_open`], and plane pointers must be readable
+/// for the visible height and stride.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_encoder_send_i420(
+    enc: *mut Av2Encoder,
+    y: *const u8,
+    y_stride: isize,
+    u: *const u8,
+    u_stride: isize,
+    v: *const u8,
+    v_stride: isize,
+    pts: i64,
+    force_keyframe: c_int,
+) -> c_int {
+    #[cfg(feature = "encoder")]
+    {
+        let planes = [(y, y_stride), (u, u_stride), (v, v_stride)];
+        unsafe { imp::send_i420(enc, planes, pts, force_keyframe) }
+    }
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = (enc, y, y_stride, u, u_stride, v, v_stride, pts, force_keyframe);
+        AV2_ERROR
+    }
+}
+
+/// Encodes the frames that still wait for others, at the end of the stream.
+///
+/// # Safety
+/// `enc` must come from [`av2_encoder_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_encoder_finish(enc: *mut Av2Encoder) -> c_int {
+    #[cfg(feature = "encoder")]
+    {
+        unsafe { imp::finish(enc) }
+    }
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = enc;
+        AV2_ERROR
+    }
+}
+
+/// Takes the next packet in decoding order. Returns [`crate::AV2_OK`],
+/// [`crate::AV2_EAGAIN`] if none is ready, or [`crate::AV2_ERROR`].
+///
+/// # Safety
+/// `enc` must come from [`av2_encoder_open`], and `out` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_encoder_receive_packet(
+    enc: *mut Av2Encoder,
+    out: *mut Av2Packet,
+) -> c_int {
+    #[cfg(feature = "encoder")]
+    {
+        unsafe { imp::receive_packet(enc, out) }
+    }
+    #[cfg(not(feature = "encoder"))]
+    {
+        let _ = (enc, out);
+        AV2_ERROR
+    }
+}
+
+/// Releases a packet returned by the encoder.
+///
+/// # Safety
+/// `pkt` must come from a successful call of the encoder and not be unref'd twice.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_packet_unref(pkt: *mut Av2Packet) {
     #[cfg(feature = "encoder")]
