@@ -5,8 +5,9 @@ use crate::block::{
 };
 use crate::symbol_writer::Replay;
 use crate::tile_data::{
-    DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS, Partition,
-    TileContext, allowed_parts, intra_y_mode, max_level, parse_tile,
+    DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS,
+    PARITY_HIDING_THRESHOLD, Partition, TileContext, allowed_parts, intra_y_mode, max_level,
+    parse_tile,
 };
 use crate::{
     Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader, TipFrameMode,
@@ -22,7 +23,10 @@ use std::sync::Arc;
 /// syntax element is present at this place, but [`TileSymbols::encode`] fails if the numbers
 /// of symbols differ.
 #[derive(Clone, Debug, Default)]
-pub struct TileSymbols(Vec<u8>);
+pub struct TileSymbols {
+    values: Vec<u8>,
+    hides_parity: bool,
+}
 
 /// The transform of a luma block without identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,12 +80,17 @@ pub enum WarpDelta {
 }
 
 impl TileSymbols {
+    /// For frames with the same [`FrameHeader::allow_parity_hiding`].
+    pub fn new(hides_parity: bool) -> Self {
+        Self { values: Vec::new(), hides_parity }
+    }
+
     fn push(&mut self, symbol: usize) {
-        self.0.push(symbol as u8);
+        self.values.push(symbol as u8);
     }
 
     fn literal(&mut self, bits: u32, value: u32) {
-        self.0.extend((0..bits).rev().map(|bit| (value >> bit & 1) as u8));
+        self.values.extend((0..bits).rev().map(|bit| (value >> bit & 1) as u8));
     }
 
     /// Needs a block inside the frame with 8x8 to 64x64 samples, and a sequence without separate
@@ -350,8 +359,9 @@ impl TileSymbols {
 
     /// The quantized coefficients of a transform without identities, in the layout of
     /// [`TxSize::coded_dims`]. `transform` is present for a luma block. An intra block needs the DCT
-    /// if only the first coefficient is not zero. Needs a frame without reduced transform sets,
-    /// trellis coded quantization and parity hiding.
+    /// if only the first coefficient is not zero. Needs a frame without reduced transform sets and
+    /// trellis coded quantization. If the frame hides parity, that of the first level has to agree
+    /// with the others.
     pub fn coefs(
         &mut self,
         is_inter: bool,
@@ -382,9 +392,17 @@ impl TileSymbols {
 
         let is_low =
             |pos: usize| TxClass::TwoD.is_low_frequency(pos / w, pos % w, usize::from(chroma));
+        let others = scan[1..=last].iter().map(|&pos| coefs[usize::from(pos)].unsigned_abs());
+        let is_hidden = self.hides_parity
+            && !chroma
+            && others.filter(|&level| level != 0).count() >= PARITY_HIDING_THRESHOLD;
         for (c, &pos) in scan[..=last].iter().enumerate().rev() {
             let pos = usize::from(pos);
             let level = coefs[pos].unsigned_abs() as usize;
+            if c == 0 && is_hidden {
+                self.push((level / 2).min(usize::from(NUM_BASE_LEVELS) + 1));
+                continue;
+            }
             let low = is_low(pos);
             let base = usize::from(if low { LF_NUM_BASE_LEVELS } else { NUM_BASE_LEVELS }) + 1;
             self.push(level.min(base) - usize::from(c == last));
@@ -400,7 +418,11 @@ impl TileSymbols {
                 continue;
             }
             self.push(usize::from(coef < 0));
-            if let Some(high) = level.checked_sub(max_level(is_low(pos), chroma).into()) {
+            if pos == 0 && is_hidden {
+                if let Some(high) = (level / 2).checked_sub(u32::from(NUM_BASE_LEVELS) + 1) {
+                    self.high_range(high, average >> 1);
+                }
+            } else if let Some(high) = level.checked_sub(max_level(is_low(pos), chroma).into()) {
                 self.high_range(high, average);
                 average = (high + average) >> 1;
             }
@@ -465,7 +487,7 @@ impl TileSymbols {
             ccso_blocks: Default::default(),
         };
         let mut parsed = ParsedFrame::new(seq, header);
-        let symbols = Replay::new(&self.0, !header.disable_cdf_update);
+        let symbols = Replay::new(&self.values, !header.disable_cdf_update);
         let (_, symbols): (Cdfs, _) = parse_tile(&cx, tile, symbols, true, &mut parsed)?;
         Ok((symbols.into_data(), parsed))
     }

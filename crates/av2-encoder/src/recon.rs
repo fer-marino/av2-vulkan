@@ -1,6 +1,8 @@
 //! Quantizes the difference between a prediction and the source.
 use crate::transform::{Residual, coefficient_scale, energy};
-use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
+use av2_bitstream::{
+    FrameHeader, LumaTransform, PARITY_HIDING_THRESHOLD, hidden_parity, transform_types,
+};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
@@ -14,6 +16,7 @@ pub struct Quantizers {
     steps: [[u32; 2]; 3],
     /// How many squared errors a bit is worth
     pub lambda: f32,
+    hides_parity: bool,
     /// How much squared errors count in each plane
     weights: [f32; 3],
     max: i32,
@@ -57,7 +60,9 @@ impl Quantizers {
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
         let chroma = step * step / (steps[1][1] as f32 / STEP_SCALE).powi(2);
         let weights = [1.0, chroma, chroma];
-        Self { steps, weights, lambda: lambda * step * step, max: 1 << (7 + bit_depth) }
+        let hides_parity = header.allow_parity_hiding;
+        let lambda = lambda * step * step;
+        Self { steps, weights, lambda, max: 1 << (7 + bit_depth), hides_parity }
     }
 
     /// The distance between levels of the AC coefficients of luma
@@ -297,6 +302,9 @@ impl Quantizers {
         if !has_levels || cost >= 0.0 {
             return (f32::INFINITY, None);
         }
+        if self.hides_parity && plane == 0 {
+            cost += self.hide_parity(coefs, (w, last), &steps, &mut levels);
+        }
         let mut result = Vec::with_capacity(w * h);
         for (levels, coefs) in levels.chunks(stride).zip(coefs.chunks(w)) {
             let signed = |(&level, &coef): (&i32, &f32)| if coef < 0.0 { -level } else { level };
@@ -304,6 +312,61 @@ impl Quantizers {
         }
         let distortion = weight * (energy(coefs) + lost);
         (distortion + cost + self.lambda * EMPTY_BITS, Some(result))
+    }
+
+    /// Makes the parity of the first level agree with that of the others, if it is not coded. Returns
+    /// by how much the cost changes. `levels` have two columns more than the coefficients, and none
+    /// after the diagonal `last`.
+    fn hide_parity(
+        &self,
+        coefs: &[f32],
+        (w, last): (usize, usize),
+        steps: &[f32; 2],
+        levels: &mut [i32],
+    ) -> f32 {
+        let (stride, h) = (w + 2, coefs.len() / w);
+        let (mut count, mut parity) = (0, 0);
+        for &level in levels[1..].iter().filter(|level| **level != 0) {
+            count += 1;
+            parity ^= hidden_parity(level as u32);
+        }
+        if count < PARITY_HIDING_THRESHOLD {
+            return 0.0;
+        }
+        let saved = -PARITY_BITS * self.lambda;
+        if levels[0] & 1 == parity as i32 {
+            return saved;
+        }
+        // The change of one level that costs least
+        let mut best = (f32::INFINITY, 0, 0);
+        for y in 0..h.min(last + 1) {
+            for x in 0..w.min(last + 1 - y) {
+                let at = y * stride + x;
+                let level = levels[at];
+                let scaled = coefs[y * w + x].abs() / steps[usize::from(at > 0)];
+                let other = if level as f32 > scaled { level - 1 } else { level + 1 };
+                let is_possible = at == 0
+                    || other < MOST_PARITY_LEVEL && (other > 0 || count > PARITY_HIDING_THRESHOLD);
+                if !is_possible || (level == 0 && scaled < 0.25 && at > 0) {
+                    continue;
+                }
+                let near = 2 * (levels[at + 1] + levels[at + stride])
+                    + levels[at + stride + 1]
+                    + levels[at + 2]
+                    + levels[at + 2 * stride];
+                let costs = LevelCosts::new(x + y, near);
+                let error = |level: i32| (scaled - level as f32).powi(2);
+                let step = steps[usize::from(at > 0)];
+                let cost = (error(other) - error(level)) * step * step
+                    + self.lambda * (costs.bits(other as f32) - costs.bits(level as f32));
+                if cost < best.0 {
+                    best = (cost, at, other);
+                }
+            }
+        }
+        let (cost, at, level) = best;
+        levels[at] = level;
+        cost + saved
     }
 
     /// Adds the residual to the prediction.
@@ -350,6 +413,11 @@ impl Quantizers {
         levels.iter().enumerate().map(dequantize).collect()
     }
 }
+
+/// About how many bits it saves to hide the parity of a level
+const PARITY_BITS: f32 = 1.0;
+/// Levels from this on do not always change the parity.
+const MOST_PARITY_LEVEL: i32 = 6;
 
 /// The fewest bits of a level other than 0 in [`LEVEL_BITS`]
 const LEAST_LEVEL_BITS: f32 = 2.44;

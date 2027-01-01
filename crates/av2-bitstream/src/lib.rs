@@ -50,7 +50,7 @@ pub use sequence::{
 pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
-pub use tile_data::{Partition, transform_types};
+pub use tile_data::{PARITY_HIDING_THRESHOLD, Partition, hidden_parity, transform_types};
 pub use tile_writer::{LumaTransform, Motion, TileSymbols, WarpChoice, WarpDelta, likely_y_modes};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

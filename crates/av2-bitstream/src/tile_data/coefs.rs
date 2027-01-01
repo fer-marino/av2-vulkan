@@ -29,7 +29,12 @@ pub(crate) fn max_level(low: bool, chroma: bool) -> u8 {
 }
 
 /// PHTHRESH
-const PARITY_HIDING_THRESHOLD: usize = 4;
+pub const PARITY_HIDING_THRESHOLD: usize = 4;
+
+/// What a level adds to the parity that is not coded
+pub fn hidden_parity(level: u32) -> u32 {
+    level.min(MAX_LEVEL.into()) & 1
+}
 /// Longest Golomb prefix that a conforming stream can contain.
 const MAX_GOLOMB_LENGTH: u32 = 20;
 
@@ -732,7 +737,7 @@ impl<S: Symbols> TileParser<'_, S> {
                 tcq_state = TCQ_NEXT_STATE[usize::from(tcq_state)][usize::from(value & 1)];
             }
             if hiding && c > 0 && value != 0 {
-                parity ^= u32::from(value.min(MAX_LEVEL) & 1);
+                parity ^= hidden_parity(value.into());
                 non_zero += 1;
                 hidden = non_zero >= PARITY_HIDING_THRESHOLD;
             }
