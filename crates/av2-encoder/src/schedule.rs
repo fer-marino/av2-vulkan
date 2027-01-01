@@ -120,6 +120,8 @@ impl Group {
         if !self.has_filter() {
             return Ok(());
         }
+        av2_gpu::timers::HINT.set(1000 + self.first);
+        let t = av2_gpu::timers::now();
         let (sequence, device) = (&past.sequence, past.device.as_deref());
         let q_index = self.settings.q_index;
         let header = FrameHeader::simple_key_frame(sequence, q_index)?;
@@ -129,12 +131,14 @@ impl Group {
         let weights =
             importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)?;
         let _ = self.weights.set(Some(weights));
+        av2_gpu::timers::span("weights", t);
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
         for offset in offsets {
             let range = if offset == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
             let clean = denoise::filter(&pictures, offset, range, bit_depth, step, device)?;
             let _ = self.sources[offset].set(Some(Arc::new(clean.into())));
+            av2_gpu::timers::span("clean", t);
         }
         Ok(())
     }
@@ -170,7 +174,9 @@ impl Group {
             level: step.level,
         };
         let coded = past.code(&task, place)?;
+        let t = av2_gpu::timers::now();
         let encoded = past.finish_frame(task.order_hint, task.is_reference, place, coded)?;
+        av2_gpu::timers::span("finish", t);
         let change = past.slots[place.slot]
             .clone()
             .filter(|_| step.is_reference)

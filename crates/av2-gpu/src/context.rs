@@ -69,7 +69,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Timestamps that a submission can write, see [`Context::write_timestamp`].
-const TIMESTAMPS: usize = 16;
+const TIMESTAMPS: usize = 256;
 // The 7900 XT's compute family has 8 queues; using all of them lets the urgent
 // refined-MV submissions run beside more band-submission queues (small motion-wait cut
 // at unchanged fps in interleaved thr benches).
@@ -741,7 +741,7 @@ impl Submission {
 
     /// Waits until everything is complete and makes room for new commands.
     pub fn reset(&mut self) -> Result<()> {
-        self.wait()?;
+        self.last.iter().try_for_each(|&point| self.context.wait(point))?;
         let flags = vk::CommandPoolResetFlags::empty();
         unsafe { self.context.device.reset_command_pool(self.pool, flags)? };
         self.used = 0;
@@ -749,9 +749,44 @@ impl Submission {
         Ok(())
     }
 
+    pub fn print_marks(&self, name: &str, names: &[String]) -> Result<()> {
+        if self.queries == vk::QueryPool::null() || names.is_empty() { return Ok(()); }
+        let mut ticks = vec![0u64; names.len()];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        unsafe { self.context.device.get_query_pool_results(self.queries, 16, &mut ticks, flags)? };
+        let ms = f64::from(self.context.limits.timestamp_period) / 1e6;
+        let parts: Vec<String> = (1..names.len()).filter(|&i| names[i] != "begin").map(|i| format!("{}={:.3}", names[i], (ticks[i] - ticks[i - 1]) as f64 * ms)).collect();
+        eprintln!("P {} {name} {}", crate::timers::HINT.get(), parts.join(" "));
+        Ok(())
+    }
+
+    pub fn print_times(&self, name: &str, count: usize) -> Result<()> {
+        if self.queries == vk::QueryPool::null() || count == 0 { return Ok(()); }
+        let mut ticks = vec![0u64; count + 2];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        unsafe { self.context.device.get_query_pool_results(self.queries, 0, &mut ticks, flags)? };
+        let ms = f64::from(self.context.limits.timestamp_period) / 1e6;
+        let points: Vec<u64> = [ticks[0]].into_iter().chain(ticks[2..].iter().copied()).chain([ticks[1]]).collect();
+        let parts: Vec<String> = points.windows(2).map(|p| format!("{:.2}", (p[1] - p[0]) as f64 * ms)).collect();
+        eprintln!("P {} {name} {}", crate::timers::HINT.get(), parts.join(" "));
+        Ok(())
+    }
+
     /// Waits until everything that was submitted since the last reset is complete.
     pub fn wait(&self) -> Result<()> {
-        self.last.iter().try_for_each(|&point| self.context.wait(point))
+        let t = crate::timers::now();
+        self.last.iter().try_for_each(|&point| self.context.wait(point))?;
+        crate::timers::span("wait", t);
+        if self.queries != vk::QueryPool::null() && self.used > 0 {
+            let mut ticks = vec![0u64; 2 * self.used.min(8)];
+            let flags = vk::QueryResultFlags::TYPE_64;
+            unsafe { self.context.device.get_query_pool_results(self.queries, 0, &mut ticks, flags)? };
+            let ms = f64::from(self.context.limits.timestamp_period) / 1e6;
+            for t in ticks.chunks(2) {
+                eprintln!("G {} {:.3} {:.3}", crate::timers::HINT.get(), t[0] as f64 * ms, t[1] as f64 * ms);
+            }
+        }
+        Ok(())
     }
 
     /// Records and submits commands. They start after all commands of earlier submissions
@@ -783,7 +818,10 @@ impl Submission {
             unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
         }
         barrier(device, commands, self.all_writes, self.any_access);
+        let q = 2 * self.used as u32;
+        if q < 16 { self.context.write_timestamp(commands, q); }
         record(commands);
+        if q < 16 { self.context.write_timestamp(commands, q + 1); }
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
 

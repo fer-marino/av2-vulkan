@@ -21,6 +21,7 @@ mod program;
 mod stored;
 mod team;
 mod trace;
+pub mod timers;
 mod transform;
 mod trial;
 

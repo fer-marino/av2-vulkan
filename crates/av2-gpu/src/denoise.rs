@@ -105,12 +105,19 @@ impl DenoisePass {
             results.device,
         ]);
 
+        let names = std::cell::RefCell::new(Vec::<String>::new());
         self.submission.reset()?;
         self.submission.submit(0, loaded.after.iter().copied(), |commands: Commands| {
+            let mark = |name: &str| {
+                context.write_timestamp(commands, 16 + names.borrow().len() as u32);
+                names.borrow_mut().push(name.into());
+            };
+            mark("begin");
             loaded.record(&context, commands);
             layouts.to_device(&context, commands);
             vectors.to_device(&context, commands);
             counts.to_device(&context, commands);
+            mark("load");
             // A step for all planes. An invocation does `size` samples.
             let run = |step: usize, other: usize, size: (usize, usize)| {
                 program.bind(commands, step);
@@ -123,6 +130,7 @@ impl DenoisePass {
                     program.dispatch(commands, groups);
                 }
                 barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                mark(&format!("d{step}"));
             };
             for other in 0..input.others.len() {
                 run(0, other, (4, 4));
@@ -136,6 +144,7 @@ impl DenoisePass {
             results.to_host(&context, commands);
         })?;
         self.submission.wait()?;
+        self.submission.print_marks("denoise", &names.borrow())?;
 
         let mut values = results.host.slice(count)?;
         Ok(input.source.each_ref().map(|source| {

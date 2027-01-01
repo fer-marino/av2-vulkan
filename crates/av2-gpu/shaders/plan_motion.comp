@@ -109,7 +109,9 @@ bool choose(int count, ivec2 predicted) {
 // samples, and the others transformed differences.
 const int STEPS = 6, COARSE_STEPS = 2;
 const int DISTANCES[STEPS] = {16, 8, 8, 4, 2, 1};
-const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
+layout(constant_id = 2) const int ROUNDS_A = 3;
+layout(constant_id = 3) const int ROUNDS_B = 6;
+#define ROUNDS_OF(s) ((s) == 0 ? ROUNDS_A : (s) == 1 ? ROUNDS_B : 1)
 
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. There is one place in the shader that
@@ -157,7 +159,7 @@ void find(uint reference, ivec2 near[3], int step) {
         if (is_start) best_cost = 1e30;
         bool is_better = choose(count, near[0]);
         round = is_start ? 0 : round + 1;
-        if (!is_start && (!is_better || round == ROUNDS[step])) {
+        if (!is_start && (!is_better || round == ROUNDS_OF(step))) {
             step++;
             round = 0;
             // Pairs begin with larger distances.
