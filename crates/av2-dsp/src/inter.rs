@@ -9,6 +9,8 @@ pub const POSITION_BITS: u32 = 10;
 const REF_SCALE_SHIFT: u32 = 14;
 /// InterRound0
 const ROUND0: u32 = 3;
+/// The value of interp_filter for the bilinear filter
+const BILINEAR: u8 = 3;
 /// The sum of the taps of a filter is a power of two.
 const FILTER_BITS: u32 = 7;
 const WARP_BITS: u32 = 16;
@@ -85,8 +87,15 @@ impl Bounds {
         if x >= self.left && x + buffer.len() as i32 - 1 <= self.right {
             return &row[x as usize..][..buffer.len()];
         }
-        for (x, value) in (x..).zip(buffer.iter_mut()) {
-            *value = row[x.clamp(self.left, self.right) as usize];
+        // The samples inside, and those at the ends for the others
+        let count = buffer.len() as i32;
+        let start = (self.left - x).clamp(0, count);
+        let end = (self.right + 1 - x).clamp(start, count);
+        let (from, to) = (start as usize, end as usize);
+        buffer[..from].fill(row[self.left as usize]);
+        buffer[to..].fill(row[self.right as usize]);
+        if from < to {
+            buffer[from..to].copy_from_slice(&row[(x + start) as usize..(x + end) as usize]);
         }
         buffer
     }
@@ -216,6 +225,9 @@ pub fn translate(
     let &Position { x, y, step_x, step_y } = position;
     let one = 1 << POSITION_BITS;
     let filters = &SUBPEL_FILTERS[filter_index(filter, w)];
+    if (step_x, step_y) == (one, one) && filter == BILINEAR {
+        return bilinear(plane, bounds, (x, y), (w, h), precision);
+    }
     if (step_x, step_y) == (one, one) {
         let (left, top) = ((x >> POSITION_BITS) - 3, (y >> POSITION_BITS) - 3);
         let across = filters[(x >> 6 & 15) as usize].map(i32::from);
@@ -269,6 +281,43 @@ pub fn translate(
             let sum = (0..8).map(|t| i32::from(taps[t]) * intermediate[i + t * w]).sum();
             round2(sum, precision.round())
         }));
+    }
+    predicted
+}
+
+/// [`translate`] with the bilinear filter and without a change of size
+fn bilinear(
+    plane: &Plane,
+    bounds: &Bounds,
+    (x, y): (i32, i32),
+    (w, h): (usize, usize),
+    precision: Precision,
+) -> Vec<i32> {
+    let taps = |p: i32| {
+        [3, 4].map(|t| i32::from(SUBPEL_FILTERS[BILINEAR as usize][(p >> 6 & 15) as usize][t]))
+    };
+    let ([a, b], [c, d]) = (taps(x), taps(y));
+    let (left, top) = (x >> POSITION_BITS, y >> POSITION_BITS);
+    let mut buffer = [0; 256 + 1];
+    let mut before = [0; 256];
+    let mut across = |y: i32, out: &mut [i32]| {
+        let samples = bounds.row(plane, left, y, &mut buffer[..w + 1]);
+        for (out, pair) in out.iter_mut().zip(samples.windows(2)) {
+            *out = round2(a * i32::from(pair[0]) + b * i32::from(pair[1]), ROUND0);
+        }
+    };
+    let before = &mut before[..w];
+    across(top, before);
+    let round = precision.round();
+    let mut predicted = vec![0; w * h];
+    for (y, out) in (top + 1..).zip(predicted.chunks_exact_mut(w)) {
+        // Both rows that this one needs: the last one, and the next, which takes its place.
+        across(y, out);
+        for (out, before) in out.iter_mut().zip(before.iter_mut()) {
+            let next = *out;
+            *out = round2(c * *before + d * next, round);
+            *before = next;
+        }
     }
     predicted
 }
@@ -458,39 +507,39 @@ pub fn optical_flow(
     };
     let d = [0, 1].map(|i| magnitudes[i] * distances[i].signum());
     let max = (1 << bit_depth) - 1;
-    let round = |v: i32| round2_signed(v.into(), bit_depth - 8) as i32;
-    let clipped = |list: usize, i: usize| predictions[list][i].clamp(0, max);
+    let round = |v: i32| round_signed(v, bit_depth - 8);
     let count = w * h;
-    let blend: Vec<i32> =
-        (0..count).map(|i| round(d[0] * clipped(0, i) - d[1] * clipped(1, i))).collect();
-    let difference: Vec<i32> = (0..count).map(|i| round(clipped(0, i) - clipped(1, i))).collect();
-
-    // The compute gradient process: the derivative along one side of a 16x16 unit.
-    let gradient = |at: usize, end: usize, value: &dyn Fn(usize) -> i32| {
-        let start = at & !15;
-        let last = (start + 16).min(end) - 1;
-        let before = |k: usize| value(at.saturating_sub(k).max(start));
-        let after = |k: usize| value((at + k).min(last));
-        let v = 42 * (after(1) - before(1)) - 5 * (after(2) - before(2));
-        let v = if at == start || at == last { v * 2 } else { v };
-        round2_signed(v.into(), 7) as i32
-    };
+    let mut values = vec![0; 4 * count];
+    let (blend, others) = values.split_at_mut(count);
+    let (difference, gradients) = others.split_at_mut(count);
+    let (across, down) = gradients.split_at_mut(count);
+    let [first, second] = predictions.map(|samples| &samples[..count]);
+    for i in 0..count {
+        let (a, b) = (first[i].clamp(0, max), second[i].clamp(0, max));
+        blend[i] = round(d[0] * a - d[1] * b);
+        difference[i] = round(a - b);
+    }
+    for (row, out) in blend.chunks_exact(w).zip(across.chunks_exact_mut(w)) {
+        for (row, out) in row.chunks(FLOW_UNIT).zip(out.chunks_mut(FLOW_UNIT)) {
+            gradients_across(row, out);
+        }
+    }
+    gradients_down(blend, w, down);
     let mut flow = Vec::with_capacity(parts);
     for top in (0..h).step_by(n) {
         for left in (0..w).step_by(n) {
-            let mut sums = FlowSums { uu: 0, vv: 0, uv: 0, uw: 0, vw: 0 };
-            for i in top..top + n {
-                for j in left..left + n {
-                    let u = gradient(j, w, &|j| blend[i * w + j]);
-                    let v = gradient(i, h, &|i| blend[i * w + j]);
-                    let difference = difference[i * w + j];
-                    sums.uu += u * u;
-                    sums.vv += v * v;
-                    sums.uv += u * v;
-                    sums.uw += u * difference;
-                    sums.vw += v * difference;
+            let rows = (top..top + n).map(|y| y * w + left);
+            let planes = [&*across, &*down, &*difference];
+            let mut sums = match n {
+                4 => FlowSums::of::<4>(rows, planes),
+                8 => FlowSums::of::<8>(rows, planes),
+                _ => {
+                    let columns = (left..left + n).step_by(4);
+                    let starts =
+                        (top..top + n).flat_map(|y| columns.clone().map(move |x| y * w + x));
+                    FlowSums::of::<4>(starts, planes)
                 }
-            }
+            };
             sums.uu += (n * n) as i32;
             sums.vv += (n * n) as i32;
             let [x, y] = sums.solve();
@@ -499,6 +548,56 @@ pub fn optical_flow(
         }
     }
     flow
+}
+
+/// Gradients do not look outside of squares of this size.
+const FLOW_UNIT: usize = 16;
+
+/// [`round2_signed`] for small numbers
+#[inline(always)]
+fn round_signed(v: i32, shift: u32) -> i32 {
+    let sign = v >> 31;
+    ((((v ^ sign) - sign) + (1 << shift >> 1)) >> shift ^ sign) - sign
+}
+
+/// The compute gradient process for one sample, from those one and two before and after it
+#[inline(always)]
+fn gradient([before_2, before, after, after_2]: [i32; 4], is_edge: bool) -> i32 {
+    let v = 42 * (after - before) - 5 * (after_2 - before_2);
+    round_signed(if is_edge { v * 2 } else { v }, 7)
+}
+
+/// The derivative along a row of at most [`FLOW_UNIT`] samples
+fn gradients_across(row: &[i32], out: &mut [i32]) {
+    let last = row.len() - 1;
+    // The samples at the ends continue.
+    let mut padded = [row[last]; FLOW_UNIT + 4];
+    padded[..2].fill(row[0]);
+    padded[2..][..row.len()].copy_from_slice(row);
+    for (x, out) in out.iter_mut().enumerate() {
+        let near = [padded[x], padded[x + 1], padded[x + 3], padded[x + 4]];
+        *out = gradient(near, false);
+    }
+    for x in [0, last] {
+        let near = [padded[x], padded[x + 1], padded[x + 3], padded[x + 4]];
+        out[x] = gradient(near, true);
+    }
+}
+
+/// The derivative along the columns of a block with rows of `w` samples
+fn gradients_down(blend: &[i32], w: usize, out: &mut [i32]) {
+    let h = blend.len() / w;
+    for (y, out) in out.chunks_exact_mut(w).enumerate() {
+        let start = y / FLOW_UNIT * FLOW_UNIT;
+        let last = (start + FLOW_UNIT).min(h) - 1;
+        let row = |y: usize| &blend[y.clamp(start, last) * w..][..w];
+        let [a, b] = [2, 1].map(|k| row(y.saturating_sub(k)));
+        let [c, d] = [1, 2].map(|k| row(y + k));
+        let is_edge = y == start || y == last;
+        for x in 0..w {
+            out[x] = gradient([a[x], b[x], c[x], d[x]], is_edge);
+        }
+    }
 }
 
 /// The coefficients of a system of two linear equations.
@@ -519,6 +618,27 @@ fn msb(v: i64) -> i32 {
 }
 
 impl FlowSums {
+    /// The sums over groups of `N` samples from the indices `starts` on. The planes are the
+    /// gradients across and down and the difference of both predictions.
+    #[inline]
+    fn of<const N: usize>(starts: impl Iterator<Item = usize>, planes: [&[i32]; 3]) -> Self {
+        let mut sums = [[0; N]; 5];
+        for start in starts {
+            let [u, v, w] = planes.map(|plane| -> &[i32; N] {
+                plane[start..start + N].try_into().expect("N samples")
+            });
+            for i in 0..N {
+                sums[0][i] += u[i] * u[i];
+                sums[1][i] += v[i] * v[i];
+                sums[2][i] += u[i] * v[i];
+                sums[3][i] += u[i] * w[i];
+                sums[4][i] += v[i] * w[i];
+            }
+        }
+        let [uu, vv, uv, uw, vw] = sums.map(|sums| sums.iter().sum());
+        Self { uu, vv, uv, uw, vw }
+    }
+
     /// The second part of section 7.13.3.12: the displacement in both directions.
     fn solve(&self) -> [i32; 2] {
         let bits = |v: i32| 1 + msb(v.into());
@@ -859,6 +979,65 @@ mod tests {
         plane
     }
 
+    /// The process as in the specification, sample by sample
+    #[test]
+    fn optical_flow_matches_the_specification() {
+        let mut rng = Rng(7);
+        for i in 0..400usize {
+            let (w, h, n) =
+                [(8, 8, 8), (8, 8, 4), (4, 8, 4), (16, 8, 8), (32, 24, 8), (16, 16, 16)][i % 6];
+            let bit_depth = if i % 4 < 2 { 8 } else { 10 };
+            let distances: [i32; 2] = [[1, -1], [2, -1], [-1, 3], [1, 2]][i % 4];
+            // Noise, which is small in half of the cases, next to a slope
+            let mask = if i % 2 == 0 { 15 } else { (1 << bit_depth) - 1 };
+            let mut samples = || -> Vec<i32> {
+                let noise = |i: usize| (i % w * 5 + i / w * 3) as i32 - 9;
+                (0..w * h).map(|i| noise(i) + (rng.next_u32() >> 9 & mask) as i32).collect()
+            };
+            let (a, b) = (samples(), samples());
+            let magnitudes = match distances[0].abs().cmp(&i32::abs(distances[1])) {
+                std::cmp::Ordering::Equal => [1, 1],
+                std::cmp::Ordering::Greater => [2, 1],
+                std::cmp::Ordering::Less => [1, 2],
+            };
+            let d = [0, 1].map(|i| magnitudes[i] * i32::signum(distances[i]));
+            let max = (1 << bit_depth) - 1;
+            let round = |v: i32| round2_signed(v.into(), bit_depth - 8) as i32;
+            let at = |plane: &[i32], i: usize| plane[i].clamp(0, max);
+            let blend = |i: usize| round(d[0] * at(&a, i) - d[1] * at(&b, i));
+            let gradient = |at: usize, end: usize, value: &dyn Fn(usize) -> i32| {
+                let start = at & !15;
+                let last = (start + 16).min(end) - 1;
+                let before = |k: usize| value(at.saturating_sub(k).max(start));
+                let after = |k: usize| value((at + k).min(last));
+                let v = 42 * (after(1) - before(1)) - 5 * (after(2) - before(2));
+                let v = if at == start || at == last { v * 2 } else { v };
+                round2_signed(v.into(), 7) as i32
+            };
+            let mut expected = Vec::new();
+            for part in 0..w * h / (n * n) {
+                let (left, top) = (part % (w / n) * n, part / (w / n) * n);
+                let first = (n * n) as i32;
+                let mut sums = FlowSums { uu: first, vv: first, uv: 0, uw: 0, vw: 0 };
+                for y in top..top + n {
+                    for x in left..left + n {
+                        let u = gradient(x, w, &|x| blend(y * w + x));
+                        let v = gradient(y, h, &|y| blend(y * w + x));
+                        let difference = round(at(&a, y * w + x) - at(&b, y * w + x));
+                        sums.uu += u * u;
+                        sums.vv += v * v;
+                        sums.uv += u * v;
+                        sums.uw += u * difference;
+                        sums.vw += v * difference;
+                    }
+                }
+                let [x, y] = sums.solve();
+                expected.push(d.map(|d| [y, x].map(|v| (-v * d).clamp(-16, 16))));
+            }
+            assert_eq!(optical_flow([&a, &b], (w, h), n, distances, bit_depth), expected);
+        }
+    }
+
     #[test]
     fn translations_match_the_sums_of_the_specification() {
         let plane = plane();
@@ -876,8 +1055,8 @@ mod tests {
             if i % 7 < 2 {
                 y &= !1023;
             }
-            let filter = (i % 3) as u8;
-            let precision = [Precision::Single, Precision::Compound][i as usize / 3 % 2];
+            let filter = (i % 4) as u8;
+            let precision = [Precision::Single, Precision::Compound][i as usize / 4 % 2];
             let position =
                 Position { x, y, step_x: 1 << POSITION_BITS, step_y: 1 << POSITION_BITS };
             let found = translate(&plane, &bounds, &position, size, filter, precision);
