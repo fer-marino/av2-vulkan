@@ -1,5 +1,5 @@
 # vsc.py <step> [workers]: compares av2enc with avmenc on four film crops, scored by FFVship.
-# Steps: src, avm, ours, score, table. Every step skips what is done. All files stay below W.
+# Steps: src, avm, ours, score, table, curves. Every step skips what is done. All files stay below W.
 # VSC_SET=film4k takes five other clips: regions of 1280x720 at full 4K detail, and src also writes the whole
 # 4K pictures to W/full. The clips are CC BY-NC-ND (dragons: CC BY 3.0), so do not publish what this makes.
 import sys, os, json, glob, hashlib, subprocess, urllib.request
@@ -93,11 +93,31 @@ def table():
         d = json.load(open(f)); r = lambda v: [round(float(x), 3) for x in np.atleast_1d(v)]
         m = {k: np.array(d[k], float).reshape(len(d[k]), -1) for k in ('SSIMULACRA2', 'Butteraugli', 'CVVDP')}
         print(os.path.basename(f)[:-5], d['bytes'], *r(d['psnr']), '|', *r(m['SSIMULACRA2'].mean(0)), *r(m['SSIMULACRA2'][::4].mean(0)), '|', *r(m['Butteraugli'].mean(0)), '/', *r(m['Butteraugli'][::4].mean(0)), '|', *r(m['CVVDP'][-1]), len(m['CVVDP']))
+def curves():
+    # How much more data av2enc needs than AVM for the same score, over the scores that both reach (BD-rate).
+    from scipy.interpolate import PchipInterpolator as P
+    M = ('PSNR luma', 'SSIMULACRA2', 'Butteraugli', 'CVVDP'); D = {}
+    for f in glob.glob(p('score', '*.json')):
+        c, k, q = os.path.basename(f)[:-5].split('_'); d = json.load(open(f)); m = lambda x: np.array(d[x], float).reshape(len(d[x]), -1)
+        if k == 'avm9' or int(q) in OQ: D.setdefault((c, k), []).append((d['bytes'], [d['psnr'][0], m('SSIMULACRA2').mean(), -m('Butteraugli').mean(0)[1], m('CVVDP')[-1][0]]))
+    def curve(c, k, j):
+        x = sorted(D[c, k]); return np.array([t[1][j] for t in x]), np.log([t[0] for t in x])
+    for k in ('normal', 'fast'):
+        print(f'{k}: % more data than AVM'.ljust(34), *[f'{m:>12}' for m in M]); A = []
+        for c in CL:
+            if (c, k) not in D or (c, 'avm9') not in D: continue
+            r = []
+            for j in range(4):
+                (v, a), (w_, b) = curve(c, k, j), curve(c, 'avm9', j); lo, hi = max(v[0], w_[0]), min(v[-1], w_[-1])
+                if (np.diff(v) <= 0).any() or (np.diff(w_) <= 0).any() or hi <= lo: r.append(np.nan); continue
+                g = np.linspace(lo, hi, 400); r.append((np.exp(np.mean(P(v, a)(g) - P(w_, b)(g))) - 1) * 100)
+            A.append(r); print(f'  {c} ({len(D[c, k])} and {len(D[c, "avm9"])} levels)'.ljust(34), *[f'{x:+12.1f}' for x in r])
+        if A: print('  mean'.ljust(34), *[f'{x:+12.1f}' for x in np.mean(A, 0)])
 if __name__ == '__main__':
     s = sys.argv[1]; k = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     if s == 'src': jobs, f = list(CL), source
     if s == 'avm': jobs, f = [(q, c) for q in (160, 125, 195, 90) for c in CL], avm
     if s == 'ours': jobs, f = [(q, c, v) for v in ('normal', 'fast') for c in CL for q in OQ], ours; k = 1
     if s == 'score': jobs, f = sorted(glob.glob(p('out', '*.ivf')) + glob.glob(p('out', '*.obu'))), score; k = 1
-    if s == 'table': table(); sys.exit()
+    if s in ('table', 'curves'): globals()[s](); sys.exit()
     with ThreadPoolExecutor(k) as e: list(e.map(f, jobs))
