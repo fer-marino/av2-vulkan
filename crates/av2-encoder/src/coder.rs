@@ -88,7 +88,7 @@ impl<'a> Coder<'a> {
     fn levels(&mut self, is_inter: bool, size: TxSize, levels: &Option<Levels>) {
         match levels {
             Some(levels) => {
-                if levels.luma.is_some() && std::env::var_os("K_ST").is_some() {
+                if levels.luma.is_some() && crate::recon::knobs().prints {
                     crate::trellis::print(size, &levels.values, self.symbols.tcq());
                 }
                 self.symbols.coefs(is_inter, levels.luma, size, &levels.values)

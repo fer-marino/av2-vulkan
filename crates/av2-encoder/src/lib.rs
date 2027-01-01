@@ -569,7 +569,13 @@ impl Past {
         let source = task.source;
         let is_key = task.order_hint == 0;
         let mut header = self.header(task, place)?;
-        header.allow_tcq = recon::knobs().frames > u32::from(!is_key);
+        header.allow_tcq = match recon::knobs().frames {
+            0 => false,
+            1 => is_key,
+            2 => true,
+            // The key frame and the most important others
+            most => is_key || task.level + 3 <= most as usize,
+        };
         // The parser prepares for the filter. The strengths do not change the symbols.
         header.cdef = Some(CdefParams {
             damping: 3,
@@ -579,7 +585,7 @@ impl Past {
         let header = Arc::new(header);
         let base = header.quant.base_q_idx;
         let mut quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
-        if recon::knobs().exact {
+        if recon::knobs().exact > 0 {
             let cdfs = header.initial_cdfs(&seq, self.decoder.refs())?;
             quant.set_bits(LevelBits::new(&cdfs));
         }

@@ -209,8 +209,7 @@ impl Quantizers {
                 consider(&coefs, lost + more, Some(*secondary), Some(count));
             }
         }
-        let (old_cost, Some(levels)) = &mut best else { return best };
-        let old_cost = *old_cost;
+        let (_, Some(levels)) = &mut best else { return best };
         if self.tcq {
             let (coefs, more) = best_coefs;
             let is_simple = levels.tx_type == DCT && levels.secondary.is_none();
@@ -219,29 +218,6 @@ impl Quantizers {
             });
             let Some((cost, values)) = found else { return (empty, None) };
             let cost = cost + energy(&coefs) + more + self.lambda * EMPTY_BITS;
-            if std::env::var_os("K_DB").is_some() {
-                let d = |v: &[i32], tcq: bool| {
-                    let st = self.orthonormal_steps(0, size);
-                    let h = if tcq { trellis::halves(size, v) } else { vec![false; v.len()] };
-                    v.iter()
-                        .enumerate()
-                        .map(|(i, l)| {
-                            let m = l.abs() as f32 - if h[i] && *l != 0 { 0.5 } else { 0.0 };
-                            (m * st[usize::from(i > 0)] - coefs[i].abs()).powi(2)
-                        })
-                        .sum::<f32>()
-                };
-                println!(
-                    "DB {} {} {} {} {} {} {}",
-                    size.dims().0 * size.dims().1,
-                    self.lambda,
-                    old_cost,
-                    cost,
-                    d(&levels.values, false),
-                    d(&values, true),
-                    more
-                );
-            }
             if cost >= empty {
                 return (empty, None);
             }
@@ -308,7 +284,7 @@ impl Quantizers {
             }
         }
         let Some(last) = last else { return (f32::INFINITY, None) };
-        let exact = self.bits.as_ref().filter(|_| plane == 0);
+        let exact = self.bits.as_ref().filter(|_| plane == 0 && knobs().exact == 1);
         let size_index = LevelBits::size_index(size);
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
@@ -473,8 +449,10 @@ impl Quantizers {
 pub struct Knobs {
     /// K_TF: 0 never, 1 in key frames only, 2 everywhere
     pub frames: u32,
-    /// K_EX=1: bits from the probabilities of the frame
-    pub exact: bool,
+    /// K_EX: 0 never uses the probabilities of the frame, 1 always, 2 in the trellis only
+    pub exact: u32,
+    /// K_ST: prints the levels
+    pub prints: bool,
     /// K_TL: how much lambda counts in the trellis
     pub scale: f32,
     /// K_TB: a file with the bits
@@ -498,8 +476,9 @@ pub fn knobs() -> &'static Knobs {
         }
         let frames = std::env::var("K_TF").map_or(2, |v| v.parse().unwrap());
         let scale = std::env::var("K_TL").map_or(1.0, |v| v.parse().unwrap());
-        let exact = std::env::var("K_EX").map_or(1.0, |v| v.parse::<f32>().unwrap()) > 0.0;
-        Knobs { frames, table, scale, exact }
+        let exact = std::env::var("K_EX").map_or(1, |v| v.parse().unwrap());
+        let prints = std::env::var_os("K_ST").is_some();
+        Knobs { frames, table, scale, exact, prints }
     })
 }
 
