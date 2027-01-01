@@ -114,6 +114,26 @@ static inline AVBufferRef *av_buffer_create(uint8_t *data, size_t size,
 }
 #endif
 EOF
+cat > "$tmp/ff/libavutil/fifo.h" <<'EOF'
+#include <stddef.h>
+#define AV_FIFO_FLAG_AUTO_GROW 1
+typedef struct AVFifo AVFifo;
+static inline AVFifo *av_fifo_alloc2(size_t count, size_t size, unsigned flags) {
+    (void)count; (void)size; (void)flags;
+    return NULL;
+}
+static inline int av_fifo_write(AVFifo *f, const void *buf, size_t n) { (void)f; (void)buf; (void)n; return 0; }
+static inline int av_fifo_read(AVFifo *f, void *buf, size_t n) { (void)f; (void)buf; (void)n; return 0; }
+static inline void av_fifo_reset2(AVFifo *f) { (void)f; }
+static inline void av_fifo_freep2(AVFifo **f) { (void)f; }
+EOF
+cat > "$tmp/ff/libavutil/frame.h" <<'EOF'
+/* AVFrame is in the stub of avcodec.h. */
+EOF
+cat > "$tmp/ff/libavutil/macros.h" <<'EOF'
+#define FFMIN(a, b) ((a) > (b) ? (b) : (a))
+#define FFMAX(a, b) ((a) > (b) ? (a) : (b))
+EOF
 cat > "$tmp/ff/libavutil/mem.h" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -138,7 +158,7 @@ cat > "$tmp/ff/libavutil/opt.h" <<'EOF'
 #define AV_OPT_FLAG_VIDEO_PARAM 1
 #define AV_OPT_FLAG_DECODING_PARAM 2
 #define AV_OPT_FLAG_ENCODING_PARAM 4
-enum AVOptionType { AV_OPT_TYPE_INT, AV_OPT_TYPE_STRING, AV_OPT_TYPE_INT64 };
+enum AVOptionType { AV_OPT_TYPE_INT, AV_OPT_TYPE_STRING, AV_OPT_TYPE_INT64, AV_OPT_TYPE_BOOL };
 typedef struct AVOption {
     const char *name; const char *help; int offset; enum AVOptionType type;
     union { int64_t i64; const char *str; } default_val;
@@ -156,6 +176,7 @@ enum AVPixelFormat {
     AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV422P12LE,
     AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV444P12LE,
 };
+#define AV_PIX_FMT_YUV420P10 AV_PIX_FMT_YUV420P10LE
 enum AVColorPrimaries { AVCOL_PRI_UNSPECIFIED = 2 };
 enum AVColorTransferCharacteristic { AVCOL_TRC_UNSPECIFIED = 2 };
 enum AVColorSpace { AVCOL_SPC_UNSPECIFIED = 2 };
@@ -167,6 +188,7 @@ cat > "$tmp/ff/avcodec.h" <<'EOF'
 #include "libavutil/buffer.h"
 #define AVMEDIA_TYPE_VIDEO 0
 #define AV_CODEC_ID_AV2 999
+#define AV_CODEC_CAP_DR1 2
 #define AV_CODEC_CAP_DELAY 1
 #define AV_FRAME_FLAG_KEY (1 << 1)
 #define AV_PKT_FLAG_KEY 1
@@ -184,7 +206,7 @@ typedef struct AVFrame {
 typedef struct AVPacket { uint8_t *data; int size; int64_t pts; int64_t dts; int flags; } AVPacket;
 typedef struct AVCodecContext {
     void *priv_data; enum AVPixelFormat pix_fmt; int width, height, coded_width, coded_height;
-    int gop_size;
+    int gop_size, has_b_frames;
     AVRational sample_aspect_ratio;
 } AVCodecContext;
 typedef struct AVCodec {
@@ -194,17 +216,21 @@ typedef struct AVCodec {
 static inline AVPacket *av_packet_alloc(void) { return NULL; }
 static inline void av_packet_free(AVPacket **pkt) { (void)pkt; }
 static inline void av_frame_unref(AVFrame *f) { (void)f; }
+static inline AVFrame *av_frame_alloc(void) { return NULL; }
+static inline void av_frame_free(AVFrame **f) { (void)f; }
 EOF
 cat > "$tmp/ff/codec_internal.h" <<'EOF'
 #define CODEC_LONG_NAME(x) .p.long_name = (x)
 #define FF_CODEC_RECEIVE_FRAME_CB(fn) .cb.receive_frame = (fn)
-#define FF_CODEC_ENCODE_CB(fn) .cb.encode = (fn)
+#define FF_CODEC_RECEIVE_PACKET_CB(fn) .cb.receive_packet = (fn)
+#define FF_CODEC_CAP_INIT_CLEANUP 1
+typedef struct FFCodecDefault { const char *key; const char *value; } FFCodecDefault;
 typedef struct FFCodec {
-    AVCodec p; int priv_data_size;
+    AVCodec p; int priv_data_size; int caps_internal; const FFCodecDefault *defaults;
     int (*init)(AVCodecContext *); int (*close)(AVCodecContext *); void (*flush)(AVCodecContext *);
     union {
         int (*receive_frame)(AVCodecContext *, AVFrame *);
-        int (*encode)(AVCodecContext *, AVPacket *, const AVFrame *, int *);
+        int (*receive_packet)(AVCodecContext *, AVPacket *);
     } cb;
 } FFCodec;
 EOF
@@ -213,6 +239,7 @@ static inline int ff_decode_frame_props(AVCodecContext *ctx, AVFrame *f) { (void
 static inline int ff_decode_get_packet(AVCodecContext *ctx, AVPacket *p) { (void)ctx; (void)p; return 0; }
 EOF
 cat > "$tmp/ff/encode.h" <<'EOF'
+static inline int ff_encode_get_frame(AVCodecContext *ctx, AVFrame *f) { (void)ctx; (void)f; return 0; }
 static inline int ff_get_encode_buffer(AVCodecContext *ctx, AVPacket *pkt, int64_t size, int flags) {
     (void)ctx; (void)pkt; (void)size; (void)flags;
     return 0;
