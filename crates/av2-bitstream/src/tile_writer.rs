@@ -381,10 +381,10 @@ impl TileSymbols {
             symbols.for_each(|v| self.push(v.into()));
         }
         if let Some((kind, set, count)) = transform.and_then(|transform| transform.secondary)
-            && (1..count).contains(&last)
+            && (if is_inter { 3 } else { 1 }..count).contains(&last)
         {
             self.push(kind.into());
-            if kind > 0 {
+            if kind > 0 && !is_inter {
                 self.push(set.into());
             }
         }

@@ -371,6 +371,7 @@ impl Encoder {
         sequence.enable_intra_edge_filter = true;
         sequence.enable_ibp = true;
         sequence.enable_intra_ist = true;
+        sequence.enable_inter_ist = true;
         sequence.enable_cfl_intra = true;
         sequence.enable_mhccp = true;
         sequence.enable_tcq = true;

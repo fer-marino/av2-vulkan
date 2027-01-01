@@ -56,6 +56,14 @@ pub struct Levels {
     coefs: Vec<f32>,
 }
 
+/// Whether a block has enough levels to say that it has more than the DCT
+fn has_enough(size: TxSize, levels: &[i32], is_intra: bool, secondary: Option<Secondary>) -> bool {
+    let w = size.coded_dims().0;
+    let is_late = |at: usize| if is_intra { at > 0 } else { at > 1 && at != w };
+    (!is_intra && secondary.is_none())
+        || levels.iter().enumerate().any(|(at, &level)| level != 0 && is_late(at))
+}
+
 impl Quantizers {
     pub fn new(header: &FrameHeader, q_index: i32, lambda: f32) -> Self {
         let quant = &header.quant;
@@ -158,7 +166,6 @@ impl Quantizers {
         if empty < 6.0 * self.lambda {
             return best;
         }
-        let steps = self.orthonormal_steps(0, size);
         let mut residual = Residual::new(size, residual);
         let lost = residual.lost;
         for (tx_type, symbols) in transform_types(size, intra) {
@@ -175,9 +182,8 @@ impl Quantizers {
                     let (cost, levels) = self.levels(0, size, coefs, lost, best.0 - bits);
                     let cost = cost + bits;
                     let Some(values) = levels.filter(|_| cost < best.0) else { return };
-                    // Intra blocks with only the first coefficient always have the DCT.
                     let is_simple = tx_type == DCT && secondary.is_none();
-                    if is_simple || intra.is_none() || values[1..].iter().any(|&v| v != 0) {
+                    if is_simple || has_enough(size, &values, intra.is_some(), secondary) {
                         let secondary_symbols = has.map(|count| match secondary {
                             Some(secondary) => (secondary.kind, secondary.set, count),
                             None => (0, 0, count),
@@ -191,31 +197,29 @@ impl Quantizers {
             let adst = tx_type == ADST;
             let mode = intra.filter(|(mode, _)| *mode != mode::PAETH && (tx_type == DCT || adst));
             let Some((mode, delta)) = mode else {
-                consider(&coefs, lost, None, None);
+                let (w, h) = size.dims();
+                let has_secondary = intra.is_none() && tx_type == DCT && w >= 16 && h >= 16;
+                let count = has_secondary.then(|| secondary::count(size, false));
+                consider(&coefs, lost, None, count);
+                if has_secondary {
+                    let secondary =
+                        self.best_secondary(size, (1..=3).map(Secondary::inter), &coefs);
+                    let (coefs, more) = secondary::forward(size, &secondary, &coefs);
+                    consider(&coefs, lost + more, Some(secondary), count);
+                }
                 continue;
             };
             let count = secondary::count(size, adst);
             consider(&coefs, lost, None, Some(count));
             let mode = mode::angle(mode, delta)
                 .map_or(mode, |angle| mode::wide_angle(mode, size.dims(), angle).0);
-            // The one that seems to keep most with few coefficients. Sets are ordered by how
-            // likely they are for the mode.
-            let mut found = Vec::new();
-            for set in 0..if adst { 4 } else { 2 } {
-                for kind in 1..=3 {
-                    let secondary = Secondary { kind, set, adst, mode };
-                    let coefs = secondary::coefficients(size, &secondary, &coefs);
-                    let value = |v: &f32| (v * v - 5.0 * self.lambda).max(0.0);
-                    let gain: f32 =
-                        coefs.iter().filter(|v| v.abs() > 0.6 * steps[1]).map(value).sum();
-                    found.push((gain, secondary));
-                }
-            }
-            let best = found.iter().max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, secondary)) = best {
-                let (coefs, more) = secondary::forward(size, secondary, &coefs);
-                consider(&coefs, lost + more, Some(*secondary), Some(count));
-            }
+            // Sets are ordered by how likely they are for the mode.
+            let sets = 0..if adst { 4 } else { 2 };
+            let options =
+                sets.flat_map(|set| (1..=3).map(move |kind| Secondary { kind, set, adst, mode }));
+            let secondary = self.best_secondary(size, options, &coefs);
+            let (coefs, more) = secondary::forward(size, &secondary, &coefs);
+            consider(&coefs, lost + more, Some(secondary), Some(count));
         }
         if self.is_key
             && let (_, Some(levels)) = &mut best
@@ -235,6 +239,23 @@ impl Quantizers {
             }
         }
         best
+    }
+
+    /// The secondary transform that seems to keep most of the coefficients with few levels
+    fn best_secondary(
+        &self,
+        size: TxSize,
+        options: impl Iterator<Item = Secondary>,
+        coefs: &[f32],
+    ) -> Secondary {
+        let step = self.orthonormal_steps(0, size)[1];
+        let gain = |secondary: &Secondary| {
+            let coefs = secondary::coefficients(size, secondary, coefs);
+            let value = |v: &f32| (v * v - 5.0 * self.lambda).max(0.0);
+            coefs.iter().filter(|v| v.abs() > 0.6 * step).map(value).sum::<f32>()
+        };
+        let found = options.map(|secondary| (gain(&secondary), secondary));
+        found.max_by(|a, b| a.0.total_cmp(&b.0)).expect("there are options").1
     }
 
     /// Chooses the final levels of a luma block, which trellis coded quantization needs. Those before
@@ -260,7 +281,7 @@ impl Quantizers {
         let is_simple = levels.tx_type == DCT && levels.secondary.is_none();
         let found = self
             .trellis(size, coefs)
-            .filter(|(_, values)| is_simple || !is_intra || values[1..].iter().any(|&v| v != 0));
+            .filter(|(_, v)| is_simple || has_enough(size, v, is_intra, levels.secondary));
         found.map_or((0.0, None), |(cost, values)| (cost, Some(values)))
     }
 
