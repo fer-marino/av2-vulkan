@@ -1252,7 +1252,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         // Other blocks around it seldom change how an area is best divided.
         let plan = known.plans.get(&((x, y), size)).copied();
         if let Some((plan, bits)) = plan.filter(|(plan, _)| *plan != Partition::None) {
-            let starts = self.starts_of_parts(known, ((x, y), size), starts);
+            let starts = starts_of_parts(known, ((x, y), size), starts);
             let (mut cost, mut trees) = (bits * self.quant.lambda, Vec::new());
             for (offset, part) in parts(size, plan).expect("was possible before") {
                 let at = (x + offset.0, y + offset.1);
@@ -1300,7 +1300,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
         if is_done || plan.is_some() {
             return best;
         }
-        let starts = self.starts_of_parts(known, ((x, y), size), starts);
+        let starts = starts_of_parts(known, ((x, y), size), starts);
         let mut best_samples = copy(&state.planes, (x, y), size);
         let mut is_best = true;
         let mut best_bits = 0.0;
@@ -1349,15 +1349,6 @@ impl<'a, 'b> Analysis<'a, 'b> {
         };
         known.plans.insert(((x, y), size), (plan, best_bits));
         best
-    }
-
-    /// The parts of an area begin with the vectors that were found for the whole.
-    fn starts_of_parts(&self, known: &Known, area: Area, starts: &[Vec<Mv>]) -> Vec<Vec<Mv>> {
-        let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
-            [mv].into_iter().chain(starts).copied().take(3).collect()
-        };
-        let found = known.searches.get(&area).into_iter().flatten();
-        found.zip(starts).map(with_found).collect()
     }
 
     /// Leaves the decoded samples of a block in `state`, and returns the levels of some of the
@@ -1802,5 +1793,31 @@ impl<'a, 'b> Analysis<'a, 'b> {
         }
         let modes = Modes { y_mode, angle_delta, chroma: best.1 };
         (luma_cost + best.0, modes, [Some(luma_levels), u, v])
+    }
+}
+
+/// The parts of an area begin with the vectors that were found for the whole. A device does not
+/// search areas where motion can't gain anything, so they can have none.
+fn starts_of_parts(known: &Known, area: Area, starts: &[Vec<Mv>]) -> Vec<Vec<Mv>> {
+    let Some(found) = known.searches.get(&area) else { return starts.to_vec() };
+    let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
+        [mv].into_iter().chain(starts).copied().take(3).collect()
+    };
+    found.iter().zip(starts).map(with_found).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_begin_with_the_vectors_around_them() {
+        let (area, other) = (((0, 0), BlockSize::B32X32), ((32, 0), BlockSize::B32X32));
+        let mut known = Known::default();
+        known.searches.insert(area, vec![(1.0, [8, 0]), (2.0, [0, 8])]);
+        let starts = vec![vec![[1, 1], [2, 2], [3, 3]], vec![[4, 4]]];
+        let of_area = starts_of_parts(&known, area, &starts);
+        assert_eq!(of_area, [vec![[8, 0], [1, 1], [2, 2]], vec![[0, 8], [4, 4]]]);
+        assert_eq!(starts_of_parts(&known, other, &starts), starts);
     }
 }
