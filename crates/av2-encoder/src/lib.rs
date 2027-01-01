@@ -655,7 +655,12 @@ impl Past {
             _ => None,
         };
         let set_tip = |planes: [Plane; 3]| set_tip(&tip_planes.get_or_init(|| planes)[0]);
-        let options = (task.fast, task.level, &set_tip as &dyn Fn([Plane; 3]));
+        let options = plan::Options {
+            fast: task.fast,
+            is_reference: task.is_reference,
+            level: task.level,
+            set_tip: &set_tip,
+        };
         let (trees, planes) =
             analysis.frame(|finish| match (self.device.as_deref(), &inter, &key) {
                 (Some(device), Some(inter), _) => {

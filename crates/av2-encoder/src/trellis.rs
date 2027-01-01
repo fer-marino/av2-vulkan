@@ -52,7 +52,6 @@ impl Trellis<'_> {
                 .map_or(0, |at| at + 1);
             // The path of each state at the start of the diagonal
             let mut origins: [usize; STATES] = std::array::from_fn(|state| state);
-            let alive = costs.map(|cost| cost < f32::INFINITY);
             let position = self.last_bits[0] + self.last_bits[1] * (diagonal as f32 + 1.0).log2();
             for at in (start..end).rev() {
                 let (x, y) = place(scan[at]);
@@ -71,12 +70,9 @@ impl Trellis<'_> {
                     levels.map(|level| (level, error(half, level)))
                 });
                 let size_index = LevelBits::size_index(size);
-                let contexts: [_; STATES + 1] = std::array::from_fn(|path| {
+                let context = |path: usize| {
                     let [one, two] = &near;
                     let (one, two) = (&one[path], &two[path]);
-                    if path < STATES && !alive[path] {
-                        return LevelBits::context(size_index, diagonal, 0, 0);
-                    }
                     let most = if diagonal < 4 { 5 } else { 3 };
                     let three = [one[y], one[y + 1], two[y + 1]];
                     let sum = |values: &[u16], most: u16| {
@@ -84,7 +80,9 @@ impl Trellis<'_> {
                     };
                     let five = sum(&three, most) + sum(&[two[y], two[y + 2]], most);
                     LevelBits::context(size_index, diagonal, five, sum(&three, 5))
-                });
+                };
+                // Many states come from the same path.
+                let mut contexts = [None; STATES + 1];
                 let mut next = [f32::INFINITY; STATES];
                 let mut next_origins = [NONE; STATES];
                 let mut add = |to: usize, cost: f32, origin: usize, step: Step| {
@@ -101,8 +99,8 @@ impl Trellis<'_> {
                     let half = usize::from(is_half(state));
                     let origin = origins[state];
                     let from = state as u8;
-                    let bits =
-                        |level: f32| self.bits.level(contexts[origin], half == 1, level as u32);
+                    let context = *contexts[origin].get_or_insert_with(|| context(origin));
+                    let bits = |level: f32| self.bits.level(context, half == 1, level as u32);
                     for (parity, (level, error)) in nearest[half].into_iter().enumerate() {
                         let to = TCQ_NEXT_STATE[state][parity].into();
                         let cost = costs[state] + error + self.lambda * bits(level);

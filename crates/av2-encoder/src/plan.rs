@@ -404,17 +404,28 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
     best(&lists, &|i| ways_of(i).is_some(), 0)
 }
 
-/// Passes what a device finds out about each superblock to `finish`. `set_tip`
-/// gets the interpolation of the frame before that, if there is one.
+/// How [`superblocks`] makes a plan
+pub struct Options<'a> {
+    pub fast: bool,
+    /// Whether other frames use this one
+    pub is_reference: bool,
+    /// See [`crate::schedule::Step`]
+    pub level: usize,
+    /// Gets the interpolation of the frame before `finish` is called, if there is one.
+    pub set_tip: &'a dyn Fn([Plane; 3]),
+}
+
+/// Passes what a device finds out about each superblock to `finish`.
 pub fn superblocks(
     device: &Passes,
     inter: &Inter,
     source: &Original,
     bit_depth: u32,
     quant: &Quantizers,
-    (fast, level, set_tip): (bool, usize, &dyn Fn([Plane; 3])),
+    options: Options,
     finish: &dyn Fn(usize, Known),
 ) -> Result<(), Error> {
+    let Options { fast, is_reference, level, set_tip } = options;
     let areas = Areas::get();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
@@ -441,7 +452,10 @@ pub fn superblocks(
         }
     }
     numbers.tip_bits = bits.tip();
-    (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
+    // Errors in frames that no other frame uses matter less.
+    let is_rough = fast && !is_reference;
+    let intra_margin = if is_rough { 0.0 } else { INTRA_MARGIN };
+    (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + intra_margin);
     [numbers.divided_bits, numbers.warp_bits, numbers.most_loss] =
         if fast { FAST_LIMITS } else { [DIVIDED_BITS, WARP_BITS, NO_LIMIT] };
     // The first superblocks can be coded while the device looks at the others.
@@ -449,7 +463,10 @@ pub fn superblocks(
     let first = |part: usize| part * rows / count_parts * columns;
     let parts: Vec<_> = (0..count_parts).map(|part| first(part)..first(part + 1)).collect();
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
-    let trust = if fast { FAST_TRUST } else { TRUST };
+    let mut trust = if fast { FAST_TRUST } else { TRUST };
+    if is_rough {
+        trust.margin = 0.0;
+    }
     let input = PlanInput {
         pictures: &pictures,
         stored: &stored,

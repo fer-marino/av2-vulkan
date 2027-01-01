@@ -244,6 +244,15 @@ fn product(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
+/// The sum of a multiple of [`LANES`] numbers
+fn sum(values: &[f32]) -> f32 {
+    let mut sums = [0.0f32; LANES];
+    for values in values.as_chunks::<LANES>().0 {
+        sums.iter_mut().zip(values).for_each(|(sum, value)| *sum += value);
+    }
+    sums.iter().sum()
+}
+
 /// The change of the parameters that would remove most of the residual, if the samples were a
 /// plane around each position. `terms` has how much each parameter changes a sample with a
 /// gradient and a distance from the center. The first two are the movement.
@@ -264,23 +273,32 @@ fn improvement<const N: usize>(
         let mut differences = [0.0f32; SUPERBLOCK];
         let len = w.next_multiple_of(LANES);
         let row = |y: usize| &predicted[y * w..][..w];
+        let from = |v: usize, center: f32| (v as f32 + 0.5) * scale - center;
+        let dx: [f32; SUPERBLOCK] = std::array::from_fn(|x| from(x, center[0]));
+        // The gradients, with zeros behind them like the terms
+        let (mut gx, mut gy) = ([0.0f32; SUPERBLOCK], [0.0f32; SUPERBLOCK]);
         for y in 0..h {
             let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
             let (above, own, below) = (row(up), row(y), row(down));
             let vertical = 1.0 / ((down - up) as f32 * scale);
-            let from = |v: usize, center: f32| (v as f32 + 0.5) * scale - center;
-            for x in 0..w {
-                let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                let gx = f32::from(own[right]) - f32::from(own[left]);
-                let gx = gx / ((right - left) as f32 * scale);
-                let gy = (f32::from(below[x]) - f32::from(above[x])) * vertical;
-                let terms = terms([gx, gy], [from(x, center[0]), from(y, center[1])]);
+            let inner = 0.5 / scale;
+            for (gx, pair) in gx[1..].iter_mut().zip(own.windows(3)) {
+                *gx = (f32::from(pair[2]) - f32::from(pair[0])) * inner;
+            }
+            gx[0] = (f32::from(own[1]) - f32::from(own[0])) / scale;
+            gx[w - 1] = (f32::from(own[w - 1]) - f32::from(own[w - 2])) / scale;
+            for ((gy, &below), &above) in gy.iter_mut().zip(below).zip(above) {
+                *gy = (f32::from(below) - f32::from(above)) * vertical;
+            }
+            let dy = from(y, center[1]);
+            for x in 0..len.min(SUPERBLOCK) {
+                let terms = terms([gx[x], gy[x]], [dx[x], dy]);
                 of_row.iter_mut().zip(terms).for_each(|(row, term)| row[x] = term);
             }
             differences[..w].copy_from_slice(&residual[y * w..][..w]);
-            sum_of_differences += differences[..w].iter().sum::<f32>();
+            sum_of_differences += sum(&differences[..len]);
             for i in 0..N {
-                sums[i] += of_row[i][..w].iter().sum::<f32>();
+                sums[i] += sum(&of_row[i][..len]);
                 for j in i..N {
                     matrix[i][j] += product(&of_row[i][..len], &of_row[j][..len]);
                 }
