@@ -44,6 +44,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
 
+/// For measurements: the value of an environment variable
+pub(crate) fn knob(name: &'static str, default: f32) -> f32 {
+    use std::{collections::HashMap, sync::{LazyLock, RwLock}};
+    static KNOWN: LazyLock<RwLock<HashMap<&'static str, f32>>> = LazyLock::new(Default::default);
+    if let Some(v) = KNOWN.read().unwrap().get(name) {
+        return *v;
+    }
+    let v = std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    KNOWN.write().unwrap().insert(name, v);
+    v
+}
+
 /// The samples of a frame with 4:2:0 chroma.
 #[derive(Clone, Debug)]
 pub struct Picture {
@@ -364,8 +376,8 @@ impl Encoder {
         sequence.enable_intra_ist = true;
         sequence.enable_cfl_intra = true;
         sequence.enable_mhccp = true;
-        sequence.base_uv_ac_delta_q = CHROMA_DELTA_Q;
-        sequence.base_uv_dc_delta_q = CHROMA_DELTA_Q;
+        sequence.base_uv_ac_delta_q = knob("K_C", CHROMA_DELTA_Q as f32) as i32;
+        sequence.base_uv_dc_delta_q = knob("K_C", CHROMA_DELTA_Q as f32) as i32;
         sequence.enable_chroma_dctonly = true;
         sequence.enable_ref_frame_mvs = true;
         sequence.enable_tip = settings.group > 1;
@@ -574,7 +586,7 @@ impl Past {
         });
         let header = Arc::new(header);
         let base = header.quant.base_q_idx;
-        let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
+        let quant = recon::Quantizers::new(&header, base, recon::LAMBDA * if task.is_reference { knob("K_L", 1.0) } else { knob("K_LN", 1.0) });
         let lambda = quant.lambda.sqrt();
         let has_device = self.device.is_some();
         let (tip_reference, tip_planes) = (OnceLock::new(), OnceLock::new());
@@ -682,7 +694,7 @@ impl Past {
         let cost = quant.frame_cost(errors, data.len());
         let is_hopeless = tip_planes.get().is_some_and(|tip: &[Plane; 3]| {
             let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
-            quant.frame_cost(errors, 0) > TIP_LOSS * cost
+            quant.frame_cost(errors, 0) > knob("K_TIP", TIP_LOSS) * cost
         });
         if !task.is_reference
             && !is_hopeless

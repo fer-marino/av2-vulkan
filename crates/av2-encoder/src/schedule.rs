@@ -100,7 +100,7 @@ pub fn reorder_delay(group: usize) -> usize {
 
 /// By how much the quantizer index of a picture is lower
 fn boost(weights: &[f32], picture: usize) -> Option<i32> {
-    weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)
+    weights.get(picture).map(|weight| (weight * crate::knob("K_B", WEIGHT_BOOST)).round() as i32)
 }
 
 /// Pictures that are prepared together. Values are `None` if this failed.
@@ -141,10 +141,10 @@ impl Group {
         let weights =
             importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)?;
         let _ = self.weights.set(Some(weights));
-        let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
+        let filtered = self.steps.iter().flatten().filter(|step| step.level < crate::knob("K_FL", FILTERED_LEVELS as f32) as usize);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
         for offset in offsets {
-            let range = if offset == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
+            let range = if offset == 0 { KEY_FILTER_RANGE } else { crate::knob("K_FR", FILTER_RANGE as f32) as usize };
             let clean = denoise::filter(&pictures, offset, range, bit_depth, step, device)?;
             let _ = self.sources[offset].set(Some(Arc::new(clean.into())));
         }
