@@ -12,6 +12,7 @@
 #include <av2.h>
 
 #include "libavutil/frame.h"
+#include "libavutil/macros.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixfmt.h"
@@ -28,6 +29,7 @@ typedef struct Libav2EncContext {
     int qp;
     int group;
     int fast;
+    int bits;
     int gpu;
     char *gpu_name;
 } Libav2EncContext;
@@ -42,6 +44,7 @@ static av_cold int libav2_enc_init(AVCodecContext *avctx)
     settings.height = avctx->height;
     settings.qp = ctx->qp;
     settings.bit_depth = avctx->pix_fmt == AV_PIX_FMT_YUV420P10 ? 10 : 8;
+    settings.coded_bit_depth = FFMAX(ctx->bits, settings.bit_depth);
     settings.keyint = avctx->gop_size > 0 ? avctx->gop_size : 1;
     settings.group = ctx->group;
     settings.fast = ctx->fast;
@@ -142,6 +145,8 @@ static const AVOption libav2_enc_options[] = {
       OFFSET(group), AV_OPT_TYPE_INT, { .i64 = 16 }, 1, 16, VE },
     { "fast", "Let the GPU decide more: less than half of the time, a few percent more data",
       OFFSET(fast), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
+    { "bits", "Bits of each sample in the stream (8 or 10); 10 take less data",
+      OFFSET(bits), AV_OPT_TYPE_INT, { .i64 = 10 }, 8, 10, VE },
     { "gpu", "GPU encode mode (0: CPU, 1: auto, 2: GPU only)",
       OFFSET(gpu), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, 2, VE },
     { "gpu_name", "Select Vulkan device whose name contains this substring",

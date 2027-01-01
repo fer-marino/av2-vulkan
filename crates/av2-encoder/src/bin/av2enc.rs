@@ -1,8 +1,9 @@
 //! Encodes a Y4M file with 4:2:0 chroma:
-//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval] [group]`.
+//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval] [group] [fast] [10bit]`.
 //! Without an interval, or with 0, only the first frame is a key frame. A group is how many
 //! pictures are coded together, 1 if it is missing. `AV2_ENC_GPU=1` searches motion
-//! vectors on the GPU; the output is the same.
+//! vectors on the GPU. `fast` lets it decide more, and `10bit` codes pictures of 8 bits with 10, which
+//! takes less data. `base_q_idx` then is about the same quality as for 8 bits.
 use av2_dsp::plane::Plane;
 use av2_encoder::{Encoder, Picture, Settings};
 use std::fs::File;
@@ -68,7 +69,7 @@ fn main() -> Result<(), Error> {
     let [input, output, q_index, rest @ ..] = &args[..] else {
         return Err(
             "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group] \
-             [fast]"
+             [fast] [10bit]"
                 .into(),
         );
     };
@@ -78,19 +79,28 @@ fn main() -> Result<(), Error> {
     let format @ (width, height, bit_depth) = read_header(&mut input)?;
     let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
     let group = rest.get(2).map_or(Ok(1), |group| group.parse())?;
-    let fast = match rest.get(3).map(String::as_str) {
-        None => false,
-        Some("fast") => true,
-        Some(other) => return Err(format!("unknown setting: {other}").into()),
-    };
-    let settings = Settings { q_index: q_index.parse()?, key_interval, group, fast };
-    let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
+    let (mut fast, mut coded_bits) = (false, bit_depth);
+    for setting in rest.iter().skip(3) {
+        match setting.as_str() {
+            "fast" => fast = true,
+            "10bit" => coded_bits = 10,
+            other => return Err(format!("unknown setting: {other}").into()),
+        }
+    }
+    let more_bits = coded_bits - bit_depth;
+    // 24 more double the distance between levels.
+    let q_index = q_index.parse::<i32>()? + 24 * i32::from(more_bits);
+    let settings = Settings { q_index, key_interval, group, fast };
+    let mut encoder = Encoder::new((width, height), coded_bits, settings)?;
     if std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0") {
         encoder.use_device(&av2_gpu::Context::new()?)?;
     }
     let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
     loop {
-        let picture = if count < limit { read_picture(&mut input, format)? } else { None };
+        let mut picture = if count < limit { read_picture(&mut input, format)? } else { None };
+        for plane in picture.iter_mut().flat_map(|picture| &mut picture.planes) {
+            plane.data.iter_mut().for_each(|sample| *sample <<= more_bits);
+        }
         let start = Instant::now();
         let encoded = match &picture {
             Some(picture) => encoder.push(picture)?,

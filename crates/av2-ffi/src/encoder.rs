@@ -33,9 +33,11 @@ pub struct Av2EncoderSettings {
     /// data (default `0`).
     pub fast: c_int,
     /// `8` (default) or `10`. Samples of 10 bits take two bytes each, in the order of the host.
-    /// They also make pictures with 8 bits better if these are multiplied by 4 first. `qp` means
-    /// about the same quality for both.
+    /// `qp` means about the same quality for both.
     pub bit_depth: c_int,
+    /// With how many bits the stream has the samples: `0` (default) for `bit_depth`, or `10`.
+    /// Pictures with 8 bits take less data with 10, but decoders then give pictures with 10.
+    pub coded_bit_depth: c_int,
 }
 
 /// An encoded Temporal Unit (leb128 length-delimited OBUs).
@@ -76,6 +78,8 @@ mod imp {
         encoder: Encoder,
         group: usize,
         sample_bytes: usize,
+        /// How many bits the stream has more than the samples of the caller
+        more_bits: u32,
         picture: Picture,
         times: Times,
         ready: VecDeque<(Encoded, i64, i64)>,
@@ -165,14 +169,20 @@ mod imp {
                 10 => 10,
                 _ => return Err("bit_depth must be 8 or 10".into()),
             };
+            let coded_bits = match settings.coded_bit_depth {
+                0 => bit_depth,
+                10 => 10,
+                8 if bit_depth == 8 => 8,
+                _ => return Err("coded_bit_depth must be 0, 10, or bit_depth".into()),
+            };
             if !(1..=255).contains(&settings.qp) {
                 return Err("qp must be 1 to 255".into());
             }
             // 24 more double the distance between levels.
-            let q_index = settings.qp + 24 * (bit_depth - 8);
+            let q_index = settings.qp + 24 * (coded_bits - 8);
             let own = Settings { q_index, key_interval, group, fast };
             let mut encoder =
-                Encoder::new((width, height), bit_depth as u8, own).map_err(|e| e.to_string())?;
+                Encoder::new((width, height), coded_bits as u8, own).map_err(|e| e.to_string())?;
             let use_device = |encoder: &mut Encoder| {
                 let name = settings.gpu_name;
                 let name = (!name.is_null())
@@ -194,6 +204,7 @@ mod imp {
                 encoder,
                 group,
                 sample_bytes: if bit_depth > 8 { 2 } else { 1 },
+                more_bits: (coded_bits - bit_depth) as u32,
                 picture,
                 times: Times::new(group),
                 ready: VecDeque::new(),
@@ -217,7 +228,7 @@ mod imp {
                 }
             }
             for ((data, stride), plane) in planes.into_iter().zip(&mut self.picture.planes) {
-                let (width, bytes) = (plane.width, self.sample_bytes);
+                let (width, bytes, more) = (plane.width, self.sample_bytes, self.more_bits);
                 for y in 0..plane.height {
                     // The caller promises that all rows are readable.
                     let row = unsafe {
@@ -225,7 +236,8 @@ mod imp {
                     };
                     let target = &mut plane.block_mut(0, y)[..width];
                     if bytes == 1 {
-                        target.iter_mut().zip(row).for_each(|(to, &from)| *to = from.into());
+                        let sample = |from: u8| u16::from(from) << more;
+                        target.iter_mut().zip(row).for_each(|(to, &from)| *to = sample(from));
                     } else {
                         let samples = row.as_chunks::<2>().0;
                         let sample = |from: [u8; 2]| u16::from_ne_bytes(from).min(1023);
@@ -427,6 +439,7 @@ pub unsafe extern "C" fn av2_default_encoder_settings(settings: *mut Av2EncoderS
                     group: 1,
                     fast: 0,
                     bit_depth: 8,
+                    coded_bit_depth: 0,
                 });
             }
         }
