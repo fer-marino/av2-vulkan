@@ -95,7 +95,7 @@ ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -an 
 | `qp` | `120` | Quantizer index (`1..=255`), more is smaller and worse |
 | `group` | `16` | Pictures coded together (`1..=16`). More take less data and less time, `1` has no delay |
 | `fast` | `1` | `1`: let the GPU decide more, which takes less than half of the time and a few percent more data. Without a GPU it changes nothing |
-| `bits` | `10` | Bits of each sample in the stream. Input with 8 bits takes 5 to 7% less data with `10`, but is then decoded as `yuv420p10`. `8` keeps `yuv420p` |
+| `bits` | `10` | Bits of each sample in the stream. Input with 8 bits takes 5 to 7% less data with `10`, but is then decoded as `yuv420p10`. `8` keeps `yuv420p`, which is better if the pictures are converted to it in the end: with `-pix_fmt yuv420p` FFmpeg dithers, and that loses about half of the gain for luma and more than all of it for chroma |
 | `gpu` | `1` | `0`: CPU only, `1`: GPU if available else CPU, `2`: GPU only |
 | `gpu_name` | `NULL` | Only use a Vulkan device whose name contains this substring |
 | `-g` | `240` | Pictures from one key frame to the next. Fewer make it faster to jump to a place, but take more data |
