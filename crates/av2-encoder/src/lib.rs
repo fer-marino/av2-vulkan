@@ -577,7 +577,8 @@ impl Past {
         let slots = header.inter.iter().flat_map(|inter| &inter.ref_frame_idx);
         let refs: Vec<_> =
             slots.map(|&slot| self.decoder.reference(slot.into()).cloned()).collect();
-        let frame = CodedFrame::of_encoder(seq, &header, ParsedFrame::new(seq, &header));
+        let mut frame = CodedFrame::of_encoder(seq, &header, ParsedFrame::new(seq, &header));
+        frame.refs = self.decoder.refs().clone();
         let shown = av2_decoder::reconstruct(&frame, &refs, &mut |_, _| ())?.picture;
         let planes: [Plane; 3] = std::array::from_fn(|i| shown.planes[i].clone());
         let errors = std::array::from_fn(|i| filters::squared_errors(&planes[i], &task.source[i]));
