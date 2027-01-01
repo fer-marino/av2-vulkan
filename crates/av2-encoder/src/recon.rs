@@ -1,5 +1,5 @@
 //! Quantizes the difference between a prediction and the source.
-use crate::transform::{Residual, coefficient_scale};
+use crate::transform::{Residual, coefficient_scale, energy};
 use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
@@ -302,7 +302,7 @@ impl Quantizers {
             let signed = |(&level, &coef): (&i32, &f32)| if coef < 0.0 { -level } else { level };
             result.extend(levels.iter().zip(coefs).map(signed));
         }
-        let distortion = weight * (coefs.iter().map(|v| v * v).sum::<f32>() + lost);
+        let distortion = weight * (energy(coefs) + lost);
         (distortion + cost + self.lambda * EMPTY_BITS, Some(result))
     }
 
@@ -335,7 +335,7 @@ impl Quantizers {
 
     /// The cost of a block without coefficients.
     fn empty_cost(&self, plane: usize, residual: &[f32]) -> f32 {
-        self.weights[plane] * residual.iter().map(|v| v * v).sum::<f32>() + self.lambda * EMPTY_BITS
+        self.weights[plane] * energy(residual) + self.lambda * EMPTY_BITS
     }
 
     /// The dequantization of section 7.14.4.

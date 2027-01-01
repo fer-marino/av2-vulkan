@@ -76,6 +76,18 @@ pub fn coefficient_scale(size: TxSize) -> f32 {
     1.0 / (gain * ((full_w * full_h / (w * h)) as f32).sqrt())
 }
 
+/// The sum of the squares
+pub fn energy(values: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 16];
+    let (parts, rest) = values.as_chunks::<16>();
+    for part in parts {
+        for (sum, v) in sums.iter_mut().zip(part) {
+            *sum += v * v;
+        }
+    }
+    sums.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>()
+}
+
 /// A residual of `size.dims()` for transforms of several kinds
 pub struct Residual {
     size: TxSize,
@@ -97,11 +109,16 @@ impl Residual {
         let mut input = vec![0.0; w * h];
         let scale = 1.0 / ((step_x * step_y) as f32).sqrt();
         for (y, row) in residual.chunks_exact(full_w).enumerate() {
-            for (x, value) in row.iter().enumerate() {
-                input[y / step_y * w + x / step_x] += value * scale;
+            let out = &mut input[y / step_y * w..][..w];
+            // Large blocks have half or all of the columns.
+            if step_x == 2 {
+                for (out, [a, b]) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                    *out = *out + a * scale + b * scale;
+                }
+            } else {
+                out.iter_mut().zip(row).for_each(|(out, value)| *out += value * scale);
             }
         }
-        let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
         let lost = (energy(residual) - energy(&input)).max(0.0);
         Self { size, input, lost, rows: Vec::new() }
     }
