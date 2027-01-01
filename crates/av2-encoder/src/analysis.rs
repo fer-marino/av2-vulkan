@@ -21,7 +21,7 @@ use av2_gpu::Stored;
 use rayon::{Scope, prelude::*};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -381,15 +381,16 @@ pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 
 /// The best trees for blocks (`true`) and for squares that may be divided, by the blocks of the
 /// superblock before them
-type Cache = HashMap<(bool, Area, Vec<Option<Cell>>), Best>;
+type Cache = HashMap<(bool, Area, u64), Best>;
 
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Clone, Default)]
 pub struct Known {
     /// The whole superblock, if few ways to code it are left to compare
     planned: Option<Planned>,
-    /// The best trees, with the blocks of the superblock before them, their cost and samples
-    trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
+    /// The best trees for the blocks of the superblock before them as in [`Field::superblock`], with
+    /// their cost and samples
+    trees: HashMap<(Area, u64), Best>,
     /// How areas were divided when they were reached first
     pub plans: HashMap<Area, (Partition, f32)>,
     /// The ways to divide areas that are worth a trial, if not all are
@@ -443,33 +444,39 @@ impl Known {
 }
 
 /// The block that covers an 8x8 area
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Cell {
-    area: Area,
-    choice: Choice,
-    /// Which cells of the superblock came before it: a bit for each. Intra prediction depends on
-    /// this.
-    before: u64,
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    /// A hash of its area, of how it is coded and of which cells of the superblock came before it,
+    /// because intra prediction depends on these; 0 if there is none
+    id: u64,
+    /// Where it is in the list of choices
+    choice: u32,
 }
 
 /// The blocks of a picture, as far as they are coded, for each 8x8 luma samples
 #[derive(Clone)]
 struct Field {
     columns: usize,
-    cells: Vec<Option<Cell>>,
+    cells: Vec<Cell>,
+    /// How each block is or was coded
+    choices: Vec<Choice>,
 }
 
 impl Field {
     fn new(plane: &Plane) -> Self {
         let columns = plane.width / 8;
-        Self { columns, cells: vec![None; columns * (plane.height / 8)] }
+        let cells = vec![Cell::default(); columns * (plane.height / 8)];
+        Self { columns, cells, choices: Vec::new() }
     }
 
     fn fill(&mut self, at: (usize, usize), size: BlockSize, choice: Option<Choice>) {
-        let cell = choice.map(|choice| {
-            let coded = self.superblock(at).enumerate();
-            let before = coded.map(|(i, cell)| u64::from(cell.is_some()) << i).sum();
-            Cell { area: (at, size), choice, before }
+        let cell = choice.map_or(Cell::default(), |choice| {
+            let mut before = 0u64;
+            self.cells_of(at).for_each(|cell| before = before << 1 | u64::from(cell.id != 0));
+            let mut mixer = Mixer::default();
+            (at, size, choice, before).hash(&mut mixer);
+            self.choices.push(choice);
+            Cell { id: mixer.finish().max(1), choice: self.choices.len() as u32 - 1 }
         });
         let rows = self.cells.chunks_mut(self.columns).skip(at.1 / 8);
         for row in rows.take(size.height() / 8) {
@@ -478,18 +485,26 @@ impl Field {
     }
 
     /// The cells of the superblock around a position
-    fn superblock(&self, at: (usize, usize)) -> impl Iterator<Item = Option<Cell>> {
+    fn cells_of(&self, at: (usize, usize)) -> impl Iterator<Item = &Cell> {
         const CELLS: usize = SUPERBLOCK / 8;
         let [x, y] = [at.0, at.1].map(|v| v / SUPERBLOCK * CELLS);
         let rows = self.cells.chunks(self.columns).skip(y).take(CELLS);
-        rows.flat_map(move |row| &row[x..x + CELLS]).copied()
+        rows.flat_map(move |row| &row[x..x + CELLS])
+    }
+
+    /// A hash of all blocks of the superblock around a position
+    fn superblock(&self, at: (usize, usize)) -> u64 {
+        let mut mixer = Mixer::default();
+        self.cells_of(at).for_each(|cell| mixer.write_u64(cell.id));
+        mixer.finish()
     }
 
     /// The block that covers a luma position, if it lies in the picture and is coded
     fn at(&self, (x, y): (usize, usize)) -> Option<Choice> {
         let is_inside = x / 8 < self.columns && y / 8 < self.cells.len() / self.columns;
         if is_inside {
-            self.cells[y / 8 * self.columns + x / 8].map(|cell| cell.choice)
+            let cell = self.cells[y / 8 * self.columns + x / 8];
+            (cell.id != 0).then(|| self.choices[cell.choice as usize])
         } else {
             None
         }
@@ -1092,7 +1107,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
                 ));
             }
         };
-        let key = (is_block, (at, size), state.field.superblock(at).collect());
+        let key = (is_block, (at, size), state.field.superblock(at));
         if let Some((cost, tree, samples)) = cache.get(&key) {
             paste(&mut state.planes, at, size, samples);
             state.store(tree);
@@ -1208,7 +1223,7 @@ impl<'a, 'b> Analysis<'a, 'b> {
     ) -> (f32, Tree) {
         let count = state.count();
         state.forget(count, at, size);
-        let key = ((at, size), state.field.superblock(at).collect());
+        let key = ((at, size), state.field.superblock(at));
         if let Some((cost, tree, samples)) = known.trees.get(&key) {
             paste(&mut state.planes, at, size, samples);
             state.store(tree);
