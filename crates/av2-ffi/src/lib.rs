@@ -51,7 +51,13 @@ use av2_gpu::{BlockCache, Context, Decoder as GpuDecoder, Downloader, HostPictur
 /// Only for the memory of this library. Closing a decoder or encoder empties it.
 #[cfg(feature = "gpu")]
 #[global_allocator]
-static ALLOCATOR: BlockCache = BlockCache::new();
+static ALLOCATOR: BlockCache = BlockCache::with_limit(DECODER_CACHE);
+
+/// How much unused memory the library keeps. More makes only the encoder faster.
+#[cfg(feature = "gpu")]
+const DECODER_CACHE: usize = 64 << 20;
+#[cfg(feature = "encoder")]
+const ENCODER_CACHE: usize = 1 << 30;
 
 /// Pixel layouts, with the values dav1d uses for the same layouts.
 pub const AV2_PIXEL_LAYOUT_I400: c_int = 1;

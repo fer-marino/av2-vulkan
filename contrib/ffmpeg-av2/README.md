@@ -98,3 +98,6 @@ ffmpeg -i input.mp4 -vf "scale=1280:704,format=yuv420p" -c:v libav2 -qp 120 -g 3
 | `gpu` | `1` | `0`: CPU only, `1`: GPU if available else CPU, `2`: GPU only |
 | `gpu_name` | `NULL` | Only use a Vulkan device whose name contains this substring |
 | `-g` | `12` | Keyframe interval, FFmpeg's own default |
+
+The same `qp` gives better pictures and larger files with groups: for one film clip 4.6 dB more with
+groups of 8 than with single pictures, for 1.9 times the size. Take a higher `qp` for the same size.

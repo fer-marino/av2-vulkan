@@ -419,6 +419,14 @@ index 9feaea3..361d49d 100644
      { AV_CODEC_ID_NONE, 0 }
  };
  
+@@ -122,6 +125,7 @@ const FFOutputFormat ff_ivf_muxer = {
+     .p.video_codec  = AV_CODEC_ID_VP8,
+     .p.subtitle_codec = AV_CODEC_ID_NONE,
+     .p.codec_tag    = (const AVCodecTag* const []){ codec_ivf_tags, 0 },
++    .p.flags        = AVFMT_TS_NEGATIVE,
+     .flags_internal   = FF_OFMT_FLAG_MAX_ONE_OF_EACH,
+     .priv_data_size = sizeof(IVFEncContext),
+     .init         = ivf_init,
 diff --git a/libavformat/rawenc.c b/libavformat/rawenc.c
 index cf298d2..0626995 100644
 --- a/libavformat/rawenc.c

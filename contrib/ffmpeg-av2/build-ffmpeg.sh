@@ -2,6 +2,9 @@
 # Builds FFmpeg 7.1 with the av2-vulkan libav2 decoder and encoder integrated.
 # Works on Linux and Windows (Git Bash + MinGW-w64 GCC + gmake/make).
 set -euo pipefail
+# configure cannot use the backslashes of Windows.
+export TMPDIR="${TMPDIR:-/tmp}"
+TMPDIR="${TMPDIR//\\//}"
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 ffmpeg_dir="${FFMPEG_DIR:-$repo_root/target/ffmpeg}"

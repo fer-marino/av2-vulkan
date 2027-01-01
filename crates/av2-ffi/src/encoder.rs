@@ -154,6 +154,7 @@ mod imp {
                 1 => true,
                 _ => return Err("fast must be 0 or 1".into()),
             };
+            crate::ALLOCATOR.set_limit(crate::ENCODER_CACHE);
             let own = Settings { q_index: settings.qp, key_interval, group, fast };
             let mut encoder = Encoder::new((width, height), 8, own).map_err(|e| e.to_string())?;
             let use_device = |encoder: &mut Encoder| {
@@ -360,6 +361,7 @@ mod imp {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if !enc.is_null() {
                 drop(unsafe { Box::from_raw(enc) });
+                crate::ALLOCATOR.set_limit(crate::DECODER_CACHE);
                 crate::ALLOCATOR.clear();
             }
         }));

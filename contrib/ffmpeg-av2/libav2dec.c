@@ -18,6 +18,7 @@
 #include <av2.h>
 
 #include "libavutil/buffer.h"
+#include "libavutil/fifo.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixfmt.h"
@@ -25,8 +26,6 @@
 #include "avcodec.h"
 #include "codec_internal.h"
 #include "decode.h"
-
-#define MAX_TIMES 64
 
 typedef struct Libav2Context {
     AVClass *class;
@@ -36,37 +35,32 @@ typedef struct Libav2Context {
     int64_t max_frame_pixels;
     int draining;
     /* Timestamps of packets without a picture yet, as long as they only increase */
-    int64_t times[MAX_TIMES];
-    unsigned first_time, nb_times;
+    AVFifo *times;
     int64_t last_time;
     int is_reordered;
 } Libav2Context;
 
 /* Matroska and raw files have no timestamps for presentation: FFmpeg numbers the packets in
  * decoding order. Each picture then takes the earliest time that is left. */
-static void libav2_add_time(Libav2Context *ctx, int64_t pts)
+static int libav2_add_time(Libav2Context *ctx, int64_t pts)
 {
     if (pts == AV_NOPTS_VALUE || (ctx->last_time != AV_NOPTS_VALUE && pts <= ctx->last_time))
         ctx->is_reordered = 1;
     ctx->last_time = pts;
-    if (ctx->nb_times == MAX_TIMES) {
-        ctx->first_time++;
-        ctx->nb_times--;
-    }
-    ctx->times[(ctx->first_time + ctx->nb_times++) % MAX_TIMES] = pts;
+    /* With a GPU there can be many packets before the first picture. */
+    return ctx->is_reordered ? 0 : av_fifo_write(ctx->times, &pts, 1);
 }
 
 static int64_t libav2_take_time(Libav2Context *ctx, int64_t pts)
 {
-    if (ctx->is_reordered || !ctx->nb_times)
-        return pts;
-    ctx->nb_times--;
-    return ctx->times[ctx->first_time++ % MAX_TIMES];
+    if (!ctx->is_reordered)
+        av_fifo_read(ctx->times, &pts, 1);
+    return pts;
 }
 
 static void libav2_reset_times(Libav2Context *ctx)
 {
-    ctx->nb_times = 0;
+    av_fifo_reset2(ctx->times);
     ctx->last_time = AV_NOPTS_VALUE;
     ctx->is_reordered = 0;
 }
@@ -124,6 +118,9 @@ static av_cold int libav2_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Failed to open av2-vulkan decoder\n");
         return AVERROR_EXTERNAL;
     }
+    ctx->times = av_fifo_alloc2(64, sizeof(int64_t), AV_FIFO_FLAG_AUTO_GROW);
+    if (!ctx->times)
+        return AVERROR(ENOMEM);
     libav2_reset_times(ctx);
     ctx->draining = 0;
     return 0;
@@ -135,6 +132,8 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 
     for (;;) {
         Av2Picture pic;
+        AVPacket *pkt;
+        int64_t pts;
         int ret = av2_get_picture(ctx->dec, &pic);
         if (ret == AV2_OK) {
             Av2Picture *pic_ref;
@@ -211,7 +210,7 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
         if (ctx->draining)
             return AVERROR_EOF;
 
-        AVPacket *pkt = av_packet_alloc();
+        pkt = av_packet_alloc();
         if (!pkt)
             return AVERROR(ENOMEM);
         ret = ff_decode_get_packet(avctx, pkt);
@@ -230,11 +229,15 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             return ret;
         }
 
-        libav2_add_time(ctx, pkt->pts);
-        int64_t pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : AV2_NOPTS_VALUE;
-        int send_ret = av2_send_data_with_pts(ctx->dec, pkt->data, (size_t)pkt->size, pts, NULL);
+        ret = libav2_add_time(ctx, pkt->pts);
+        if (ret < 0) {
+            av_packet_free(&pkt);
+            return ret;
+        }
+        pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : AV2_NOPTS_VALUE;
+        ret = av2_send_data_with_pts(ctx->dec, pkt->data, (size_t)pkt->size, pts, NULL);
         av_packet_free(&pkt);
-        if (send_ret == AV2_ERROR) {
+        if (ret == AV2_ERROR) {
             const char *err = av2_last_error(ctx->dec);
             av_log(avctx, AV_LOG_WARNING, "av2 feed error: %s\n", err ? err : "unknown error");
             return AVERROR_INVALIDDATA;
@@ -258,6 +261,7 @@ static av_cold int libav2_close(AVCodecContext *avctx)
         av2_decoder_close(ctx->dec);
         ctx->dec = NULL;
     }
+    av_fifo_freep2(&ctx->times);
     return 0;
 }
 
@@ -289,6 +293,7 @@ const FFCodec ff_libav2_decoder = {
     .init           = libav2_init,
     .close          = libav2_close,
     .flush          = libav2_flush,
+    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
     FF_CODEC_RECEIVE_FRAME_CB(libav2_receive_frame),
     .p.capabilities = AV_CODEC_CAP_DELAY,
     .p.priv_class   = &libav2_class,

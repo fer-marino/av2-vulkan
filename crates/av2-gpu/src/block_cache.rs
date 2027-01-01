@@ -3,7 +3,10 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::UnsafeCell,
     ptr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// An allocator that keeps blocks for later use instead of returning them to the system.
@@ -21,6 +24,8 @@ use std::{
 /// ```
 pub struct BlockCache {
     free: Mutex<Free>,
+    /// How many bytes of large blocks it keeps
+    limit: AtomicUsize,
 }
 
 struct Free {
@@ -40,7 +45,7 @@ const MIN_SIZE: usize = 1 << MIN_LOG2;
 /// Each power of two has four classes. The last one is for 224 MiB.
 const CLASSES: usize = 48;
 const ALIGNMENT: usize = 64;
-/// More than that goes back to the system.
+/// More than that goes back to the system, if there is no other limit.
 const MAX_CACHED: usize = 1 << 30;
 
 /// The size class for a block, and the size of the blocks in it.
@@ -166,7 +171,18 @@ fn keep_small(block: *mut u8, class: usize, size: usize) -> bool {
 
 impl BlockCache {
     pub const fn new() -> Self {
-        Self { free: Mutex::new(Free { lists: [ptr::null_mut(); CLASSES], size: 0 }) }
+        Self::with_limit(MAX_CACHED)
+    }
+
+    /// Keeps at most this number of bytes in large blocks.
+    pub const fn with_limit(limit: usize) -> Self {
+        let free = Mutex::new(Free { lists: [ptr::null_mut(); CLASSES], size: 0 });
+        Self { free, limit: AtomicUsize::new(limit) }
+    }
+
+    /// Changes the limit for blocks that come back later.
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
     }
 
     /// Returns all cached blocks back to the system allocator.
@@ -259,7 +275,7 @@ unsafe impl GlobalAlloc for BlockCache {
             return unsafe { System.dealloc(block, layout) };
         };
         let mut free = self.lock();
-        if free.size + layout.size() > MAX_CACHED {
+        if free.size + layout.size() > self.limit.load(Ordering::Relaxed) {
             drop(free);
             return unsafe { System.dealloc(block, layout) };
         }
