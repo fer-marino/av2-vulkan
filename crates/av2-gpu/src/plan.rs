@@ -170,7 +170,7 @@ pub struct PlanInput<'a> {
 pub struct TipInput {
     /// The indices of the references, without the picture itself
     pub references: [usize; 2],
-    /// The movement to both for each block of 16x16 luma samples, in units of 1/8 sample
+    /// The movement to both for each block of 8x8 luma samples, in units of 1/8 sample
     pub vectors: Vec<[[i32; 2]; 2]>,
 }
 

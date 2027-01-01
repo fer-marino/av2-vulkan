@@ -21,8 +21,8 @@ const int BORDER = 96;
 // The regular filters for each 1/16 of the distance between samples. In a buffer they crash the
 // software driver of Mesa 25.2.
 #ifdef INTERPOLATES
-const vec4 TAPS[16 * 2] = {
-    // The sharp filters
+const vec4 TAPS[2 * 16 * 2] = {
+    // The sharp filters, for blocks of more than 4 samples
     vec4(0, 0, 0, 128), vec4(0, 0, 0, 0),
     vec4(-2, 2, -6, 126), vec4(8, -2, 2, 0),
     vec4(-2, 6, -12, 124), vec4(16, -6, 4, -2),
@@ -38,7 +38,24 @@ const vec4 TAPS[16 * 2] = {
     vec4(-2, 6, -14, 38), vec4(116, -22, 10, -4),
     vec4(-2, 6, -10, 26), vec4(120, -18, 8, -2),
     vec4(-2, 4, -6, 16), vec4(124, -12, 6, -2),
-    vec4(0, 2, -2, 8), vec4(126, -6, 2, -2)
+    vec4(0, 2, -2, 8), vec4(126, -6, 2, -2),
+    // For 4 samples
+    vec4(0, 0, 0, 128), vec4(0, 0, 0, 0),
+    vec4(0, 0, -4, 126), vec4(8, -2, 0, 0),
+    vec4(0, 0, -8, 122), vec4(18, -4, 0, 0),
+    vec4(0, 0, -10, 116), vec4(28, -6, 0, 0),
+    vec4(0, 0, -12, 110), vec4(38, -8, 0, 0),
+    vec4(0, 0, -12, 102), vec4(48, -10, 0, 0),
+    vec4(0, 0, -14, 94), vec4(58, -10, 0, 0),
+    vec4(0, 0, -12, 84), vec4(66, -10, 0, 0),
+    vec4(0, 0, -12, 76), vec4(76, -12, 0, 0),
+    vec4(0, 0, -10, 66), vec4(84, -12, 0, 0),
+    vec4(0, 0, -10, 58), vec4(94, -14, 0, 0),
+    vec4(0, 0, -10, 48), vec4(102, -12, 0, 0),
+    vec4(0, 0, -8, 38), vec4(110, -12, 0, 0),
+    vec4(0, 0, -6, 28), vec4(116, -10, 0, 0),
+    vec4(0, 0, -4, 18), vec4(122, -8, 0, 0),
+    vec4(0, 0, -2, 8), vec4(126, -4, 0, 0)
 };
 #else
 const vec4 TAPS[2 * 16 * 2] = {

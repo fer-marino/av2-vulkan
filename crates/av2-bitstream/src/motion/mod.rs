@@ -129,12 +129,6 @@ pub fn tip_uses_16x16(seq: &SequenceHeader, size: BlockSize) -> bool {
     }
 }
 
-/// Width and height of the parts of a TIP block with a vector of their own, for an encoder that does
-/// not refine them
-pub fn tip_part(size: BlockSize) -> usize {
-    if size.w4().min(size.h4()) >= 4 { 16 } else { 8 }
-}
-
 /// Motion of an 8x8 block that later frames can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedMv {

@@ -31,8 +31,8 @@ mod warp;
 
 use av2_bitstream::{
     CdefParams, ChromaFormat, CodedFrame, DrlReorder, FrameHeader, LevelBits, MotionCandidates,
-    ObuIter, ObuType, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode,
-    write_obu, write_tiles,
+    ObuIter, ObuType, OpflRefine, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter,
+    motion_mode, write_obu, write_tiles,
 };
 use av2_decoder::{Decoder, Frame, StoredSlot};
 use av2_dsp::plane::Plane;
@@ -400,6 +400,9 @@ impl Encoder {
         sequence.enable_tip = settings.group > 1;
         sequence.enable_tip_output = settings.group > 1;
         sequence.enable_tip_hole_fill = settings.group > 1;
+        // Frames that only show an interpolation refine its motion.
+        sequence.opfl_refine = OpflRefine::Auto;
+        sequence.enable_tip_refinemv = settings.group > 1;
         sequence.max_drl_bits = 1;
         sequence.enabled_motion_modes |= 1 << motion_mode::DELTAWARP;
         sequence.enable_six_param_warp_delta = true;

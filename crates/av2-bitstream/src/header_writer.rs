@@ -2,8 +2,8 @@
 //! [`StreamParser`](crate::StreamParser) read, for the syntax that the encoder uses.
 use crate::sequence::{DELTA_DCQUANT_MIN, SELECT, ceil_log2};
 use crate::{
-    ChromaFormat, DrlReorder, Error, FrameHeader, FrameType, InterHeader, ObuType, Result,
-    SequenceHeader, SuperblockSize, TIP_WEIGHTS, TipFrameMode, interp_filter,
+    ChromaFormat, DrlReorder, Error, FrameHeader, FrameType, InterHeader, ObuType, OpflRefine,
+    Result, SequenceHeader, SuperblockSize, TIP_WEIGHTS, TipFrameMode, interp_filter,
 };
 
 /// The counterpart of [`BitReader`](crate::BitReader).
@@ -649,7 +649,7 @@ impl FrameHeader {
         self.write_tip(w, seq, inter);
         require(self.superblock_size == SuperblockSize::Sb64, "superblock size")?;
         // The rest of the inter header is derived or disabled in this sequence: no
-        // size override, no BRU, no OPFL.
+        // size override, no BRU.
         // screen_content_params(): no screen content tools; intrabc_params(): off.
         w.flag(false);
         // No force_integer_mv: the mv_precision flags, then the interpolation filter.
@@ -744,13 +744,23 @@ impl FrameHeader {
 
     /// The parameters of the interpolation between references
     fn write_tip(&self, w: &mut BitWriter, seq: &SequenceHeader, inter: &InterHeader) {
+        // frame_opfl_refine_type(), which the parser derives for TIP frames
+        let refines = |w: &mut BitWriter| {
+            if seq.opfl_refine == OpflRefine::Auto {
+                w.flag(inter.opfl_refine == OpflRefine::Switchable);
+                if inter.opfl_refine != OpflRefine::Switchable {
+                    w.flag(inter.opfl_refine == OpflRefine::All);
+                }
+            }
+        };
         if !seq.enable_tip || !inter.use_ref_frame_mvs || inter.num_refs() < 2 {
-            return;
+            return refines(w);
         }
         let tip = &inter.tip;
         let is_output = tip.mode == TipFrameMode::AsOutput;
         if !is_output {
             w.flag(tip.mode == TipFrameMode::AsReference);
+            refines(w);
         }
         if tip.mode == TipFrameMode::Disabled {
             return;
@@ -758,8 +768,18 @@ impl FrameHeader {
         if seq.enable_tip_hole_fill {
             w.flag(tip.allow_hole_fill);
         }
-        let index = TIP_WEIGHTS.iter().position(|&weight| weight == tip.weight).unwrap_or(0);
-        w.f(3, index as u32);
+        let can_refine = match is_output {
+            true => seq.opfl_refine != OpflRefine::None,
+            false => inter.opfl_refine != OpflRefine::None,
+        };
+        let has_equal_weights = seq.enable_tip_refinemv
+            && inter.num_future_refs > 0
+            && inter.num_past_refs > 0
+            && (can_refine || seq.enable_refinemv);
+        if !has_equal_weights {
+            let index = TIP_WEIGHTS.iter().position(|&weight| weight == tip.weight).unwrap_or(0);
+            w.f(3, index as u32);
+        }
         if is_output {
             w.flag(true); // no global vector
             w.flag(tip.interp_filter == interp_filter::SHARP);

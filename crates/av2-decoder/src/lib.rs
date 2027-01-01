@@ -403,14 +403,21 @@ impl Decoder {
     }
 
     /// Like [`Decoder::decode`] for an encoder, which knows the samples: `planes` returns those of a
-    /// frame. The prediction must not refine motion vectors.
+    /// frame. Blocks must not refine motion vectors.
     pub fn decode_known(
         &mut self,
         obu: &Obu,
         mut planes: impl FnMut() -> Vec<Plane>,
     ) -> Result<Vec<Arc<Frame>>> {
         let shown = self.store.decode(Some(obu), |frame, refs| {
-            let motion = save_motion(frame, &motion(frame, refs)?, |_, _| [[0; 2]; 2]);
+            let motion = motion(frame, refs)?;
+            let map = &frame.parsed.block_map[0];
+            // Only the vectors of TIP blocks are missing. No other frame needs those of TIP frames,
+            // which have no blocks.
+            let motion = save_motion(frame, &motion, |row, col| match frame.parsed.blocks.len() {
+                0 => [[0; 2]; 2],
+                _ => motion.tip_mvs(frame, map.at(row, col) as usize, row, col),
+            });
             let picture = Arc::new(Frame::new(frame, planes()));
             Ok::<_, Error>(Reference { picture, motion: Arc::new(motion) })
         })?;

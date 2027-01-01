@@ -9,7 +9,7 @@ use crate::{Error, SUPERBLOCK};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
     BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
-    WarpChoice, WarpParams, interp_filter, likely_y_modes, tip_part,
+    WarpChoice, WarpParams, interp_filter, likely_y_modes,
 };
 use av2_decoder::warp_limits;
 use av2_dsp::cfl::{self, Alpha, MultiSource};
@@ -581,8 +581,9 @@ pub struct Inter<'a> {
     pub step: i32,
 }
 
-/// The size of the parts that the interpolation of a frame has: that of [`tip_part`] for large blocks
-const TIP_PART: usize = 16;
+/// The size of the parts of an interpolation with a movement of their own, in luma samples. The
+/// sequence allows to refine the interpolation, or else these would be larger in large blocks.
+const TIP_PART: usize = 8;
 
 impl Inter<'_> {
     /// The interpolation between the nearest references, for a block with the vector `mv`
@@ -593,15 +594,23 @@ impl Inter<'_> {
         (at, size): ((usize, usize), (usize, usize)),
         mv: Mv,
     ) -> Vec<u16> {
-        let ss = usize::from(plane > 0);
-        let block = BlockSize::from_dims((size.0 << ss, size.1 << ss)).expect("a block");
-        let part = tip_part(block) >> ss;
         if let Some(planes) = self.tip_planes.get()
-            && (mv, part << ss) == ([0; 2], TIP_PART)
-            && (at.0 | at.1) % part == 0
+            && mv == [0; 2]
         {
             return crop(&planes[plane], at, size);
         }
+        self.interpolate(plane, bit_depth, (at, size), mv)
+    }
+
+    fn interpolate(
+        &self,
+        plane: usize,
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        mv: Mv,
+    ) -> Vec<u16> {
+        let ss = usize::from(plane > 0);
+        let part = TIP_PART >> ss;
         let max = (1 << bit_depth) - 1;
         let mut result = vec![0; size.0 * size.1];
         for y in (0..size.1).step_by(part) {
@@ -645,7 +654,7 @@ impl Inter<'_> {
         plane.data.par_chunks_mut(size * stride).enumerate().for_each(|(i, rows)| {
             for x in (0..like.width).step_by(size) {
                 let block = ((x, i * size), (size, size));
-                let samples = self.interpolation(index, bit_depth, block, [0; 2]);
+                let samples = self.interpolate(index, bit_depth, block, [0; 2]);
                 for (row, samples) in rows.chunks_mut(stride).zip(samples.chunks(size)) {
                     row[x..x + size].copy_from_slice(samples);
                 }
