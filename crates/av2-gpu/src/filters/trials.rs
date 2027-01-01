@@ -4,15 +4,19 @@ use super::*;
 /// Tries parameters of the in-loop filters for a frame of an encoder.
 pub struct FilterTrials {
     filters: FilterPass,
-    errors: [Program; 2],
+    errors: [Program; 3],
     /// The frame without filters
     input: Option<Buffer<u16>>,
     /// The picture that the frame should look like
     source: Option<Buffer<u16>>,
     /// What [`FilterInput::side`] is for each header of a submission
     sides: Option<Buffer<i32>>,
+    /// The same for [`FilterInput::frame`]
+    infos: Option<Buffer<FrameInfo>>,
     sums: Option<Buffer<u32>>,
     counts: ListCounts,
+    /// Width and height of the part of each plane whose errors count
+    visible: Vec<[usize; 2]>,
     /// Whether shaders made the words of the units of this frame
     has_units: bool,
 }
@@ -25,19 +29,27 @@ impl FilterTrials {
         let program = || Program::new(context, 3, 20, &[(shader!("squared_errors"), &[])]);
         Ok(Self {
             filters: FilterPass::new(context)?,
-            errors: [program()?, program()?],
+            errors: [program()?, program()?, program()?],
             input: None,
             source: None,
             sides: None,
+            infos: None,
             sums: None,
             counts: ListCounts::default(),
+            visible: Vec::new(),
             has_units: false,
         })
     }
 
     /// Starts with a frame of up to 10 bits. `planes` are its samples without filters. `source`
-    /// has the same size.
-    pub fn start(&mut self, frame: &CodedFrame, planes: &[Plane], source: &[Plane]) -> Result<()> {
+    /// has the same size. Only errors within `visible` count, which is a width and height of luma.
+    pub fn start(
+        &mut self,
+        frame: &CodedFrame,
+        planes: &[Plane],
+        source: &[Plane],
+        visible: [usize; 2],
+    ) -> Result<()> {
         assert!(frame.sequence.bit_depth <= 10);
         let layouts = PlaneLayout::of(planes);
         assert!(planes.iter().zip(source).all(|(a, b)| (a.width, a.height) == (b.width, b.height)));
@@ -45,6 +57,12 @@ impl FilterTrials {
         let input = FilterInput::new(frame, &layouts);
         self.filters.prepare(frame, &input)?;
         (self.counts, self.has_units) = (input.counts, false);
+        self.visible = (planes.iter())
+            .map(|plane| {
+                let all = [(planes[0].width, plane.width), (planes[0].height, plane.height)];
+                [0, 1].map(|i| (visible[i] * all[i].1).div_ceil(all[i].0).min(all[i].1))
+            })
+            .collect();
         let context = &self.filters.context;
         let count = self.filters.sample_count();
         for (slot, planes) in [(&mut self.input, planes), (&mut self.source, source)] {
@@ -69,15 +87,14 @@ impl FilterTrials {
     ) -> Result<Vec<[u64; 3]>> {
         let layouts = self.filters.layouts.clone();
         let squares =
-            |plane: &PlaneLayout| (plane.width.div_ceil(SQUARE), plane.height.div_ceil(SQUARE));
-        let counts: Vec<_> = layouts.iter().map(|p| squares(p).0 * squares(p).1).collect();
+            |[width, height]: [usize; 2]| (width.div_ceil(SQUARE), height.div_ceil(SQUARE));
+        let counts: Vec<_> = self.visible.iter().map(|&v| squares(v).0 * squares(v).1).collect();
         let per_header: usize = counts.iter().sum();
         let context = self.filters.context.clone();
         let len = per_header * headers.len();
         let sums = Buffer::reserve(&mut self.sums, &context, len, MemoryUse::Readback)?.raw;
         let source = self.source.as_ref().expect("start() comes first").raw;
-        let [a, b, _] = self.filters.raw_samples;
-        for (program, samples) in self.errors.iter().zip([a, b]) {
+        for (program, samples) in self.errors.iter().zip(self.filters.raw_samples) {
             program.set_buffers(&[samples, source, sums]);
         }
 
@@ -86,10 +103,11 @@ impl FilterTrials {
             barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
             program.bind(commands, 0);
             let mut at = i * per_header;
-            for (plane, count) in layouts.iter().zip(&counts) {
-                let [width, height, stride, offset] = plane.words();
-                program.push(commands, 0, &[width, height, stride, offset, at as i32]);
-                program.dispatch(commands, squares(plane));
+            for ((plane, &visible), count) in layouts.iter().zip(&this.visible).zip(&counts) {
+                let [width, height] = visible;
+                let words = [width, height, plane.stride, plane.offset, at];
+                program.push(commands, 0, &words.map(|v| v as i32));
+                program.dispatch(commands, squares(visible));
                 at += count;
             }
         };
@@ -161,10 +179,11 @@ impl FilterTrials {
             let layouts = &self.filters.layouts;
             inputs.push(FilterInput::with_lists(&frame, layouts, Some(self.counts)));
         }
-        // The headers only differ in the side information. Deblocking uses its start, which is the
-        // same with and without the parameters of the other filters.
-        let shared = inputs.last().expect("there is a header");
-        self.filters.frame.write(0, &[shared.frame]);
+        // The headers differ in these and in the side information.
+        let infos = inputs.iter().map(|input| input.frame).collect::<Vec<_>>();
+        let frames = Buffer::reserve(&mut self.infos, &context, infos.len(), MemoryUse::Upload)?;
+        frames.write(0, &infos);
+        let (frames, info) = (frames.raw, self.filters.frame.raw);
         let len = inputs.iter().map(|input| input.side.len()).max().unwrap_or(0);
         let sides =
             Buffer::reserve(&mut self.sides, &context, len * inputs.len(), MemoryUse::Upload)?;
@@ -186,6 +205,9 @@ impl FilterTrials {
         let select = |commands: Commands, i: usize, words: usize| {
             let region = vk::BufferCopy::default().src_offset((i * len) as u64 * 4);
             context.copy_regions(commands, sides, side, &[region.size(words as u64 * 4)]);
+            let size = size_of::<FrameInfo>() as u64;
+            let region = vk::BufferCopy::default().src_offset(i as u64 * size).size(size);
+            context.copy_regions(commands, frames, info, &[region]);
         };
         context.run::<0>(None, |commands| {
             if !this.has_units {

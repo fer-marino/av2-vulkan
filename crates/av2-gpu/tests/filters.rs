@@ -1,6 +1,6 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
-use av2_bitstream::{CodedFrame, FrameHeader, RestorationType};
+use av2_bitstream::{CodedFrame, FrameHeader, GdfParams, RestorationType};
 use av2_decoder::{Stage, SubPus, filter, plan::sub_pus};
 use av2_dsp::{plane::Plane, testing::Rng};
 use av2_gpu::{Context, FilterPass, FilterTrials};
@@ -97,14 +97,20 @@ fn trials_match_single_filters() {
     let context = Context::new().expect("this test needs a Vulkan device");
     let mut pass = FilterPass::new(&context).unwrap();
     let mut trials = FilterTrials::new(&context).unwrap();
+    // Some rows and columns at the end do not count.
+    let visible = |planes: &[Plane]| [planes[0].width - 10, planes[0].height - 7];
     let errors = |planes: &[Plane], source: &[Plane]| -> [u64; 3] {
         let of_plane = |i: usize| {
             let Some((a, b)) = planes.get(i).zip(source.get(i)) else { return 0 };
-            let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(a.height);
+            let part = |all: usize, own: usize, luma: usize| (all * own).div_ceil(luma);
+            let [width, height] = visible(planes);
+            let width = part(width, a.width, planes[0].width);
+            let height = part(height, a.height, planes[0].height);
+            let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(height);
             let row = |(a, b): (&[u16], &[u16])| {
                 a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum::<u64>()
             };
-            rows.map(|(a_row, b_row)| row((&a_row[..a.width], b_row))).sum()
+            rows.map(|(a_row, b_row)| row((&a_row[..width], b_row))).sum()
         };
         std::array::from_fn(of_plane)
     };
@@ -127,7 +133,7 @@ fn trials_match_single_filters() {
             (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], [delta; 4], None);
             header
         };
-        trials.start(&coded, input, source).unwrap();
+        trials.start(&coded, input, source, visible(input)).unwrap();
         let headers = [0, 3, -3].map(with_delta);
         let found = trials.errors(&coded, None, &headers, Stage::Deblocking).unwrap();
         let expected =
@@ -147,6 +153,20 @@ fn trials_match_single_filters() {
         trials.finish(&coded, &headers[1], &mut planes, Stage::Cdef).unwrap();
         let wrong = differences(&planes, &expected[1]);
         assert!(wrong.is_empty(), "{name}: {}", wrong.join(", "));
+
+        // Each of these needs its own parameters of the frame.
+        let with_detail = |pic_qc_idx, pix_scale| {
+            let mut header = headers[1].clone();
+            header.lr.iter_mut().for_each(|lr| lr.restoration_type = RestorationType::None);
+            header.ccso = Default::default();
+            header.gdf =
+                Some(GdfParams { block_size: 128, per_block: false, pic_qc_idx, pix_scale });
+            header
+        };
+        let headers = [with_detail(0, 1), with_detail(3, 1), with_detail(3, 4)];
+        let expected = headers.each_ref().map(|h| run(&deblocked, h, Stage::Restoration));
+        let found = trials.errors(&coded, None, &headers, Stage::Restoration).unwrap();
+        assert_eq!(found, expected.each_ref().map(|p| errors(p, source)), "{name}: details");
         count += 1;
     }
     assert!(count > 0);
