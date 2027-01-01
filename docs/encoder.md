@@ -32,7 +32,8 @@ still run on the CPU.
    with groups returns pictures up to three groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
-   average (the device compares the blocks with what predicts them): if errors count twice as much, its index is 13 lower. Doing the same for each
+   average (the device compares the blocks with what predicts them): if errors count twice as much, its index is 13 lower.
+   Pictures between others have an index that is 10 higher than that, which saves 5%. Doing the same for each
    superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
    up to 8 pictures around or after them, along their motion (`DenoisePass` does this on the device). Pictures
@@ -70,8 +71,8 @@ still run on the CPU.
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
    small film clips. With `fast`, these are 300 bits, and references that cost twice as much as
    the best one around an area are not tried in it. The CPU then adds up the best way to divide
-   each area, and the analysis only tries the ways within 5% of the best, up to two
-   divisions, and the kinds of motion within 20% of the best. With `fast`, these are ways within 10%
+   each area, and the analysis only tries the ways within 20% of the best, up to two
+   divisions, and the kinds of motion within 50% of the best. With `fast`, these are ways within 10%
    for areas of up to 256 samples, only the best way for others, and kinds within 15%. In frames that no other frame uses, which are
    half of all, it is only the best way, and the device skips intra modes where they cost more than motion. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
@@ -102,6 +103,9 @@ still run on the CPU.
    (`LevelBits`). This is done for each trial in key frames, but only for the blocks that are kept
    in other frames. Two 1080p clips took 1 to 2% less data for no measurable time. With bits from the fixed
    table, it took more data than without it.
+   Frames have whole superblocks, so up to 63 rows and columns are never shown. The residual is 0
+   there, on the device too. Before, up to a tenth of the coefficients of inter frames went there
+   with 544 rows, for about 3% of the data.
    Hiding the parity of the first level, which AV2 has instead, gained nothing in five variants.
 4. `coder.rs` and `TileSymbols` in the bitstream crate turn the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
@@ -143,6 +147,20 @@ With pictures ahead of time both are about the same: with `--lag-in-frames=19` a
 average), and all of them on average 5% less chroma data than AVM with `--cpu-used=9`. Before
 the blocks with more than two parts, single key frames (5 pictures of the film) took 4% more for
 luma and 22% less for chroma.
+
+Larger pictures are further behind. On 2027-01-01, four film scenes with 960x544 samples, 10 bits
+and 33 pictures took this much more data than AVM with `--cpu-used=9 --lag-in-frames=19`, at the
+same (3 * luma PSNR + chroma PSNR) / 4, with `q` 150 to 210 and groups of 16:
+
+| | normal | `fast` |
+| --- | --- | --- |
+| people on a crosswalk | 14% | 26% |
+| dance | 15% | 24% |
+| dark dinner | 7% | 16% |
+| driving | 25% | 33% |
+
+AVM itself needs at most 5% more data without any one group of its tools, so the rest is about
+decisions. Without a GPU, the files of this encoder are about 6% smaller.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
